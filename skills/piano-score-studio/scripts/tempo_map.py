@@ -173,11 +173,12 @@ def build_bar_map(
     dur_s: float,
     mode: str = "tempo-map",
     grid: int = 4,
+    phase_shifts: list[dict] | None = None,
 ) -> dict:
     """Build unified single-source-of-truth BarMap (per-bar boundaries & pickup_quarters).
 
-    Every full bar (except Bar 0 pickup and an incomplete final bar) contains exact
-    `round(beats_per_bar * 4 / beat_type)` quarter-note beats.
+    When `phase_shifts` are provided (e.g. from Stage 1 windowed phase verification at repaired
+    beats), the barlines consume the already phase-aligned beat sequence and record applied shifts.
     """
     quarter_bpm = float(bpm) * (4.0 / float(beat_type))
     quarter_sec = 60.0 / max(1e-6, quarter_bpm)
@@ -187,7 +188,6 @@ def build_bar_map(
 
     beat_arr = np.asarray(beats, dtype=np.float64) if beats is not None else np.array([], dtype=np.float64)
     if len(beat_arr) >= 2:
-        # Enforce strictly increasing timestamps
         keep = [0]
         for i in range(1, len(beat_arr)):
             if beat_arr[i] > beat_arr[keep[-1]] + 1e-4:
@@ -198,13 +198,11 @@ def build_bar_map(
     bars: list[dict] = []
 
     if use_rubato:
-        # Anchor Bar 1 strictly at `fd` without snapping `fd` to a distant beat.
         after_mask = beat_arr >= fd - 0.02
         tail = beat_arr[after_mask]
         if len(tail) > 0 and abs(float(tail[0]) - fd) <= 0.02:
             b_seq = [fd] + [float(t) for t in tail[1:]]
         else:
-            # Drop any beat closer than 0.35 quarter after fd to avoid double-triggering Beat 1
             b_seq = [fd] + [float(t) for t in beat_arr if float(t) > fd + 0.35 * quarter_sec]
 
         if len(b_seq) < 2:
@@ -269,6 +267,7 @@ def build_bar_map(
         "pickup_sec": pickup_sec,
         "pickup_quarters": pickup_quarters,
         "bar_count": len(bars),
+        "phase_shifts_applied": list(phase_shifts or []),
         "bars": bars,
     }
 
@@ -310,7 +309,6 @@ def _tempo_map_from_bar_map(
             if not t_pts or (tv > t_pts[-1] + 1e-4 and qv > q_pts[-1] + 1e-6):
                 q_pts.append(qv)
                 t_pts.append(tv)
-    # Include end_sec of final bar so bar_bounds_sec / interpolation stays exact to song end
     last_bar = bars[-1]
     last_bnum = int(last_bar["bar"])
     last_beats = last_bar.get("beats") or [last_bar["start_sec"]]
@@ -368,7 +366,6 @@ def load_tempo_map(
         return base
 
     cal = data.get("calibration") or {}
-    # Primary path (PR-A): read unified BarMap directly without snapping first_downbeat
     bar_map = data.get("bar_map") or cal.get("bar_map")
     if isinstance(bar_map, dict) and bar_map.get("bars"):
         bm_tmap = _tempo_map_from_bar_map(
@@ -381,7 +378,6 @@ def load_tempo_map(
         if bm_tmap is not None:
             return bm_tmap
 
-    # Legacy fallback (no bar_map in older stage1_calibration.json): anchor directly at ref_db via linear interpolation
     tmap = data.get("tempo_map") or cal.get("tempo_map") or {}
     mode = str(tmap.get("mode") or cal.get("tempo_mode") or "fixed-tempo")
     raw_beats = tmap.get("quarter_beats")
