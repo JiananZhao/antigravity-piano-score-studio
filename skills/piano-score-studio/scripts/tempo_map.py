@@ -20,6 +20,7 @@ class TempoMap:
     mode: str = "fixed-tempo"
     q_grid: np.ndarray | None = None
     t_grid: np.ndarray | None = None
+    bar_map: dict | None = None
 
     @property
     def quarter_bpm(self) -> float:
@@ -79,6 +80,11 @@ class TempoMap:
 
     def bar_bounds_sec(self, bar_num: int) -> tuple[float, float]:
         """Return (t_start, t_end) in seconds for 1-indexed full bar `bar_num` (or Bar 0)."""
+        if self.bar_map and isinstance(self.bar_map.get("bars"), list) and bar_num >= 1:
+            bars = self.bar_map["bars"]
+            idx = bar_num - 1
+            if 0 <= idx < len(bars) and int(bars[idx].get("bar", -1)) == bar_num:
+                return float(bars[idx]["start_sec"]), float(bars[idx]["end_sec"])
         q0 = (bar_num - 1) * self.bar_quarters
         q1 = bar_num * self.bar_quarters
         return self.q_to_sec(q0), self.q_to_sec(q1)
@@ -157,6 +163,185 @@ class TempoMap:
         return 0
 
 
+def build_bar_map(
+    beats: np.ndarray | list[float],
+    bpm: float,
+    beats_per_bar: int,
+    beat_type: int,
+    first_downbeat: float,
+    first_note_sec: float,
+    dur_s: float,
+    mode: str = "tempo-map",
+    grid: int = 4,
+) -> dict:
+    """Build unified single-source-of-truth BarMap (per-bar boundaries & pickup_quarters).
+
+    Every full bar (except Bar 0 pickup and an incomplete final bar) contains exact
+    `round(beats_per_bar * 4 / beat_type)` quarter-note beats.
+    """
+    quarter_bpm = float(bpm) * (4.0 / float(beat_type))
+    quarter_sec = 60.0 / max(1e-6, quarter_bpm)
+    bar_quarters = float(beats_per_bar) * (4.0 / float(beat_type))
+    bpb_q = max(1, int(round(bar_quarters)))
+    fd = max(0.0, float(first_downbeat))
+
+    beat_arr = np.asarray(beats, dtype=np.float64) if beats is not None else np.array([], dtype=np.float64)
+    if len(beat_arr) >= 2:
+        # Enforce strictly increasing timestamps
+        keep = [0]
+        for i in range(1, len(beat_arr)):
+            if beat_arr[i] > beat_arr[keep[-1]] + 1e-4:
+                keep.append(i)
+        beat_arr = beat_arr[keep]
+
+    use_rubato = (mode == "tempo-map") and len(beat_arr) >= 2
+    bars: list[dict] = []
+
+    if use_rubato:
+        # Anchor Bar 1 strictly at `fd` without snapping `fd` to a distant beat.
+        after_mask = beat_arr >= fd - 0.02
+        tail = beat_arr[after_mask]
+        if len(tail) > 0 and abs(float(tail[0]) - fd) <= 0.02:
+            b_seq = [fd] + [float(t) for t in tail[1:]]
+        else:
+            # Drop any beat closer than 0.35 quarter after fd to avoid double-triggering Beat 1
+            b_seq = [fd] + [float(t) for t in beat_arr if float(t) > fd + 0.35 * quarter_sec]
+
+        if len(b_seq) < 2:
+            use_rubato = False
+        else:
+            med_dt = float(np.median(np.diff(b_seq)))
+            med_dt = float(np.clip(med_dt, 0.5 * quarter_sec, 2.0 * quarter_sec))
+            bar_num = 1
+            for idx in range(0, len(b_seq), bpb_q):
+                chunk = b_seq[idx : idx + bpb_q]
+                start_s = float(chunk[0])
+                if idx + bpb_q < len(b_seq):
+                    end_s = float(b_seq[idx + bpb_q])
+                else:
+                    last_dt = (chunk[-1] - chunk[-2]) if len(chunk) >= 2 else med_dt
+                    last_dt = float(np.clip(last_dt, 0.5 * quarter_sec, 2.0 * quarter_sec))
+                    end_s = float(chunk[-1] + last_dt)
+                bars.append(
+                    {
+                        "bar": bar_num,
+                        "start_sec": round(start_s, 4),
+                        "end_sec": round(end_s, 4),
+                        "beats": [round(float(t), 4) for t in chunk],
+                    }
+                )
+                bar_num += 1
+            local_q_sec = float(np.clip(b_seq[1] - b_seq[0], 0.5 * quarter_sec, 2.0 * quarter_sec))
+
+    if not use_rubato:
+        bar_s = bar_quarters * quarter_sec
+        total_bars = max(1, int(np.ceil(max(0.0, float(dur_s) - fd) / max(1e-6, bar_s))))
+        for m in range(1, total_bars + 1):
+            start_s = fd + (m - 1) * bar_s
+            end_s = fd + m * bar_s
+            chunk = [start_s + k * quarter_sec for k in range(bpb_q)]
+            bars.append(
+                {
+                    "bar": m,
+                    "start_sec": round(start_s, 4),
+                    "end_sec": round(end_s, 4),
+                    "beats": [round(float(t), 4) for t in chunk],
+                }
+            )
+        local_q_sec = quarter_sec
+
+    raw_pickup_sec = max(0.0, fd - float(first_note_sec))
+    q_step = 1.0 / float(max(1, int(grid)))
+    if raw_pickup_sec < 0.25 * local_q_sec:
+        pickup_sec = 0.0
+        pickup_quarters = 0.0
+    else:
+        pickup_sec = round(raw_pickup_sec, 4)
+        pq = round((raw_pickup_sec / local_q_sec) / q_step) * q_step
+        pickup_quarters = round(max(q_step, pq), 4)
+
+    return {
+        "mode": "tempo-map" if use_rubato else "fixed-tempo",
+        "beats_per_bar": int(beats_per_bar),
+        "beat_type": int(beat_type),
+        "bar_quarters": round(bar_quarters, 4),
+        "first_downbeat": round(fd, 4),
+        "pickup_sec": pickup_sec,
+        "pickup_quarters": pickup_quarters,
+        "bar_count": len(bars),
+        "bars": bars,
+    }
+
+
+def _tempo_map_from_bar_map(
+    bar_map: dict,
+    bpm: float,
+    beats_per_bar: int,
+    beat_type: int,
+    fallback_first_downbeat: float,
+) -> TempoMap | None:
+    """Construct TempoMap directly from a Stage 1 `bar_map` without any nearest-beat snapping."""
+    bars = bar_map.get("bars")
+    if not isinstance(bars, list) or not bars:
+        return None
+    bm_mode = str(bar_map.get("mode") or "fixed-tempo")
+    bm_fd = float(bar_map.get("first_downbeat", fallback_first_downbeat))
+    bar_q = float(bar_map.get("bar_quarters", float(beats_per_bar) * (4.0 / float(beat_type))))
+
+    if bm_mode != "tempo-map":
+        return TempoMap(
+            bpm=float(bpm),
+            beats_per_bar=int(beats_per_bar),
+            beat_type=int(beat_type),
+            first_downbeat=bm_fd,
+            mode="fixed-tempo",
+            bar_map=bar_map,
+        )
+
+    q_pts: list[float] = []
+    t_pts: list[float] = []
+    for b in bars:
+        b_num = int(b["bar"])
+        q0 = (b_num - 1) * bar_q
+        b_beats = b.get("beats") or [b["start_sec"]]
+        for j, bt in enumerate(b_beats):
+            qv = q0 + float(j)
+            tv = float(bt)
+            if not t_pts or (tv > t_pts[-1] + 1e-4 and qv > q_pts[-1] + 1e-6):
+                q_pts.append(qv)
+                t_pts.append(tv)
+    # Include end_sec of final bar so bar_bounds_sec / interpolation stays exact to song end
+    last_bar = bars[-1]
+    last_bnum = int(last_bar["bar"])
+    last_beats = last_bar.get("beats") or [last_bar["start_sec"]]
+    last_q_end = (last_bnum - 1) * bar_q + float(len(last_beats))
+    last_t_end = float(last_bar["end_sec"])
+    if t_pts and last_t_end > t_pts[-1] + 1e-4 and last_q_end > q_pts[-1] + 1e-6:
+        q_pts.append(last_q_end)
+        t_pts.append(last_t_end)
+
+    if len(t_pts) < 2:
+        return TempoMap(
+            bpm=float(bpm),
+            beats_per_bar=int(beats_per_bar),
+            beat_type=int(beat_type),
+            first_downbeat=bm_fd,
+            mode="fixed-tempo",
+            bar_map=bar_map,
+        )
+
+    return TempoMap(
+        bpm=float(bpm),
+        beats_per_bar=int(beats_per_bar),
+        beat_type=int(beat_type),
+        first_downbeat=bm_fd,
+        mode="tempo-map",
+        q_grid=np.asarray(q_pts, dtype=np.float64),
+        t_grid=np.asarray(t_pts, dtype=np.float64),
+        bar_map=bar_map,
+    )
+
+
 def load_tempo_map(
     stage1_cal_path: str | Path | None,
     bpm: float,
@@ -164,7 +349,7 @@ def load_tempo_map(
     beat_type: int,
     first_downbeat: float,
 ) -> TempoMap:
-    """Load rubato TempoMap from stage1_calibration.json when tempo_mode == 'tempo-map', else fixed-tempo."""
+    """Load TempoMap directly from `bar_map` in stage1_calibration.json (with legacy fallback, no beat snapping)."""
     base = TempoMap(
         bpm=float(bpm),
         beats_per_bar=int(beats_per_bar),
@@ -183,6 +368,20 @@ def load_tempo_map(
         return base
 
     cal = data.get("calibration") or {}
+    # Primary path (PR-A): read unified BarMap directly without snapping first_downbeat
+    bar_map = data.get("bar_map") or cal.get("bar_map")
+    if isinstance(bar_map, dict) and bar_map.get("bars"):
+        bm_tmap = _tempo_map_from_bar_map(
+            bar_map=bar_map,
+            bpm=float(bpm),
+            beats_per_bar=int(beats_per_bar),
+            beat_type=int(beat_type),
+            fallback_first_downbeat=float(first_downbeat),
+        )
+        if bm_tmap is not None:
+            return bm_tmap
+
+    # Legacy fallback (no bar_map in older stage1_calibration.json): anchor directly at ref_db via linear interpolation
     tmap = data.get("tempo_map") or cal.get("tempo_map") or {}
     mode = str(tmap.get("mode") or cal.get("tempo_mode") or "fixed-tempo")
     raw_beats = tmap.get("quarter_beats")
@@ -190,7 +389,6 @@ def load_tempo_map(
         return base
 
     t_arr = np.asarray(raw_beats, dtype=np.float64)
-    # Enforce strictly increasing beat timestamps
     keep = [0]
     for i in range(1, len(t_arr)):
         if t_arr[i] > t_arr[keep[-1]] + 1e-4:
@@ -200,13 +398,21 @@ def load_tempo_map(
     t_arr = t_arr[keep]
 
     ref_db = float(tmap.get("first_downbeat", first_downbeat))
-    k0 = int(np.argmin(np.abs(t_arr - ref_db)))
-    q_arr = np.arange(len(t_arr), dtype=np.float64) - float(k0)
+    idx_arr = np.arange(len(t_arr), dtype=np.float64)
+    if ref_db <= float(t_arr[0]):
+        dt0 = max(1e-4, float(t_arr[1] - t_arr[0]))
+        q_ref = (ref_db - float(t_arr[0])) / dt0
+    elif ref_db >= float(t_arr[-1]):
+        dt1 = max(1e-4, float(t_arr[-1] - t_arr[-2]))
+        q_ref = float(idx_arr[-1]) + (ref_db - float(t_arr[-1])) / dt1
+    else:
+        q_ref = float(np.interp(ref_db, t_arr, idx_arr))
+    q_arr = idx_arr - q_ref
     return TempoMap(
         bpm=float(bpm),
         beats_per_bar=int(beats_per_bar),
         beat_type=int(beat_type),
-        first_downbeat=float(t_arr[k0]),
+        first_downbeat=ref_db,
         mode="tempo-map",
         q_grid=q_arr,
         t_grid=t_arr,
