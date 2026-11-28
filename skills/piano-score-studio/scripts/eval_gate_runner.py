@@ -32,8 +32,18 @@ def band_db(sig: np.ndarray, sr: int, t0: float, t1: float, lo: float, hi: float
     return 10.0 * np.log10(max(1e-14, float(np.sum(sp[mk] ** 2) / (len(ch) ** 2))))
 
 
-def measure_tempo_lock(mono: np.ndarray, sr: int, bpm: float, first_downbeat: float) -> tuple[float, float]:
-    """Compute circular resultant |R| and 20s-window max phase drift (ms) from 10ms onset spectral flux."""
+def measure_tempo_lock(
+    mono: np.ndarray,
+    sr: int,
+    bpm: float,
+    first_downbeat: float,
+    tempo_map: TempoMap | None = None,
+) -> tuple[float, float]:
+    """Compute circular resultant |R| and 20s-window max phase drift (ms) from 10ms onset flux.
+
+    When a rubato `tempo_map` (backed by BarMap) is provided, phase is evaluated directly in
+    rubato beat coordinates `tempo_map.sec_to_q(t)` instead of a fixed-tempo grid.
+    """
     n_fft = 2048
     hop = max(1, int(round(sr * 0.01)))
     nf = (len(mono) - n_fft) // hop + 1
@@ -67,7 +77,11 @@ def measure_tempo_lock(mono: np.ndarray, sr: int, bpm: float, first_downbeat: fl
 
     times = (np.arange(1, nf) * hop + 0.5 * n_fft) / float(sr)
     beat_s = 60.0 / bpm
-    phi = 2.0 * np.pi * ((times - first_downbeat) / beat_s)
+    if tempo_map is not None and tempo_map.is_rubato:
+        q_pos = np.array([tempo_map.sec_to_q(float(t)) for t in times], dtype=np.float64)
+        phi = 2.0 * np.pi * q_pos
+    else:
+        phi = 2.0 * np.pi * ((times - first_downbeat) / beat_s)
     z_all = np.sum(w * np.exp(1j * phi)) / w_sum
     r_val = float(np.abs(z_all))
     global_ang = float(np.angle(z_all))
@@ -347,7 +361,7 @@ def main() -> None:
         s3_rests_status = "PASS" if (dur_errors == 0 and visible_rests <= 100) else ("WARN" if dur_errors == 0 and visible_rests <= 160 else "FAIL")
 
     # Real Stage 1 tempo & downbeat checks (profile-aware)
-    r_val, max_drift_ms = measure_tempo_lock(m_o, sr_o, args.bpm, args.first_downbeat)
+    r_val, max_drift_ms = measure_tempo_lock(m_o, sr_o, args.bpm, args.first_downbeat, tempo_map=tmap)
     rubato_ok = bool(args.rubato_verified) or tmap.is_rubato
     if r_val >= s1_min_r and max_drift_ms <= s1_max_drift:
         s1_tempo_status = "PASS"
