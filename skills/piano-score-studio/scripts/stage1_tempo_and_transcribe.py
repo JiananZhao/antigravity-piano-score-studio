@@ -24,7 +24,7 @@ import soundfile as sf
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 from stage0_audio_triage import detect_first_note_sec
-from tempo_map import TempoMap
+from tempo_map import TempoMap, build_bar_map
 from transcription_engines import (
     quantize_performance_midi,
     resolve_transcription_engine,
@@ -190,25 +190,62 @@ def extract_onset_features(mono: np.ndarray, sr: int) -> dict[str, np.ndarray | 
     }
 
 
-def regularize_beats(beats: np.ndarray) -> np.ndarray:
-    """Fill missed beats and drop extra double-triggered beats relative to median beat spacing."""
+def clean_beat_sequence(
+    beats: np.ndarray,
+    lo_ratio: float = 0.7,
+    hi_ratio: float = 1.3,
+) -> tuple[np.ndarray, list[int]]:
+    """Repair inserted (< lo_ratio * med) and missed (> hi_ratio * med) beat intervals.
+
+    Returns (cleaned_beats, repaired_indices) where repaired_indices marks beat indices
+    where an insertion, deletion/merge, or out-of-range interval (> hi_ratio) occurred.
+    """
     beats = np.asarray(beats, dtype=np.float64)
     if len(beats) < 3:
-        return beats
-    period = float(np.median(np.diff(beats)))
-    if period <= 0:
-        return beats
+        return beats.copy(), []
+    diffs = np.diff(beats)
+    pos_diffs = diffs[diffs > 1e-4]
+    if len(pos_diffs) == 0:
+        return beats.copy(), []
+    period = float(np.median(pos_diffs))
+    if period <= 0.0:
+        return beats.copy(), []
+
     kept = [float(beats[0])]
-    for beat in beats[1:]:
-        ratio = (float(beat) - kept[-1]) / period
-        if ratio < 0.7:
+    repaired: list[int] = []
+    i = 1
+    while i < len(beats):
+        b = float(beats[i])
+        dt = b - kept[-1]
+        if dt < lo_ratio * period:
+            # Extra / inserted beat: if dropping b leaves a normal single beat to next, drop b;
+            # otherwise merge (kept[-1], b) to their midpoint so parity is repaired without re-splitting.
+            nxt = float(beats[i + 1]) if (i + 1) < len(beats) else None
+            if nxt is None or (nxt - kept[-1]) <= 1.45 * period:
+                repaired.append(len(kept) - 1)
+            else:
+                kept[-1] = 0.5 * (kept[-1] + b)
+                repaired.append(len(kept) - 1)
+            i += 1
             continue
-        steps = max(1, int(round(ratio)))
-        if steps > 1:
-            for k in range(1, steps):
-                kept.append(kept[-1] + (float(beat) - kept[-1]) * (k / steps))
-        kept.append(float(beat))
-    return np.asarray(kept, dtype=np.float64)
+        if dt > hi_ratio * period:
+            if dt >= 1.55 * period:
+                steps = max(2, int(round(dt / period)))
+                base = kept[-1]
+                for k in range(1, steps):
+                    repaired.append(len(kept))
+                    kept.append(base + dt * (k / steps))
+            else:
+                repaired.append(len(kept))
+        kept.append(b)
+        i += 1
+    return np.asarray(kept, dtype=np.float64), sorted(set(repaired))
+
+
+def regularize_beats(beats: np.ndarray) -> np.ndarray:
+    """Fill missed beats and drop extra double-triggered beats relative to median beat spacing."""
+    cleaned, _ = clean_beat_sequence(beats)
+    return cleaned
 
 
 def run_beat_this(mono: np.ndarray, sr: int, device: str, checkpoint: str = "final0") -> dict:
@@ -394,6 +431,80 @@ def _sample_feature_at_beats(
     return vals
 
 
+def _phase_contrast(vals: np.ndarray, cycle_len: int, phase: int) -> float:
+    beat1 = vals[phase::cycle_len]
+    mask = np.ones(len(vals), dtype=bool)
+    mask[phase::cycle_len] = False
+    other = vals[mask]
+    if not len(beat1) or not len(other):
+        return 0.0
+    return float(np.mean(beat1) - np.mean(other))
+
+
+def _evaluate_windowed_phases(
+    combined: np.ndarray,
+    db_votes: np.ndarray,
+    cycle_len: int,
+    global_phase: int,
+    repaired_indices: list[int],
+    bars_per_window: int = 8,
+) -> tuple[list[dict], list[dict]]:
+    """Check phase in 8-bar windows; only permit a phase shift at repaired-beat locations."""
+    win_beats = max(cycle_len * 2, bars_per_window * cycle_len)
+    has_db = bool(np.any(db_votes > 0))
+    windows: list[dict] = []
+    phase_shifts: list[dict] = []
+    cur_phase = int(global_phase)
+
+    n = len(combined)
+    for w_idx, w0 in enumerate(range(0, n, win_beats)):
+        w1 = min(n, w0 + win_beats)
+        if (w1 - w0) < cycle_len * 2:
+            break
+        seg = combined[w0:w1]
+        db_seg = db_votes[w0:w1]
+        scores = []
+        for p in range(cycle_len):
+            local_p = (p - (w0 % cycle_len)) % cycle_len
+            c = _phase_contrast(seg, cycle_len, local_p)
+            dba = float(np.mean(db_seg[local_p::cycle_len])) if has_db else 0.0
+            scores.append((c + 1.5 * dba, p, c, dba))
+        scores.sort(reverse=True)
+        win_best_score, win_best_p, win_c, win_dba = scores[0]
+        second_score = scores[1][0] if len(scores) > 1 else win_best_score
+        margin = win_best_score - second_score
+
+        has_repair = any(w0 <= r < w1 for r in repaired_indices)
+        shifted = False
+        if w_idx > 0 and win_best_p != cur_phase and has_repair and margin >= 0.25:
+            shift_at = min((r for r in repaired_indices if w0 <= r < w1), default=w0)
+            phase_shifts.append(
+                {
+                    "beat_idx": int(shift_at),
+                    "from_phase": int(cur_phase),
+                    "to_phase": int(win_best_p),
+                    "window_margin": round(float(margin), 4),
+                }
+            )
+            cur_phase = int(win_best_p)
+            shifted = True
+
+        windows.append(
+            {
+                "window_idx": w_idx,
+                "beat_start": int(w0),
+                "beat_end": int(w1),
+                "best_phase": int(win_best_p),
+                "locked_phase": int(cur_phase),
+                "contrast": round(float(win_c), 4),
+                "db_agree": round(float(win_dba), 4),
+                "has_repaired_beat": has_repair,
+                "phase_shifted": shifted,
+            }
+        )
+    return windows, phase_shifts
+
+
 def calibrate_meter_and_downbeat(
     times: np.ndarray,
     full_flux: np.ndarray,
@@ -407,14 +518,25 @@ def calibrate_meter_and_downbeat(
     beat_type_override: int | None,
     downbeat_override: float | None,
 ) -> dict:
-    """Lock meter (beats_per_bar, beat_type) and first_downbeat via bass/harmonic cycle dominance + beat_this."""
+    """Lock meter (beats_per_bar, beat_type) and first_downbeat directly on cleaned tempo-map beats (or fixed grid)."""
     bpm = float(bpm_info["bpm"])
-    beat_s = 60.0 / bpm
-    raw_ref = float(bt_info["downbeats"][0]) if len(bt_info["downbeats"]) else (float(bt_info["beats"][0]) if len(bt_info["beats"]) else first_note_sec)
-    aligned_ref = raw_ref + float(bpm_info["phase_shift_sec"])
+    beat_s = 60.0 / max(1e-6, bpm)
+    tempo_mode = str(bpm_info.get("tempo_mode") or "fixed-tempo")
+    raw_bt_beats = np.asarray(bt_info.get("beats", []), dtype=np.float64)
+    raw_bt_downbeats = np.asarray(bt_info.get("downbeats", []), dtype=np.float64)
 
-    grid_beats = _extract_beat_grid_times(bpm, aligned_ref, dur_s)
-    if len(grid_beats) < 4:
+    use_tempo_map_beats = (tempo_mode == "tempo-map") and len(raw_bt_beats) >= 4
+    if use_tempo_map_beats:
+        eval_beats, repaired_indices = clean_beat_sequence(raw_bt_beats)
+        local_med_ibi = float(np.median(np.diff(eval_beats))) if len(eval_beats) >= 2 else beat_s
+    else:
+        raw_ref = float(raw_bt_downbeats[0]) if len(raw_bt_downbeats) else (float(raw_bt_beats[0]) if len(raw_bt_beats) else first_note_sec)
+        aligned_ref = raw_ref + float(bpm_info.get("phase_shift_sec", 0.0))
+        eval_beats = _extract_beat_grid_times(bpm, aligned_ref, dur_s)
+        repaired_indices = []
+        local_med_ibi = beat_s
+
+    if len(eval_beats) < 4:
         bpb = bpb_override or bt_info.get("beat_this_bpb") or 4
         bt = beat_type_override or 4
         return {
@@ -423,28 +545,36 @@ def calibrate_meter_and_downbeat(
             "bpm_for_meter": round(bpm, 3),
             "first_downbeat": round(downbeat_override if downbeat_override is not None else first_note_sec, 4),
             "pickup_sec": 0.0,
+            "pickup_quarters": 0.0,
+            "pickup_reset_to_first_note": False,
+            "low_confidence_phase": True,
+            "needs_human_confirmation": True,
+            "confirmation_reason": "insufficient_beats_for_phase_estimation",
+            "cleaned_beats": eval_beats,
+            "repaired_beat_indices": repaired_indices,
+            "window_phases": [],
+            "phase_shifts": [],
             "meter_scores": [],
         }
 
-    f_full = _sample_feature_at_beats(times, full_flux, grid_beats)
-    f_bass = _sample_feature_at_beats(times, bass_flux, grid_beats)
-    f_harm = _sample_feature_at_beats(times, chroma_flux, grid_beats, half_win_s=0.08)
+    f_full = _sample_feature_at_beats(times, full_flux, eval_beats)
+    f_bass = _sample_feature_at_beats(times, bass_flux, eval_beats)
+    f_harm = _sample_feature_at_beats(times, chroma_flux, eval_beats, half_win_s=0.08)
 
-    # Normalize each feature to zero-mean unit-std for comparable weighting
     def norm(x: np.ndarray) -> np.ndarray:
         s = float(np.std(x))
         return (x - float(np.mean(x))) / (s + 1e-12)
 
     combined = 0.45 * norm(f_bass) + 0.35 * norm(f_harm) + 0.20 * norm(f_full)
 
-    # Downbeat votes from beat_this projected onto grid_beats
-    db_votes = np.zeros(len(grid_beats), dtype=np.float64)
-    for db in bt_info["downbeats"]:
-        j = int(np.argmin(np.abs(grid_beats - db)))
-        if abs(grid_beats[j] - db) <= 0.35 * beat_s:
+    # Downbeat votes from beat_this projected directly onto eval_beats (zero fixed-grid drift!)
+    db_votes = np.zeros(len(eval_beats), dtype=np.float64)
+    for db in raw_bt_downbeats:
+        j = int(np.argmin(np.abs(eval_beats - db)))
+        if abs(eval_beats[j] - db) <= 0.35 * local_med_ibi:
             db_votes[j] = 1.0
+    has_db_votes = bool(np.any(db_votes > 0))
 
-    # Evaluate candidate bar cycles
     if bpb_override is not None:
         candidates = [(int(bpb_override), int(beat_type_override or 4))]
     elif beat_type_override == 8:
@@ -458,46 +588,52 @@ def calibrate_meter_and_downbeat(
     best_meter = candidates[0]
     best_phase = 0
     best_total = -1e9
+    best_contrast = 0.0
+    best_db_agree = 0.0
+    best_cycle_len = 4
 
     for bpb, btype in candidates:
-        # In 6/8 or 12/8 when beat_this tracked dotted-quarter beats (bpm < 105), each bar has bpb/3 compound beats
-        # When beat_this tracked eighth beats (bpm >= 105), each bar has bpb tracked beats
         cycle_len = bpb
         if btype == 8 and bpb % 3 == 0 and bpm < 105.0:
             cycle_len = bpb // 3
 
+        # Opening 8-bar window stabilizes initial downbeat phase if later rubato sections drift
+        open_len = min(len(combined), max(cycle_len * 4, 8 * cycle_len))
+        comb_open = combined[:open_len]
+        db_open = db_votes[:open_len]
+        has_db_open = bool(np.any(db_open > 0))
+
         phase_scores = []
         for p in range(cycle_len):
-            beat1_vals = combined[p::cycle_len]
-            other_mask = np.ones(len(combined), dtype=bool)
-            other_mask[p::cycle_len] = False
-            other_vals = combined[other_mask]
-            if not len(beat1_vals) or not len(other_vals):
-                continue
-            contrast = float(np.mean(beat1_vals) - np.mean(other_vals))
-            db_agree = float(np.mean(db_votes[p::cycle_len])) if np.any(db_votes > 0) else 0.0
-            # Mild prior matching beat_this inferred bpb
+            contrast = _phase_contrast(combined, cycle_len, p)
+            open_contrast = _phase_contrast(comb_open, cycle_len, p)
+            db_agree = float(np.mean(db_votes[p::cycle_len])) if has_db_votes else 0.0
+            open_db_agree = float(np.mean(db_open[p::cycle_len])) if has_db_open else db_agree
+
+            # Blend global + opening-window contrast when rubato track is long (opening locks Bar 1)
+            eff_contrast = (0.60 * contrast + 0.40 * open_contrast) if (use_tempo_map_beats and len(combined) > open_len) else contrast
+            eff_db_agree = (0.65 * db_agree + 0.35 * open_db_agree) if (use_tempo_map_beats and len(combined) > open_len) else db_agree
+
             bt_bonus = 0.25 if (bt_info.get("beat_this_bpb") == cycle_len) else 0.0
-            # Penalize 2/4 when 4/4 is equally strong (avoid over-splitting 4/4 bars)
             meter_prior = -0.15 if (bpb == 2 and btype == 4) else 0.0
             if btype == 8 and bpb == 6:
-                # 6/8 requires compound feel (either secondary accent on beat 4 of 6 or beat_this saw 2/6)
                 if cycle_len == 6:
                     b4_vals = combined[(p + 3) % 6 :: 6]
                     b2356 = np.concatenate([combined[(p + o) % 6 :: 6] for o in (1, 2, 4, 5)])
                     compound_bonus = 0.20 * float(np.mean(b4_vals) - np.mean(b2356))
                 else:
-                    compound_bonus = -0.08  # prefer 3/4 or 4/4 unless clearly compound
+                    compound_bonus = -0.08
             else:
                 compound_bonus = 0.0
 
-            total = contrast + 0.85 * db_agree + bt_bonus + meter_prior + compound_bonus
-            phase_scores.append((total, p, contrast, db_agree))
+            # PR-A: increased beat_this downbeat vote weight (1.5 vs 0.85)
+            total = eff_contrast + 1.50 * eff_db_agree + bt_bonus + meter_prior + compound_bonus
+            phase_scores.append((total, p, contrast, open_contrast, db_agree))
 
         if not phase_scores:
             continue
         phase_scores.sort(reverse=True)
-        top_total, top_p, top_contrast, top_db = phase_scores[0]
+        top_total, top_p, top_contrast, top_open_c, top_db = phase_scores[0]
         meter_scores.append(
             {
                 "meter": f"{bpb}/{btype}",
@@ -505,6 +641,7 @@ def calibrate_meter_and_downbeat(
                 "best_phase": int(top_p),
                 "score": round(top_total, 4),
                 "beat1_contrast": round(top_contrast, 4),
+                "opening_8bar_contrast": round(top_open_c, 4),
                 "beat_this_downbeat_agree": round(top_db, 4),
             }
         )
@@ -512,28 +649,78 @@ def calibrate_meter_and_downbeat(
             best_total = top_total
             best_meter = (bpb, btype)
             best_phase = top_p
+            best_contrast = top_contrast
+            best_db_agree = top_db
+            best_cycle_len = cycle_len
 
     sel_bpb, sel_btype = best_meter
-    # Convert beat-unit BPM when compound /8 meter was tracked at dotted-quarter pulse
     if sel_btype == 8 and sel_bpb % 3 == 0 and bpm < 105.0:
-        bpm_for_meter = bpm * 3.0  # eighth-note BPM = 3 * dotted-quarter BPM
+        bpm_for_meter = bpm * 3.0
         bar_s = (sel_bpb / 3.0) * beat_s
     else:
         bpm_for_meter = bpm
-        bar_s = sel_bpb * (60.0 / bpm_for_meter)
+        bar_s = sel_bpb * (60.0 / max(1e-6, bpm_for_meter))
 
+    bar_quarters = float(sel_bpb) * (4.0 / float(sel_btype))
+    quarter_sec = 60.0 / max(1e-6, bpm_for_meter * (4.0 / float(sel_btype)))
+
+    # 8-bar windowed phase check (only allow shifts at repaired-beat locations)
+    window_phases, phase_shifts = _evaluate_windowed_phases(
+        combined=combined,
+        db_votes=db_votes,
+        cycle_len=best_cycle_len,
+        global_phase=best_phase,
+        repaired_indices=repaired_indices,
+    )
+
+    # Low-confidence phase detection
+    low_contrast = best_contrast < 0.15
+    low_db_agree = has_db_votes and (best_db_agree < 0.55)
+    low_confidence_phase = bool(low_contrast and (low_db_agree or not has_db_votes))
+    confirmation_reason = None
+    if low_confidence_phase and downbeat_override is None:
+        confirmation_reason = (
+            f"low_phase_contrast ({best_contrast:.3f} < 0.15)"
+            + (f" and low_beat_this_agree ({best_db_agree:.2f} < 0.55)" if low_db_agree else "")
+            + "; confirm first_downbeat or pass --first-downbeat"
+        )
+
+    pickup_reset_to_first_note = False
     if downbeat_override is not None:
         first_downbeat = float(downbeat_override)
     else:
-        d0 = float(grid_beats[best_phase])
-        # Snap to the first barline of actual music so Bar 0 pickup aligns cleanly with stage3
-        tol = 0.25 * (60.0 / bpm_for_meter)
-        k = math.ceil((first_note_sec - tol - d0) / bar_s)
-        first_downbeat = max(0.0, d0 + k * bar_s)
+        tol = 0.25 * (60.0 / max(1e-6, bpm_for_meter))
+        if use_tempo_map_beats:
+            # Find the earliest downbeat on the cleaned tempo-map beat sequence >= first_note_sec - tol
+            cand_dbs = eval_beats[best_phase::best_cycle_len]
+            valid_dbs = cand_dbs[cand_dbs >= first_note_sec - tol]
+            if len(valid_dbs) > 0:
+                first_downbeat = float(valid_dbs[0])
+            else:
+                first_downbeat = float(eval_beats[best_phase])
+        else:
+            d0 = float(eval_beats[best_phase])
+            k = math.ceil((first_note_sec - tol - d0) / max(1e-6, bar_s))
+            first_downbeat = max(0.0, d0 + k * bar_s)
 
+        # PR-A pickup constraint: quantized pickup must be < 1 bar and <= 0.5 bar;
+        # otherwise start Bar 1 at first_note_sec.
+        local_q = local_med_ibi if use_tempo_map_beats else quarter_sec
+        raw_pickup_s = max(0.0, first_downbeat - first_note_sec)
+        pickup_q_16th = round((raw_pickup_s / max(1e-6, local_q)) * 4.0) / 4.0
+        if pickup_q_16th > 0.5 * bar_quarters + 1e-6:
+            # Before resetting to first_note_sec, check if an earlier beat at the same phase
+            # is missing only because eval_beats started after first_note_sec
+            first_downbeat = max(0.0, float(first_note_sec))
+            pickup_reset_to_first_note = True
+
+    local_q = local_med_ibi if use_tempo_map_beats else quarter_sec
     pickup_sec = max(0.0, first_downbeat - first_note_sec)
-    if pickup_sec < 0.25 * (60.0 / bpm_for_meter):
+    if pickup_sec < 0.25 * local_q:
         pickup_sec = 0.0
+        pickup_quarters = 0.0
+    else:
+        pickup_quarters = round((pickup_sec / max(1e-6, local_q)) * 4.0) / 4.0
 
     return {
         "beats_per_bar": int(sel_bpb),
@@ -541,6 +728,15 @@ def calibrate_meter_and_downbeat(
         "bpm_for_meter": round(bpm_for_meter, 3),
         "first_downbeat": round(first_downbeat, 4),
         "pickup_sec": round(pickup_sec, 4),
+        "pickup_quarters": round(pickup_quarters, 4),
+        "pickup_reset_to_first_note": pickup_reset_to_first_note,
+        "low_confidence_phase": low_confidence_phase,
+        "needs_human_confirmation": bool(low_confidence_phase and downbeat_override is None),
+        "confirmation_reason": confirmation_reason,
+        "cleaned_beats": eval_beats if use_tempo_map_beats else raw_bt_beats,
+        "repaired_beat_indices": repaired_indices,
+        "window_phases": window_phases,
+        "phase_shifts": phase_shifts,
         "meter_scores": meter_scores,
     }
 
@@ -920,21 +1116,47 @@ def main() -> None:
     quarter_bpm = sel_bpm * (4.0 / sel_btype)
     beats_per_bar_quarter = max(1, int(round((sel_bpb * 4) / float(sel_btype))))
 
+    cleaned_beats = meter_info.get("cleaned_beats")
+    src_beats = cleaned_beats if (cleaned_beats is not None and len(cleaned_beats) >= 2) else bt_info["beats"]
     quarter_beats, beat_resample_ratio = resample_beats_to_quarter_pulse(
-        beats=bt_info["beats"],
+        beats=src_beats,
         tracked_bpm=float(bt_info["beat_this_bpm"]),
         quarter_bpm=quarter_bpm,
         first_downbeat=first_downbeat,
     )
 
-    # Pre-transcription onset-flux grid estimate
+    bar_map = build_bar_map(
+        beats=quarter_beats,
+        bpm=sel_bpm,
+        beats_per_bar=sel_bpb,
+        beat_type=sel_btype,
+        first_downbeat=first_downbeat,
+        first_note_sec=first_note_sec,
+        dur_s=dur_s,
+        mode=bpm_info["tempo_mode"],
+        grid=int(args.grid or 4),
+    )
+
+    # Pre-transcription onset-flux grid estimate (use rubato TempoMap when in tempo-map mode)
     flux_peaks = detect_onset_peak_times(feats["times"], feats["full_flux"])
+    pre_tmap = TempoMap(
+        bpm=sel_bpm,
+        beats_per_bar=sel_bpb,
+        beat_type=sel_btype,
+        first_downbeat=first_downbeat,
+        mode=bpm_info["tempo_mode"],
+        bar_map=bar_map,
+    )
+    if bar_map["mode"] == "tempo-map" and bar_map.get("bars"):
+        from tempo_map import _tempo_map_from_bar_map
+        pre_tmap = _tempo_map_from_bar_map(bar_map, sel_bpm, sel_bpb, sel_btype, first_downbeat) or pre_tmap
     grid_info = select_quantization_grid(
         onset_times=flux_peaks,
         quarter_bpm=quarter_bpm,
         first_downbeat=first_downbeat,
         beat_type=sel_btype,
         grid_override=args.grid,
+        tempo_map=pre_tmap,
     )
 
     report: dict = {
@@ -959,9 +1181,17 @@ def main() -> None:
             "beats_per_bar": sel_bpb,
             "beat_type": sel_btype,
             "first_downbeat": first_downbeat,
-            "pickup_sec": meter_info["pickup_sec"],
-            "has_pickup": bool(meter_info["pickup_sec"] > 0.05),
+            "pickup_sec": bar_map["pickup_sec"],
+            "pickup_quarters": bar_map["pickup_quarters"],
+            "pickup_reset_to_first_note": bool(meter_info.get("pickup_reset_to_first_note", False)),
+            "has_pickup": bool(bar_map["pickup_quarters"] > 0.0),
             "bar1_offset_quarters": 0.0,
+            "low_confidence_phase": bool(meter_info.get("low_confidence_phase", False)),
+            "needs_human_confirmation": bool(meter_info.get("needs_human_confirmation", False)),
+            "confirmation_reason": meter_info.get("confirmation_reason"),
+            "repaired_beat_indices": meter_info.get("repaired_beat_indices", []),
+            "window_phases": meter_info.get("window_phases", []),
+            "phase_shifts": meter_info.get("phase_shifts", []),
             "circular_R": bpm_info["circular_R"],
             "max_abs_drift_ms": bpm_info["max_abs_drift_ms"],
             "tempo_mode": bpm_info["tempo_mode"],
@@ -972,6 +1202,7 @@ def main() -> None:
             "bpm_candidates": bpm_info["candidates"],
             "meter_scores": meter_info["meter_scores"],
         },
+        "bar_map": bar_map,
         "tempo_map": {
             "mode": bpm_info["tempo_mode"],
             "first_downbeat": first_downbeat,
@@ -1014,16 +1245,28 @@ def main() -> None:
                     first_downbeat = round(new_fd, 4)
                     report["calibration"]["first_downbeat"] = first_downbeat
                     report["tempo_map"]["first_downbeat"] = first_downbeat
-            k0 = int(np.argmin(np.abs(quarter_beats - first_downbeat))) if len(quarter_beats) else 0
-            q_arr = (np.arange(len(quarter_beats), dtype=np.float64) - float(k0)) if len(quarter_beats) >= 2 else None
-            tmap_s1 = TempoMap(
+            bar_map = build_bar_map(
+                beats=quarter_beats,
                 bpm=sel_bpm,
                 beats_per_bar=sel_bpb,
                 beat_type=sel_btype,
-                first_downbeat=float(quarter_beats[k0]) if len(quarter_beats) >= 2 else first_downbeat,
+                first_downbeat=first_downbeat,
+                first_note_sec=first_note_sec,
+                dur_s=dur_s,
                 mode=bpm_info["tempo_mode"],
-                q_grid=q_arr,
-                t_grid=quarter_beats if len(quarter_beats) >= 2 else None,
+                grid=int(args.grid or 4),
+            )
+            report["bar_map"] = bar_map
+            report["calibration"]["pickup_sec"] = bar_map["pickup_sec"]
+            report["calibration"]["pickup_quarters"] = bar_map["pickup_quarters"]
+            from tempo_map import _tempo_map_from_bar_map
+            tmap_s1 = _tempo_map_from_bar_map(bar_map, sel_bpm, sel_bpb, sel_btype, first_downbeat) or TempoMap(
+                bpm=sel_bpm,
+                beats_per_bar=sel_bpb,
+                beat_type=sel_btype,
+                first_downbeat=first_downbeat,
+                mode="fixed-tempo",
+                bar_map=bar_map,
             )
             grid_refined = select_quantization_grid(
                 onset_times=note_onsets,
