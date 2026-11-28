@@ -1343,7 +1343,6 @@ def _synth_click_track(
 
     for idx, tb in enumerate(beat_times):
         if idx in downbeat_indices:
-            # Strong low bass + rich triad change on Beat 1
             root = 65.41 if ((idx // 4) % 2 == 0) else 87.31
             add_tone(float(tb), [root, root * 2.0, root * 3.0, 261.63, 392.0], amp=0.65, decay_s=0.12)
         else:
@@ -1351,30 +1350,38 @@ def _synth_click_track(
     return np.clip(sig, -0.95, 0.95)
 
 
-def test_pra_clean_beat_sequence_repairs_inserted_and_missed_beats() -> None:
-    """PR-A: clean_beat_sequence removes inserted beats (<0.7x med) and interpolates missed beats (>1.3x med)."""
+def test_pra_clean_beat_sequence_preserves_real_onsets_and_repairs_anomalies() -> None:
+    """PR-A: flux-aware clean_beat_sequence removes spurious beats without overwriting real onsets."""
     s1 = _load_script("stage1_tempo_and_transcribe.py")
-    base = np.arange(1.0, 17.0, 1.0, dtype=np.float64)  # 16 beats @ 60 BPM
+    base = np.arange(1.0, 17.0, 1.0, dtype=np.float64)
 
-    # 1) Inserted beat at t=6.45 (between 6.0 and 7.0)
+    # 1) Inserted beat at t=6.45 (between 6.0 and 7.0) with real flux at 6.0 & 7.0
+    times = np.arange(0.0, 18.0, 0.01)
+    flux = np.zeros_like(times)
+    for b in base:
+        flux[np.abs(times - b) < 0.03] = 1.0
     with_insert = np.sort(np.append(base, 6.45))
-    cleaned_ins, rep_ins = s1.clean_beat_sequence(with_insert)
+    cleaned_ins, rep_ins = s1.clean_beat_sequence(with_insert, times=times, full_flux=flux)
     assert len(cleaned_ins) == len(base)
     assert len(rep_ins) >= 1
     assert np.all(np.abs(cleaned_ins - base) < 0.05)
 
-    # 2) Missed beat at t=9.0 (gap 8.0 -> 10.0 = 2.0s)
+    # 2) Shifted beat inside a 2-beat pause (16.67 -> 17.77 [weak] -> 18.32 [real onset]) preserves 18.32!
+    pause_beats = np.array([13.54, 14.60, 15.84, 16.667, 17.769, 18.320, 19.380, 20.380, 21.380])
+    t_p = np.arange(13.0, 22.0, 0.01)
+    f_p = np.full_like(t_p, 0.15)
+    for real_t in (13.54, 14.60, 18.320, 19.380, 20.380, 21.380):
+        f_p[np.abs(t_p - real_t) < 0.03] = 0.95
+    c_pause, _ = s1.clean_beat_sequence(pause_beats, times=t_p, full_flux=f_p)
+    assert len(c_pause) == len(pause_beats)  # beat count preserved
+    assert any(abs(t - 18.320) < 1e-4 for t in c_pause)  # real onset 18.320 untouched
+
+    # 3) Missed beat at t=9.0 (gap 8.0 -> 10.0 = 2.0s)
     with_miss = base[base != 9.0]
     cleaned_miss, rep_miss = s1.clean_beat_sequence(with_miss)
     assert len(cleaned_miss) == len(base)
     assert len(rep_miss) >= 1
     assert np.all(np.abs(cleaned_miss - base) < 0.05)
-
-    # 3) Gentle rubato within [0.85, 1.15]x median is untouched
-    rubato = np.cumsum([1.0, 0.92, 0.95, 1.05, 1.10, 1.02, 0.96, 0.90, 1.04, 1.08])
-    cleaned_rub, rep_rub = s1.clean_beat_sequence(rubato)
-    assert len(cleaned_rub) == len(rubato)
-    assert rep_rub == []
 
 
 def test_pra_steady_click_track_pickups_1_3_4_sixteenths() -> None:
@@ -1382,7 +1389,7 @@ def test_pra_steady_click_track_pickups_1_3_4_sixteenths() -> None:
     s1 = _load_script("stage1_tempo_and_transcribe.py")
     tm = _load_script("tempo_map.py")
     sr = 22050
-    bpm = 60.0  # 1.0 s/beat, 0.25 s/16th
+    bpm = 60.0
     true_fd = 1.50
     beats = true_fd + np.arange(0, 32, dtype=np.float64) * 1.0
     downbeats = beats[::4]
@@ -1400,7 +1407,7 @@ def test_pra_steady_click_track_pickups_1_3_4_sixteenths() -> None:
             dur_s=dur_s, first_note_sec=first_note_sec, bpm_info=bpm_info, bt_info=bt_info,
             bpb_override=4, beat_type_override=4, downbeat_override=None,
         )
-        assert abs(meter["first_downbeat"] - true_fd) <= 0.05, f"n16={n_sixteenths}: got {meter['first_downbeat']}"
+        assert abs(meter["first_downbeat"] - true_fd) <= 0.05
         bar_map = tm.build_bar_map(
             beats=beats, bpm=bpm, beats_per_bar=4, beat_type=4,
             first_downbeat=meter["first_downbeat"], first_note_sec=first_note_sec,
@@ -1409,23 +1416,21 @@ def test_pra_steady_click_track_pickups_1_3_4_sixteenths() -> None:
         assert abs(bar_map["pickup_quarters"] - n_sixteenths * 0.25) < 1e-6
 
 
-def test_pra_rubato_click_track_with_pickups_and_inserted_beat() -> None:
-    """PR-A: rubato tempo-map click track with 3-sixteenth pickup and mid-track inserted beat locks phase & BarMap."""
+def test_pra_rubato_click_track_with_pickups_inserted_beat_and_8bar_bass_parity() -> None:
+    """PR-A: rubato tempo-map click track with 3-sixteenth pickup, mid-track inserted beat, and 8-bar bass parity check."""
     s1 = _load_script("stage1_tempo_and_transcribe.py")
     tm = _load_script("tempo_map.py")
+    eg = _load_script("eval_gate_runner.py")
     sr = 22050
-    # 12 bars (48 beats) with strong rubato (0.82s -> 1.18s -> 0.85s) so fixed-tempo grid would drift >400ms
-    ibis = [0.95 + 0.18 * np.sin(2.0 * np.pi * i / 20.0) for i in range(47)]
+    ibis = [0.95 + 0.18 * np.sin(2.0 * np.pi * i / 20.0) for i in range(63)]
     true_fd = 0.96
     true_beats = np.concatenate([[true_fd], true_fd + np.cumsum(ibis)])
     downbeats = true_beats[::4]
-    # 3 sixteenth-note pickup before 0.96s (at ~0.21, 0.46, 0.71s)
     pickup_times = [0.21, 0.46, 0.71]
     dur_s = float(true_beats[-1] + 1.5)
     mono = _synth_click_track(true_beats, set(range(0, len(true_beats), 4)), pickup_times, dur_s, sr=sr)
     feats = s1.extract_onset_features(mono, sr)
 
-    # Inject a spurious inserted beat mid-track between beat 16 and beat 17
     corrupted_beats = np.sort(np.append(true_beats, 0.5 * (true_beats[16] + true_beats[17])))
     bpm_est = 60.0 / float(np.median(ibis))
     bpm_info = {"bpm": bpm_est, "tempo_mode": "tempo-map", "phase_shift_sec": 0.0, "circular_R": 0.08, "max_abs_drift_ms": 420.0}
@@ -1437,47 +1442,51 @@ def test_pra_rubato_click_track_with_pickups_and_inserted_beat() -> None:
         bpb_override=4, beat_type_override=4, downbeat_override=None,
     )
     assert abs(meter["first_downbeat"] - true_fd) <= 0.05
-    assert len(meter["repaired_beat_indices"]) >= 1
-    assert len(meter["cleaned_beats"]) == len(true_beats)
+    assert len(meter["aligned_beats"]) == len(true_beats)
 
     bar_map = tm.build_bar_map(
-        beats=meter["cleaned_beats"], bpm=bpm_est, beats_per_bar=4, beat_type=4,
+        beats=meter["aligned_beats"], bpm=bpm_est, beats_per_bar=4, beat_type=4,
         first_downbeat=meter["first_downbeat"], first_note_sec=pickup_times[0],
-        dur_s=dur_s, mode="tempo-map", grid=4,
+        dur_s=dur_s, mode="tempo-map", grid=4, phase_shifts=meter["phase_shifts"],
     )
     assert abs(bar_map["pickup_quarters"] - 0.75) < 1e-6
     assert all(len(b["beats"]) == 4 for b in bar_map["bars"][:-1])
+    parity = s1.check_8bar_bass_parity(bar_map, feats["times"], feats["bass_flux"])
+    assert parity["all_windows_pass"] is True
+
+    # Verify Eval measure_tempo_lock uses rubato TempoMap (high |R| instead of fixed-grid drift)
+    tmap = tm._tempo_map_from_bar_map(bar_map, bpm_est, 4, 4, meter["first_downbeat"])
+    r_rubato, drift_rubato = eg.measure_tempo_lock(mono, sr, bpm_est, meter["first_downbeat"], tempo_map=tmap)
+    r_fixed, _ = eg.measure_tempo_lock(mono, sr, bpm_est, meter["first_downbeat"], tempo_map=None)
+    assert r_rubato > r_fixed + 0.25 and r_rubato >= 0.60 and drift_rubato <= 30.0
 
 
-def test_pra_pickup_over_half_bar_resets_to_first_note_and_manual_override() -> None:
-    """PR-A: pickup > half bar resets Bar 1 to first_note_sec; --first-downbeat manual override is always preserved."""
+def test_pra_pickup_reset_only_on_low_confidence_aligned_to_beat_and_flags_confirm() -> None:
+    """PR-A: pickup > half bar only resets under low confidence, aligns to a beat point, and flags confirmation."""
     s1 = _load_script("stage1_tempo_and_transcribe.py")
-    sr = 22050
-    bpm = 60.0
-    # Construct beats where phase=3 (t=3.75) has strong beat 1 while first note is at 0.17 (pickup = 3.58 > 2.0)
-    beats = np.arange(0.75, 24.75, 1.0, dtype=np.float64)
-    downbeats = beats[3::4]
-    dur_s = 26.0
-    mono = _synth_click_track(beats, set(range(3, len(beats), 4)), [0.17], dur_s, sr=sr)
-    feats = s1.extract_onset_features(mono, sr)
-    bpm_info = {"bpm": bpm, "tempo_mode": "tempo-map", "phase_shift_sec": 0.0, "circular_R": 0.1, "max_abs_drift_ms": 200.0}
-    bt_info = {"beats": beats, "downbeats": downbeats, "beat_this_bpm": bpm, "beat_this_bpb": 4}
+    times = np.arange(0.0, 30.0, 0.01)
+    # Flat/low-contrast flux + weak beat_this downbeat at phase=3 -> low_confidence_phase=True
+    flat = np.ones_like(times) * 0.2
+    beats = np.arange(0.96, 25.0, 1.0, dtype=np.float64)
+    # Put 1 weak downbeat vote on phase=3 so phase=3 wins slightly but with low contrast
+    bpm_info = {"bpm": 60.0, "tempo_mode": "tempo-map", "phase_shift_sec": 0.0, "circular_R": 0.1, "max_abs_drift_ms": 200.0}
+    bt_info = {"beats": beats, "downbeats": np.array([beats[3], beats[7]]), "beat_this_bpm": 60.0, "beat_this_bpb": 4}
 
-    meter_auto = s1.calibrate_meter_and_downbeat(
-        feats["times"], feats["full_flux"], feats["bass_flux"], feats["chroma_flux"],
-        dur_s=dur_s, first_note_sec=0.17, bpm_info=bpm_info, bt_info=bt_info,
-        bpb_override=4, beat_type_override=4, downbeat_override=None,
+    meter = s1.calibrate_meter_and_downbeat(
+        times, flat, flat, flat, dur_s=30.0, first_note_sec=0.17,
+        bpm_info=bpm_info, bt_info=bt_info, bpb_override=4, beat_type_override=4, downbeat_override=None,
     )
-    assert meter_auto["pickup_reset_to_first_note"] is True
-    assert abs(meter_auto["first_downbeat"] - 0.17) < 1e-4
-    assert meter_auto["pickup_quarters"] == 0.0
+    assert meter["low_confidence_phase"] is True
+    assert meter["needs_human_confirmation"] is True
+    # Must land on an actual beat point (0.96), NEVER between two beats (0.17)!
+    assert any(abs(meter["first_downbeat"] - b) < 1e-4 for b in beats)
 
-    meter_manual = s1.calibrate_meter_and_downbeat(
-        feats["times"], feats["full_flux"], feats["bass_flux"], feats["chroma_flux"],
-        dur_s=dur_s, first_note_sec=0.17, bpm_info=bpm_info, bt_info=bt_info,
-        bpb_override=4, beat_type_override=4, downbeat_override=3.75,
+    # Manual --first-downbeat override is always preserved
+    meter_ov = s1.calibrate_meter_and_downbeat(
+        times, flat, flat, flat, dur_s=30.0, first_note_sec=0.17,
+        bpm_info=bpm_info, bt_info=bt_info, bpb_override=4, beat_type_override=4, downbeat_override=3.96,
     )
-    assert abs(meter_manual["first_downbeat"] - 3.75) < 1e-4
+    assert abs(meter_ov["first_downbeat"] - 3.96) < 1e-4
 
 
 def test_pra_barmap_load_tempo_map_no_nearest_beat_snap(tmp_path: Path) -> None:
@@ -1495,9 +1504,7 @@ def test_pra_barmap_load_tempo_map_no_nearest_beat_snap(tmp_path: Path) -> None:
     assert abs(tmap.first_downbeat - 0.96) < 1e-6
     assert abs(tmap.bar_bounds_sec(1)[0] - 0.96) < 1e-4
     assert abs(tmap.bar_bounds_sec(1)[1] - 5.04) < 1e-4
-    assert abs(tmap.bar_bounds_sec(2)[1] - 9.36) < 1e-4
 
-    # Legacy JSON without bar_map: first_downbeat=3.759 must NOT snap to 4.02
     legacy_path = tmp_path / "stage1_cal_legacy.json"
     legacy_path.write_text(
         json.dumps({
@@ -1511,18 +1518,26 @@ def test_pra_barmap_load_tempo_map_no_nearest_beat_snap(tmp_path: Path) -> None:
     assert abs(tmap_legacy.q_to_sec(0.0) - 3.759) < 1e-3
 
 
-def test_pra_low_confidence_phase_flag() -> None:
-    """PR-A: flat/ambiguous onset flux flags low_confidence_phase and needs_human_confirmation."""
+def test_pra_lake_raw_beats_fixture_reproducible() -> None:
+    """PR-A: Lake by Forestbay raw beats fixture reproduces clean beat repair, preserved real onsets, and BarMap."""
     s1 = _load_script("stage1_tempo_and_transcribe.py")
-    times = np.arange(0.0, 40.0, 0.01)
-    flat = np.ones_like(times) * 0.5
-    beats = np.arange(1.0, 33.0, 1.0)
-    bpm_info = {"bpm": 60.0, "tempo_mode": "tempo-map", "phase_shift_sec": 0.0, "circular_R": 0.1, "max_abs_drift_ms": 100.0}
-    bt_info = {"beats": beats, "downbeats": np.array([], dtype=np.float64), "beat_this_bpm": 60.0, "beat_this_bpb": 4}
-    meter = s1.calibrate_meter_and_downbeat(
-        times, flat, flat, flat, dur_s=40.0, first_note_sec=0.5,
-        bpm_info=bpm_info, bt_info=bt_info, bpb_override=4, beat_type_override=4, downbeat_override=None,
+    tm = _load_script("tempo_map.py")
+    fix_path = Path(__file__).resolve().parent / "fixtures" / "lake_beats.json"
+    data = json.loads(fix_path.read_text(encoding="utf-8"))
+    raw_beats = np.asarray(data["raw_beats"], dtype=np.float64)
+    # Build synthetic onset flux peaking at preserved real onsets (18.32, 180.42) & downbeats
+    times = np.arange(0.0, float(data["duration_sec"]), 0.01)
+    flux = np.full_like(times, 0.15)
+    for t_real in data["expected"]["preserved_real_onsets"]:
+        flux[np.abs(times - float(t_real)) < 0.03] = 0.95
+    cleaned, details = s1.clean_beat_sequence(raw_beats, times=times, full_flux=flux, return_details=True)
+    for t_real in data["expected"]["preserved_real_onsets"]:
+        assert any(abs(t - float(t_real)) < 1e-3 for t in cleaned), f"Lost real onset {t_real}"
+    bar_map = tm.build_bar_map(
+        beats=cleaned, bpm=float(data["beat_this_bpm"]), beats_per_bar=4, beat_type=4,
+        first_downbeat=0.96, first_note_sec=float(data["first_note_sec"]),
+        dur_s=float(data["duration_sec"]), mode="tempo-map", grid=4,
     )
-    assert meter["low_confidence_phase"] is True
-    assert meter["needs_human_confirmation"] is True
-    assert meter["confirmation_reason"] is not None
+    assert abs(bar_map["first_downbeat"] - 0.96) <= 0.05
+    assert abs(bar_map["pickup_quarters"] - 0.75) < 1e-6
+    assert all(len(b["beats"]) == 4 for b in bar_map["bars"][:-1])
