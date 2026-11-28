@@ -15,7 +15,7 @@ import soundfile as sf
 
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-from tempo_map import load_tempo_map
+from tempo_map import TempoMap, load_tempo_map
 from style_analyzer import load_style_profile
 
 STEP_MAP = {"C": 0, "D": 2, "E": 4, "F": 5, "G": 7, "A": 9, "B": 11}
@@ -139,6 +139,235 @@ def evaluate_s4_r2_acoustic_match(
     if env_corr >= 0.70 and tail_snr >= 60.0:
         return "PASS"
     return "WARN"
+
+
+def _compute_bass_onset_flux(mono: np.ndarray, sr: int) -> tuple[np.ndarray, np.ndarray]:
+    """Compute 10 ms bass onset spectral flux (45-260 Hz) for audio-grounded BarMap phase checking."""
+    n_fft = 2048
+    hop = max(1, int(round(sr * 0.01)))
+    nf = (len(mono) - n_fft) // hop + 1
+    if nf < 4:
+        return np.zeros(1, dtype=np.float64), np.zeros(1, dtype=np.float64)
+    win = np.hanning(n_fft).astype(np.float32)
+    freqs = np.fft.rfftfreq(n_fft, 1.0 / sr)
+    bass_mask = (freqs >= 45.0) & (freqs <= 260.0)
+    bass_flux = np.zeros(nf - 1, dtype=np.float64)
+    prev_bass: np.ndarray | None = None
+    chunk_frames = 2048
+    for f0 in range(0, nf, chunk_frames):
+        f1 = min(nf, f0 + chunk_frames)
+        idx = np.arange(n_fft)[None, :] + np.arange(f0, f1)[:, None] * hop
+        frames = mono[idx].astype(np.float32) * win[None, :]
+        mag = np.abs(np.fft.rfft(frames, axis=1))[:, bass_mask]
+        log_bass = np.log1p(1000.0 * mag)
+        if prev_bass is not None:
+            bass_flux[f0 - 1] = float(np.mean(np.maximum(0.0, log_bass[0] - prev_bass)))
+        if len(log_bass) > 1:
+            bass_flux[f0 : f1 - 1] = np.mean(np.maximum(0.0, np.diff(log_bass, axis=0)), axis=1)
+        prev_bass = log_bass[-1]
+    times = (np.arange(1, nf) * hop + 0.5 * n_fft) / float(sr)
+    return times, bass_flux
+
+
+def _merge_bar_ranges(ranges: list[tuple[int, int]]) -> list[str]:
+    if not ranges:
+        return []
+    ranges = sorted(ranges)
+    merged = [list(ranges[0])]
+    for s, e in ranges[1:]:
+        if s <= merged[-1][1] + 1:
+            merged[-1][1] = max(merged[-1][1], e)
+        else:
+            merged.append([s, e])
+    return [f"bars {s}-{e}" for s, e in merged]
+
+
+def evaluate_audio_phase_windows(
+    mono: np.ndarray,
+    sr: int,
+    tmap: TempoMap,
+    num_full_bars: int,
+    stage1_cal: dict | None = None,
+    bars_per_window: int = 8,
+    half_bar_ratio: float = 1.15,
+) -> dict:
+    """PR-E1: Compare BarMap Beat 1 bass onset energy vs other beats in 8-bar windows.
+
+    Detects BOTH:
+      1. Odd-beat misalignment (in 4/4: Beats 2&4 > Beats 1&3; in other meters: Beat 1 < mean other beats).
+      2. Exact 2-beat (half-bar) shift in 4/4 (Beats 1&3 >= Beats 2&4, but Beat 3 > Beat 1 * 1.15).
+    Also suggests an actionable `--first-downbeat` candidate when the opening bars are misaligned.
+    """
+    times, bass_flux = _compute_bass_onset_flux(mono, sr)
+    if len(times) < 4 or num_full_bars < 3:
+        return {
+            "verdict": "PASS",
+            "windows": [],
+            "misaligned_bar_ranges": [],
+            "half_bar_shift_ranges": [],
+            "suggested_first_downbeat": None,
+        }
+
+    def sample_at(beat_ts: list[float], half_win_s: float = 0.05) -> list[float]:
+        out = []
+        for tb in beat_ts:
+            i0 = int(np.searchsorted(times, tb - half_win_s, side="left"))
+            i1 = int(np.searchsorted(times, tb + half_win_s, side="right"))
+            out.append(float(np.max(bass_flux[i0:i1])) if i1 > i0 else 0.0)
+        return out
+
+    bar_map = (stage1_cal or {}).get("bar_map") or (tmap.bar_map if isinstance(tmap.bar_map, dict) else None)
+    bpb_q = max(2, int(round(tmap.bar_quarters)))
+    bar_entries: list[tuple[int, list[float]]] = []
+    if isinstance(bar_map, dict) and isinstance(bar_map.get("bars"), list) and bar_map["bars"]:
+        for b in bar_map["bars"]:
+            bts = [float(x) for x in (b.get("beats") or [])]
+            if len(bts) == bpb_q:
+                bar_entries.append((int(b["bar"]), bts))
+    else:
+        for m in range(1, num_full_bars + 1):
+            t0, t1 = tmap.bar_bounds_sec(m)
+            step = (t1 - t0) / float(bpb_q)
+            bar_entries.append((m, [t0 + k * step for k in range(bpb_q)]))
+
+    windows: list[dict] = []
+    fail_spans: list[tuple[int, int]] = []
+    half_bar_spans: list[tuple[int, int]] = []
+
+    for w0 in range(0, len(bar_entries), bars_per_window):
+        chunk = bar_entries[w0 : w0 + bars_per_window]
+        if len(chunk) < 3:
+            continue
+        acc = [[] for _ in range(bpb_q)]
+        for _, bts in chunk:
+            fv = sample_at(bts)
+            for k in range(bpb_q):
+                acc[k].append(fv[k])
+        means = [float(np.mean(v)) for v in acc]
+        b_start, b_end = int(chunk[0][0]), int(chunk[-1][0])
+
+        if bpb_q == 4:
+            odd_ok = (means[0] + means[2]) >= (means[1] + means[3])
+            half_bar = bool(odd_ok and (means[2] > means[0] * half_bar_ratio))
+            if not odd_ok:
+                win_status = "FAIL"
+                fail_spans.append((b_start, b_end))
+            elif half_bar:
+                win_status = "WARN"
+                half_bar_spans.append((b_start, b_end))
+            else:
+                win_status = "PASS"
+        else:
+            other_mean = float(np.mean(means[1:])) if len(means) > 1 else 0.0
+            if means[0] < other_mean * 0.95:
+                win_status = "FAIL"
+                fail_spans.append((b_start, b_end))
+                half_bar = False
+            else:
+                win_status = "PASS"
+                half_bar = False
+
+        windows.append(
+            {
+                "bar_start": b_start,
+                "bar_end": b_end,
+                "beat_bass_means": [round(m, 4) for m in means],
+                "status": win_status,
+                "half_bar_shift_suspected": half_bar,
+            }
+        )
+
+    misaligned_ranges = _merge_bar_ranges(fail_spans)
+    half_bar_ranges = _merge_bar_ranges(half_bar_spans)
+    n_win = max(1, len(windows))
+    opening_failed = bool(windows and windows[0]["status"] == "FAIL")
+
+    if opening_failed or len(fail_spans) >= 2 or (len(fail_spans) / n_win) > 0.30:
+        verdict = "FAIL"
+    elif fail_spans or half_bar_spans:
+        verdict = "WARN"
+    else:
+        verdict = "PASS"
+
+    # Suggest actionable --first-downbeat when phase fails
+    suggested_fd: float | None = None
+    if verdict == "FAIL":
+        first_note_sec = float((stage1_cal or {}).get("first_note_sec", 0.0))
+        raw_qb = ((stage1_cal or {}).get("tempo_map") or {}).get("quarter_beats") or []
+        if isinstance(raw_qb, list) and len(raw_qb) >= bpb_q * 4:
+            qb_arr = np.asarray(raw_qb[: min(len(raw_qb), bpb_q * 8)], dtype=np.float64)
+            fv_open = sample_at([float(x) for x in qb_arr])
+            med_ibi = float(np.median(np.diff(qb_arr))) if len(qb_arr) >= 2 else tmap.quarter_sec
+            best_sc = -1e9
+            for p in range(bpb_q):
+                t_cand = float(qb_arr[p])
+                pq = max(0.0, t_cand - first_note_sec) / max(1e-6, med_ibi)
+                if pq > 0.5 * bpb_q + 0.25:
+                    continue
+                b1 = float(np.mean(fv_open[p::bpb_q]))
+                other = [fv_open[i] for i in range(len(fv_open)) if i % bpb_q != p]
+                sc = b1 - (float(np.mean(other)) if other else 0.0)
+                if sc > best_sc:
+                    best_sc = sc
+                    suggested_fd = round(t_cand, 2)
+        elif bar_entries:
+            # Fallback: pick strongest beat in Bar 1
+            b1_beats = bar_entries[0][1]
+            fv1 = sample_at(b1_beats)
+            suggested_fd = round(float(b1_beats[int(np.argmax(fv1))]), 2)
+
+    return {
+        "verdict": verdict,
+        "windows": windows,
+        "misaligned_bar_ranges": misaligned_ranges,
+        "half_bar_shift_ranges": half_bar_ranges,
+        "suggested_first_downbeat": suggested_fd,
+    }
+
+
+def apply_draft_watermark_to_pdf(pdf_path: Path, label: str = "DRAFT — EVAL FAILED") -> dict:
+    """Stamp a visible DRAFT watermark on every page of `pdf_path` when blocking Eval Gates fail.
+
+    Uses pypdf + reportlab when available; falls back to writing a companion DRAFT_WARNING.txt
+    if optional PDF libraries are not installed so the blocking gate never crashes.
+    """
+    pdf_path = Path(pdf_path)
+    if not pdf_path.is_file():
+        return {"watermarked": False, "method": "missing_pdf"}
+    try:
+        import io
+        from pypdf import PdfReader, PdfWriter
+        from reportlab.lib.colors import Color
+        from reportlab.pdfgen import canvas
+
+        reader = PdfReader(str(pdf_path))
+        writer = PdfWriter()
+        for page in reader.pages:
+            w = float(page.mediabox.width)
+            h = float(page.mediabox.height)
+            buf = io.BytesIO()
+            c = canvas.Canvas(buf, pagesize=(w, h))
+            c.saveState()
+            c.setFillColor(Color(0.85, 0.1, 0.1, alpha=0.22))
+            c.setFont("Helvetica-Bold", 48)
+            c.translate(w * 0.5, h * 0.5)
+            c.rotate(35)
+            c.drawCentredString(0, 0, label)
+            c.restoreState()
+            c.save()
+            buf.seek(0)
+            wm_page = PdfReader(buf).pages[0]
+            page.merge_page(wm_page)
+            writer.add_page(page)
+        tmp_out = pdf_path.with_suffix(".draft_tmp.pdf")
+        with tmp_out.open("wb") as fh:
+            writer.write(fh)
+        tmp_out.replace(pdf_path)
+        return {"watermarked": True, "method": "pypdf_reportlab", "pages": len(reader.pages)}
+    except Exception as exc:
+        warn_file = pdf_path.with_name(pdf_path.stem + "_DRAFT_WARNING.txt")
+        warn_file.write_text(f"{label}\nPDF watermark fallback ({exc})\n", encoding="utf-8")
+        return {"watermarked": False, "method": "sidecar_warning", "warning_file": str(warn_file)}
 
 
 def main() -> None:
@@ -275,7 +504,8 @@ def main() -> None:
         max_voices_per_hand = max(max_voices_per_hand, len(vh1), len(vh2))
         if is_pickup:
             uniq = set(vdur.values())
-            if not uniq or len(uniq) > 1 or not (0 < next(iter(uniq)) < full_bar_units):
+            max_pickup_units = max(1, full_bar_units // 2)
+            if not uniq or len(uniq) > 1 or not (0 < next(iter(uniq)) <= max_pickup_units):
                 dur_errors += 1
                 pickup_aligned = False
         else:
@@ -370,8 +600,26 @@ def main() -> None:
     else:
         s1_tempo_status = "FAIL"
 
+    # Check BarMap pickup <= half bar as well as XML Bar 0
+    bm_pickup_q = float(((stage1_cal.get("bar_map") or {}).get("pickup_quarters", 0.0)) or 0.0)
+    pickup_exceeds_half_bar = bool(bm_pickup_q > 0.5 * tmap.bar_quarters + 1e-6) or (not pickup_aligned)
+    if pickup_exceeds_half_bar:
+        pickup_aligned = False
+
+    audio_phase = evaluate_audio_phase_windows(
+        mono=m_o,
+        sr=sr_o,
+        tmap=tmap,
+        num_full_bars=num_full_bars,
+        stage1_cal=stage1_cal,
+    )
+
     other_beats = beat_onsets[1:] if len(beat_onsets) > 1 else [0]
-    if not s1_req_db_peak:
+    if pickup_exceeds_half_bar or audio_phase["verdict"] == "FAIL":
+        s1_downbeat_status = "FAIL"
+    elif audio_phase["verdict"] == "WARN":
+        s1_downbeat_status = "WARN"
+    elif not s1_req_db_peak:
         s1_downbeat_status = "PASS" if pickup_aligned else "WARN"
     elif pickup_aligned and beat_onsets[0] > max(other_beats):
         s1_downbeat_status = "PASS"
@@ -401,7 +649,20 @@ def main() -> None:
         "s0_mono_coherence": (s0_mono, {"mono_cancel_gt6dB_pct": cancel_pct, "selected": rec_name}),
         "s0_leading_note": (s0_lead, {"first_note_sec": cand["first_note_sec"], "pad2s_verified": pad2s_verified}),
         "s1_tempo_lock": (s1_tempo_status, {"bpm": args.bpm, "tempo_mode": tmap.mode, "circular_R": r_val, "max_drift_ms": max_drift_ms}),
-        "s1_downbeat_meter": (s1_downbeat_status, {"beats_per_bar": args.beats_per_bar, "beat_type": beat_type, "beat_onsets": beat_onsets, "pickup_aligned": pickup_aligned}),
+        "s1_downbeat_meter": (
+            s1_downbeat_status,
+            {
+                "beats_per_bar": args.beats_per_bar,
+                "beat_type": beat_type,
+                "beat_onsets": beat_onsets,
+                "pickup_aligned": pickup_aligned,
+                "pickup_exceeds_half_bar": pickup_exceeds_half_bar,
+                "audio_phase_verdict": audio_phase["verdict"],
+                "misaligned_bar_ranges": audio_phase["misaligned_bar_ranges"],
+                "half_bar_shift_ranges": audio_phase["half_bar_shift_ranges"],
+                "suggested_first_downbeat": audio_phase["suggested_first_downbeat"],
+            },
+        ),
         "s1_grid_cleanliness": ("PASS" if spurious_pct < s1_sp16_pass else ("WARN" if spurious_pct <= s1_sp16_warn else "FAIL"), {"spurious_16_32_pct": round(spurious_pct, 2)}),
         "s2_clash_ghost_audit": ("PASS" if pitch_audit["confirmed_ghost_count"] == 0 else "FAIL", {"confirmed_ghosts": pitch_audit["confirmed_ghost_count"]}),
         "s2_out_of_scale_verify": ("PASS" if pitch_audit["out_of_scale_checked_pct"] == 100.0 else "FAIL", {"oos_count": pitch_audit["out_of_scale_count"], "weak_oos": pitch_audit["weak_out_of_scale_count"]}),
