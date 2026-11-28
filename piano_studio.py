@@ -534,7 +534,51 @@ def main() -> None:
                     ],
                 )
                 manifest = load_manifest(manifest_path)
-                if manifest.get("bar_overrides"):
+                s1_prop = manifest.get("stage1_repair_proposal")
+                if (
+                    isinstance(s1_prop, dict)
+                    and s1_prop.get("suggested_first_downbeat") is not None
+                    and args.first_downbeat is None
+                ):
+                    sfd_str = f"{float(s1_prop['suggested_first_downbeat']):.2f}"
+                    print(f"Auto-repair: re-running Stage 1 with --first-downbeat {sfd_str} ...")
+                    s1_retry = [
+                        py, str(SCRIPTS_DIR / "stage1_tempo_and_transcribe.py"),
+                        "--audio", str(best_audio), "--out-dir", str(baseline_dir),
+                        "--triage", str(triage_json), "--engine", args.engine,
+                        "--device", args.device, "--mode", args.mode,
+                        "--first-downbeat", sfd_str, "--skip-musicxml",
+                    ]
+                    if args.bpm is not None:
+                        s1_retry.extend(["--bpm", str(args.bpm)])
+                    if args.beats_per_bar is not None:
+                        s1_retry.extend(["--beats-per-bar", str(args.beats_per_bar)])
+                    if args.beat_type is not None:
+                        s1_retry.extend(["--beat-type", str(args.beat_type)])
+                    _run_step("Stage 1 (Auto-Repair First Downbeat)", s1_retry)
+                    t0 = sfd_str
+                    s3_retry_fd = [
+                        py, str(SCRIPTS_DIR / "stage3_engrave_study_score.py"),
+                        "--midi", str(midi_for_stage3), "--audio", str(best_audio),
+                        "--title", title, "--bpm", bpm, "--beats-per-bar", bpb, "--beat-type", btype,
+                        "--grid", grid, "--first-downbeat", t0, "--stage1-cal", str(cal_json),
+                        "--key-fifths", key_fifths, "--dynamics-csv", str(dynamics_csv),
+                        "--style-profile", str(style_profile_arg), "--out-xml", str(study_xml),
+                    ]
+                    if not args.skip_pdf:
+                        s3_retry_fd.extend(["--out-pdf", str(study_pdf)])
+                    if args.musescore:
+                        s3_retry_fd.extend(["--musescore", args.musescore])
+                    _run_step("Stage 3 (Auto-Repair First Downbeat)", s3_retry_fd)
+                    eval_cmd_retry = [
+                        (sfd_str if i > 0 and eval_cmd[i - 1] == "--first-downbeat" else tok)
+                        for i, tok in enumerate(eval_cmd)
+                    ]
+                    proc = subprocess.run(eval_cmd_retry)
+                    set_stage_status(manifest, "stage5_ab_and_eval", "done" if proc.returncode == 0 else "failed")
+                    save_manifest(manifest_path, manifest)
+
+                if proc.returncode != 0 and manifest.get("bar_overrides"):
                     print("Re-engraving Stage 3 & re-evaluating with local bar_overrides...")
                     s3_retry = [
                         py, str(SCRIPTS_DIR / "stage3_engrave_study_score.py"),
@@ -554,8 +598,20 @@ def main() -> None:
                     set_stage_status(manifest, "stage5_ab_and_eval", "done" if proc.returncode == 0 else "failed")
                     save_manifest(manifest_path, manifest)
             if proc.returncode != 0:
-                print(f"\nPipeline finished with Eval Gate warnings/failures. Inspect: {eval_json}")
-                sys.exit(proc.returncode)
+                # Blocking Eval Gate failure: stamp DRAFT watermark on PDF & surface actionable fix
+                if study_pdf.is_file():
+                    from eval_gate_runner import apply_draft_watermark_to_pdf
+                    wm_res = apply_draft_watermark_to_pdf(study_pdf)
+                    manifest["artifacts"]["pdf_draft_watermark"] = wm_res
+                    save_manifest(manifest_path, manifest)
+                    print(f"[BLOCKING GATE] Stamped DRAFT watermark on {study_pdf} ({wm_res.get('method')}).")
+                if eval_json.is_file():
+                    from bar_repair_loop import propose_stage1_repairs
+                    s1_hint = propose_stage1_repairs(json.loads(eval_json.read_text(encoding="utf-8")))
+                    if s1_hint:
+                        print(f"[ACTIONABLE FIX] 建议重跑 Stage 1: {s1_hint['cli_flag']} (错位区间: {s1_hint['misaligned_bar_ranges']})")
+                print(f"\nPipeline halted by blocking Eval Gate FAIL. Inspect: {eval_json}")
+                sys.exit(proc.returncode or 1)
         else:
             reason = "missing_study_pdf" if not study_pdf.is_file() else "missing_pitch_audit"
             print(f"\n[SKIPPED] Stage 5.2 Eval Gate skipped ({reason}).")

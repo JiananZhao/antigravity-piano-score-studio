@@ -616,11 +616,14 @@ def check_8bar_bass_parity(
     times: np.ndarray,
     bass_flux: np.ndarray,
     bars_per_window: int = 8,
+    half_bar_ratio: float = 1.15,
 ) -> dict:
-    """Verify per 8-bar window whether bass onset energy falls on Beats 1 & 3 (4/4) rather than 2 & 4."""
+    """Verify per 8-bar window both 1&3 vs 2&4 parity and Beat 1 vs Beat 3 (2-beat half-bar shift)."""
     bars = bar_map.get("bars") or []
     full_bars = [b for b in bars if len(b.get("beats") or []) == 4]
     windows: list[dict] = []
+    odd_shift_windows: list[str] = []
+    half_bar_shift_windows: list[str] = []
     for w0 in range(0, len(full_bars), bars_per_window):
         chunk = full_bars[w0 : w0 + bars_per_window]
         if len(chunk) < 3:
@@ -633,16 +636,29 @@ def check_8bar_bass_parity(
                 b_vals[k].append(float(fv[k]))
         means = [float(np.mean(v)) for v in b_vals]
         strong_13 = (means[0] + means[2]) >= (means[1] + means[3])
+        half_bar_suspected = bool(strong_13 and (means[2] > means[0] * half_bar_ratio))
+        label = f"bars {int(chunk[0]['bar'])}-{int(chunk[-1]['bar'])}"
+        if not strong_13:
+            odd_shift_windows.append(label)
+        elif half_bar_suspected:
+            half_bar_shift_windows.append(label)
         windows.append(
             {
                 "bar_start": int(chunk[0]["bar"]),
                 "bar_end": int(chunk[-1]["bar"]),
                 "beat_bass_means": [round(m, 4) for m in means],
                 "bass_on_1_and_3": bool(strong_13),
+                "beat1_ge_beat3": bool(means[0] >= means[2]),
+                "half_bar_shift_suspected": half_bar_suspected,
             }
         )
     all_pass = all(w["bass_on_1_and_3"] for w in windows) if windows else True
-    return {"all_windows_pass": all_pass, "windows": windows}
+    return {
+        "all_windows_pass": all_pass,
+        "odd_shift_windows": odd_shift_windows,
+        "half_bar_shift_windows": half_bar_shift_windows,
+        "windows": windows,
+    }
 
 
 def calibrate_meter_and_downbeat(
@@ -897,7 +913,35 @@ def calibrate_meter_and_downbeat(
     else:
         pickup_quarters = round((pickup_sec / max(1e-6, local_q)) * 4.0) / 4.0
 
-    needs_confirm = bool((low_confidence_phase or pickup_reset_to_first_note) and downbeat_override is None)
+    # Detect exact 2-beat (half-bar) phase shifts in 4/4 so they are never silently skipped
+    half_bar_warnings: list[dict] = []
+    if best_cycle_len == 4:
+        for w in window_phases:
+            if (int(w["best_phase"]) - int(w["locked_phase"])) % 4 == 2 and float(w.get("contrast", 0.0)) >= 0.20:
+                half_bar_warnings.append(
+                    {
+                        "window_idx": int(w["window_idx"]),
+                        "beat_start": int(w["beat_start"]),
+                        "beat_end": int(w["beat_end"]),
+                        "locked_phase": int(w["locked_phase"]),
+                        "window_best_phase": int(w["best_phase"]),
+                        "contrast": float(w["contrast"]),
+                    }
+                )
+        for sh in phase_shifts:
+            if (int(sh["to_phase"]) - int(sh["from_phase"])) % 4 == 2:
+                half_bar_warnings.append(
+                    {
+                        "beat_idx": int(sh["beat_idx"]),
+                        "from_phase": int(sh["from_phase"]),
+                        "to_phase": int(sh["to_phase"]),
+                        "kind": "unapplied_half_bar_2beat_shift",
+                    }
+                )
+    if half_bar_warnings and downbeat_override is None:
+        confirmation_reasons.append(f"half_bar_2beat_shift_suspected ({len(half_bar_warnings)} window(s))")
+
+    needs_confirm = bool((low_confidence_phase or pickup_reset_to_first_note or half_bar_warnings) and downbeat_override is None)
     confirmation_reason = ("; ".join(confirmation_reasons) + "; confirm or pass --first-downbeat") if needs_confirm else None
 
     return {
@@ -917,6 +961,7 @@ def calibrate_meter_and_downbeat(
         "repaired_beat_details": repaired_details,
         "window_phases": window_phases,
         "phase_shifts": phase_shifts,
+        "half_bar_shift_warnings": half_bar_warnings,
         "meter_scores": meter_scores,
     }
 
