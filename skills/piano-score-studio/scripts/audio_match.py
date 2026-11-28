@@ -148,7 +148,8 @@ def apply_peak_limiter(
     attack_ms: float = 5.0,
     release_ms: float = 80.0,
     return_stats: bool = False,
-) -> np.ndarray | tuple[np.ndarray, float]:
+    return_details: bool = False,
+):
     """Transparent lookahead peak limiter that only reduces gain on transient overs.
 
     Preserves whole-track loudness instead of scaling the entire file down to a single spike.
@@ -157,12 +158,17 @@ def apply_peak_limiter(
     arr = ensure_2d(x)
     n_samples = arr.shape[0]
     if n_samples == 0:
-        return (arr[:, 0] if was_1d else arr, 0.0) if return_stats else (arr[:, 0] if was_1d else arr)
+        out = arr[:, 0] if was_1d else arr
+        if return_details:
+            return out, 0.0, 0.0, []
+        return (out, 0.0) if return_stats else out
 
     ceiling = 10.0 ** (ceiling_db / 20.0)
     inst_peak = np.max(np.abs(arr), axis=1)
     if float(np.max(inst_peak)) <= ceiling:
         out = arr[:, 0].copy() if was_1d else arr.copy()
+        if return_details:
+            return out, 0.0, 0.0, []
         return (out, 0.0) if return_stats else out
 
     att_samp = max(1, int(round(attack_ms * 1e-3 * sr)))
@@ -200,8 +206,13 @@ def apply_peak_limiter(
         g_final = np.minimum(g_ramp, np.minimum(1.0, ceiling / np.maximum(inst_peak, 1e-12)))
 
     out_2d = arr * g_final[:, None]
-    max_gr_db = float(-20.0 * np.log10(max(float(np.min(g_final)), 1e-6)))
+    gr_db_arr = -20.0 * np.log10(np.maximum(g_final, 1e-6))
+    max_gr_db = float(np.max(gr_db_arr))
     out = out_2d[:, 0] if was_1d else out_2d
+    if return_details:
+        active_pct = float(100.0 * np.mean(gr_db_arr > 1.0))
+        top_events = _extract_top_gr_events(gr_db_arr, sr, top_k=5, min_sep_sec=0.25)
+        return out, max_gr_db, active_pct, top_events
     return (out, max_gr_db) if return_stats else out
 
 
@@ -346,19 +357,20 @@ def estimate_decay_rate(
     t_start: float,
     t_end: float,
     band: tuple[float, float] = (400.0, 1500.0),
+    min_len: float = 1.0,
 ) -> tuple[float, float] | None:
     """Estimate reverb tail decay rate (dB/s) and R^2 via Schroeder backward integration.
 
     Returns `(slope_db_per_sec, r2)` where `slope_db_per_sec < 0`, or `None` if
-    the tail is shorter than 1.0 s or linear fit R^2 < 0.8.
+    the tail is shorter than `min_len` s or linear fit R^2 < 0.8.
     """
-    if (t_end - t_start) < 1.0:
+    if (t_end - t_start) < min_len:
         return None
     arr = ensure_2d(x)
     i0 = max(0, int(round(t_start * sr)))
     i1 = min(arr.shape[0], int(round(t_end * sr)))
     seg = arr[i0:i1]
-    if seg.shape[0] < int(round(1.0 * sr)):
+    if seg.shape[0] < int(round(min_len * sr)):
         return None
 
     # Bandpass filter in frequency domain per channel
@@ -372,10 +384,11 @@ def estimate_decay_rate(
         sp = np.fft.rfft(seg[:, ch], n=n_fft)
         bp[:, ch] = np.fft.irfft(sp * bp_mask, n=n_fft)[:n_seg]
 
-    # 20 ms frame energy + Schroeder backward integration
-    frame_len = max(1, int(round(0.020 * sr)))
+    # 10 ms frames for short release windows (min_len < 1.0s), 20 ms frames for longer tails
+    frame_sec = 0.010 if min_len < 1.0 else 0.020
+    frame_len = max(1, int(round(frame_sec * sr)))
     n_frames = n_seg // frame_len
-    if n_frames < 15:
+    if n_frames < max(8, int(round(min_len / frame_sec)) - 2):
         return None
     frames = bp[: n_frames * frame_len].reshape(n_frames, frame_len, n_ch)
     frame_e = np.sum(frames ** 2, axis=(1, 2))
@@ -387,7 +400,7 @@ def estimate_decay_rate(
 
     # Linear fit on -5 dB to -25 dB decay region
     fit_mask = (edc_db <= -5.0) & (edc_db >= -25.0)
-    if int(np.sum(fit_mask)) < 8:
+    if int(np.sum(fit_mask)) < 5:
         return None
     t_fit = times[fit_mask]
     y_fit = edc_db[fit_mask]
@@ -406,3 +419,439 @@ def estimate_decay_rate(
     if r2 < 0.8:
         return None
     return float(slope), float(r2)
+
+
+def _extract_top_gr_events(
+    gr_db_arr: np.ndarray,
+    sr: int,
+    top_k: int = 5,
+    min_sep_sec: float = 0.25,
+) -> list[dict]:
+    """Return top `top_k` gain-reduction peaks separated by at least `min_sep_sec`."""
+    if len(gr_db_arr) == 0 or float(np.max(gr_db_arr)) <= 0.1:
+        return []
+    # Downsample to 20 ms max-pooled frames for fast peak extraction
+    hop = max(1, int(round(0.020 * sr)))
+    n_f = len(gr_db_arr) // hop
+    if n_f == 0:
+        idx = int(np.argmax(gr_db_arr))
+        return [{"time_sec": round(idx / float(sr), 3), "gr_db": round(float(gr_db_arr[idx]), 2)}]
+    f_max = np.max(gr_db_arr[: n_f * hop].reshape(n_f, hop), axis=1)
+    order = np.argsort(f_max)[::-1]
+    events: list[dict] = []
+    min_sep_f = max(1, int(round(min_sep_sec / 0.020)))
+    chosen_f: list[int] = []
+    for fi in order:
+        if float(f_max[fi]) <= 0.1:
+            break
+        if any(abs(int(fi) - c) < min_sep_f for c in chosen_f):
+            continue
+        chosen_f.append(int(fi))
+        s0 = int(fi) * hop
+        s1 = min(len(gr_db_arr), s0 + hop)
+        exact_i = s0 + int(np.argmax(gr_db_arr[s0:s1]))
+        events.append({"time_sec": round(exact_i / float(sr), 3), "gr_db": round(float(gr_db_arr[exact_i]), 2)})
+        if len(events) >= top_k:
+            break
+    return events
+
+
+def _normalize_cc64_events(cc64_events, rate: int = 48000) -> list[tuple[float, int]]:
+    """Normalize CC64 events from either `(t_sec, val)` tuples or Stage-4 controller dicts."""
+    out: list[tuple[float, int]] = []
+    for ev in cc64_events or ():
+        if isinstance(ev, dict):
+            if int(ev.get("controller", 64)) != 64:
+                continue
+            t_s = float(ev["sample"]) / float(rate) if "sample" in ev else float(ev.get("time_sec", 0.0))
+            out.append((t_s, int(ev.get("value", 0))))
+        elif len(ev) >= 2:
+            out.append((float(ev[0]), int(ev[1])))
+    out.sort(key=lambda x: x[0])
+    return out
+
+
+def compute_cc64_down_ratio(cc64_events, total_dur_sec: float, rate: int = 48000) -> float:
+    """Compute fraction of `total_dur_sec` during which CC64 sustain pedal is pressed (>= 64)."""
+    if total_dur_sec <= 1e-3:
+        return 0.0
+    evs = _normalize_cc64_events(cc64_events, rate=rate)
+    if not evs:
+        return 0.0
+    down_t: float | None = None
+    total_down = 0.0
+    for t_s, val in evs:
+        t_c = max(0.0, min(total_dur_sec, t_s))
+        if val >= 64:
+            if down_t is None:
+                down_t = t_c
+        else:
+            if down_t is not None:
+                total_down += max(0.0, t_c - down_t)
+                down_t = None
+    if down_t is not None:
+        total_down += max(0.0, total_dur_sec - down_t)
+    return float(np.clip(total_down / total_dur_sec, 0.0, 1.0))
+
+
+def find_clean_release_windows(
+    notes,
+    cc64_events,
+    min_gap: float = 0.5,
+    rate: int = 48000,
+) -> list[tuple[float, float]]:
+    """Find clean pedal-release windows `(t, t + gap)` where strings are damped and room tail rings.
+
+    Conditions at CC64 release timestamp `t` (value < 64):
+      1. No note is still held past `t` (`st <= t + 0.015` and `et > t + 0.015`).
+      2. No new note onset and no new CC64 press (>= 64) occurs within `[t, t + min_gap]`.
+    """
+    evs = _normalize_cc64_events(cc64_events, rate=rate)
+    if not evs:
+        return []
+    note_spans = [(float(n["st"]), float(n["et"])) for n in notes]
+    note_onsets = sorted(st for st, _ in note_spans)
+    press_times = sorted(t for t, v in evs if v >= 64)
+
+    windows: list[tuple[float, float]] = []
+    was_down = False
+    for t_rel, val in evs:
+        if val >= 64:
+            was_down = True
+            continue
+        if not was_down:
+            continue
+        was_down = False
+
+        # Check all sounding notes have already released by t_rel
+        still_held = any((st <= t_rel + 0.015) and (et > t_rel + 0.015) for st, et in note_spans)
+        if still_held:
+            continue
+
+        # Find next note onset and next pedal press strictly after t_rel
+        nxt_note = next((st for st in note_onsets if st > t_rel + 0.015), None)
+        nxt_press = next((tp for tp in press_times if tp > t_rel + 0.015), None)
+        candidates = [x for x in (nxt_note, nxt_press) if x is not None]
+        if candidates:
+            t_next = min(candidates)
+            gap = t_next - t_rel
+        else:
+            gap = 3.0
+        if gap >= min_gap:
+            windows.append((t_rel, t_rel + min(gap, 4.0)))
+    return windows
+
+
+def estimate_room_rt60(
+    orig: np.ndarray,
+    dry: np.ndarray,
+    sr: int,
+    windows: list[tuple[float, float]],
+    band: tuple[float, float] = (300.0, 2000.0),
+    sr_orig: int | None = None,
+) -> float | None:
+    """Estimate pure room RT60 from clean pedal-release windows where orig decays >30% slower than dry.
+
+    Requires at least 3 valid windows (both R^2 >= 0.8 and |D_o| < 0.7 * |D_d|); otherwise returns None.
+    """
+    if len(windows) < 3:
+        return None
+    sro = int(sr_orig) if sr_orig is not None else int(sr)
+    rt60_vals: list[float] = []
+    for t0, t1 in windows:
+        res_o = estimate_decay_rate(orig, sro, t0, t1, band=band, min_len=0.5)
+        res_d = estimate_decay_rate(dry, sr, t0, t1, band=band, min_len=0.5)
+        if res_o is None or res_d is None:
+            continue
+        d_o, _ = res_o
+        d_d, _ = res_d
+        if abs(d_o) < 0.7 * abs(d_d):
+            rt60_vals.append(60.0 / abs(d_o))
+    if len(rt60_vals) < 3:
+        return None
+    return float(np.median(rt60_vals))
+
+
+def estimate_rt60_ending_diff(
+    orig: np.ndarray,
+    dry: np.ndarray,
+    sr_orig: int,
+    sr_dry: int,
+    t_start: float,
+    t_end: float,
+    band: tuple[float, float] = (400.0, 1500.0),
+) -> tuple[float, str, float | None, float | None]:
+    """Fallback RT60 estimator comparing orig vs dry decay rate on the ending chord.
+
+    Returns `(rt60_used, rt60_source, rt60_est, decay_rate_orig_db_s)`.
+    If |D_o| < 0.7 * |D_d|, uses 60/|D_o| clipped to [1.2, 3.5]; otherwise dry tail is already
+    long enough and returns rt60_used=1.5 (`source='ending_diff'`).
+    """
+    res_o = estimate_decay_rate(orig, sr_orig, t_start, t_end, band=band, min_len=1.0)
+    res_d = estimate_decay_rate(dry, sr_dry, t_start, t_end, band=band, min_len=1.0)
+    if res_o is not None and res_d is not None:
+        d_o, _ = res_o
+        d_d, _ = res_d
+        rt_est = 60.0 / abs(d_o)
+        if abs(d_o) < 0.7 * abs(d_d):
+            return float(np.clip(rt_est, 1.2, 3.5)), "ending_diff", float(rt_est), float(d_o)
+        return 1.5, "ending_diff", float(rt_est), float(d_o)
+    if res_o is not None:
+        d_o, _ = res_o
+        rt_est = 60.0 / abs(d_o)
+        return float(np.clip(rt_est, 1.2, 3.5)), "ending_diff", float(rt_est), float(d_o)
+    return 2.0, "default", None, None
+
+
+def _bandpass_2d(sig: np.ndarray, sr: int, band: tuple[float, float]) -> np.ndarray:
+    arr = ensure_2d(sig)
+    n_s, n_ch = arr.shape
+    if n_s == 0:
+        return arr.copy()
+    n_fft = 1 << (n_s - 1).bit_length()
+    freqs = np.fft.rfftfreq(n_fft, 1.0 / float(sr))
+    mask = ((freqs >= band[0]) & (freqs <= band[1])).astype(np.float64)
+    out = np.empty_like(arr)
+    for ch in range(n_ch):
+        out[:, ch] = np.fft.irfft(np.fft.rfft(arr[:, ch], n=n_fft) * mask, n=n_fft)[:n_s]
+    return out
+
+
+def select_c50_onsets(
+    notes,
+    cc64_events,
+    sig: np.ndarray,
+    sr: int,
+    n_max: int = 30,
+    rate: int = 48000,
+    min_onsets: int = 8,
+) -> list[float]:
+    """Select isolated onset clusters with >= 12 dB pre-onset contrast for C50 clarity measurement.
+
+    Prioritizes pedal-up onsets; returns empty list if fewer than `min_onsets` qualify.
+    """
+    if not notes or len(sig) == 0:
+        return []
+    arr = ensure_2d(sig)
+    dur_s = arr.shape[0] / float(sr)
+    pow_sum = np.sum(arr ** 2, axis=1)
+
+    # Cluster notes within 35 ms
+    onsets_sorted = sorted(float(n["st"]) for n in notes)
+    clusters: list[float] = []
+    for t_s in onsets_sorted:
+        if not clusters or (t_s - clusters[-1]) > 0.035:
+            clusters.append(t_s)
+
+    evs = _normalize_cc64_events(cc64_events, rate=rate)
+
+    def _is_pedal_down(t_q: float) -> bool:
+        down = False
+        for t_e, val in evs:
+            if t_e > t_q:
+                break
+            down = val >= 64
+        return down
+
+    up_cands: list[float] = []
+    down_cands: list[float] = []
+    for idx, tc in enumerate(clusters):
+        if tc < 0.12 or tc + 0.36 > dur_s:
+            continue
+        if idx > 0 and (tc - clusters[idx - 1]) < 0.40:
+            continue
+        if idx + 1 < len(clusters) and (clusters[idx + 1] - tc) < 0.35:
+            continue
+
+        i_pre0 = max(0, int(round((tc - 0.100) * sr)))
+        i_pre1 = max(i_pre0 + 1, int(round(tc * sr)))
+        i_ear1 = min(len(pow_sum), int(round((tc + 0.050) * sr)))
+        e_pre = float(np.mean(pow_sum[i_pre0:i_pre1]))
+        e_ear = float(np.mean(pow_sum[i_pre1:i_ear1])) if i_ear1 > i_pre1 else 0.0
+        if e_ear <= 1e-12:
+            continue
+        contrast_db = 10.0 * float(np.log10(e_ear / max(e_pre, 1e-18)))
+        if contrast_db < 12.0:
+            continue
+        if _is_pedal_down(tc):
+            down_cands.append(tc)
+        else:
+            up_cands.append(tc)
+
+    selected = (up_cands + down_cands)[:n_max]
+    if len(selected) < min_onsets:
+        return []
+    return selected
+
+
+def c50_db(
+    sig: np.ndarray,
+    sr: int,
+    onsets: list[float],
+    band: tuple[float, float] = (200.0, 2000.0),
+) -> float:
+    """Compute median C50-like clarity ratio: 10*log10(E[0, 50ms] / E[100, 350ms]) in `band`."""
+    if not onsets or len(sig) == 0:
+        return 0.0
+    bp = _bandpass_2d(sig, sr, band)
+    pow_sum = np.sum(bp ** 2, axis=1)
+    vals: list[float] = []
+    n_s = len(pow_sum)
+    for tc in onsets:
+        i0 = max(0, int(round(tc * sr)))
+        i_50 = min(n_s, int(round((tc + 0.050) * sr)))
+        i_100 = min(n_s, int(round((tc + 0.100) * sr)))
+        i_350 = min(n_s, int(round((tc + 0.350) * sr)))
+        if i_50 <= i0 or i_350 <= i_100:
+            continue
+        e_early = float(np.sum(pow_sum[i0:i_50]))
+        e_late = float(np.sum(pow_sum[i_100:i_350]))
+        vals.append(10.0 * float(np.log10(max(e_early, 1e-18) / max(e_late, 1e-18))))
+    return float(np.median(vals)) if vals else 0.0
+
+
+def search_optimal_wet_mix(
+    dry_sig: np.ndarray,
+    wet_sig: np.ndarray,
+    sr: int,
+    onsets: list[float],
+    c50_orig_db: float,
+    cc64_down_ratio: float = 0.0,
+    pedal_style: str = "legato_harmonic",
+    band: tuple[float, float] = (200.0, 2000.0),
+) -> tuple[float, float, float]:
+    """Closed-loop search over w in [0.04, 0.24] (step 0.01) matching C50 to `c50_orig_db`.
+
+    Returns `(best_w, c50_dry_db, c50_render_db)`.
+    """
+    dry_2d = ensure_2d(dry_sig)
+    wet_2d = ensure_2d(wet_sig)
+    n_min = min(dry_2d.shape[0], wet_2d.shape[0])
+    dry_2d = dry_2d[:n_min]
+    wet_2d = wet_2d[:n_min]
+
+    if not onsets:
+        w_fb = 0.06 if pedal_style == "dry_articulated" else 0.14
+        return w_fb, 0.0, 0.0
+
+    # Bandpass dry & wet ONCE so evaluating all candidate w values is O(len(onsets))
+    dry_bp = _bandpass_2d(dry_2d, sr, band)
+    wet_bp = _bandpass_2d(wet_2d, sr, band)
+
+    def _c50_from_bp(bp: np.ndarray) -> float:
+        p = np.sum(bp ** 2, axis=1)
+        vals = []
+        for tc in onsets:
+            i0 = max(0, int(round(tc * sr)))
+            i_50 = min(n_min, int(round((tc + 0.050) * sr)))
+            i_100 = min(n_min, int(round((tc + 0.100) * sr)))
+            i_350 = min(n_min, int(round((tc + 0.350) * sr)))
+            if i_50 <= i0 or i_350 <= i_100:
+                continue
+            vals.append(10.0 * float(np.log10(max(float(np.sum(p[i0:i_50])), 1e-18) / max(float(np.sum(p[i_100:i_350])), 1e-18))))
+        return float(np.median(vals)) if vals else 0.0
+
+    c50_dry = _c50_from_bp(dry_bp)
+    if pedal_style == "dry_articulated" or c50_dry <= c50_orig_db:
+        w_fixed = 0.06
+        dg = float(np.sqrt(max(0.0, 1.0 - w_fixed * w_fixed)))
+        c50_fixed = _c50_from_bp(dg * dry_bp + w_fixed * wet_bp)
+        return w_fixed, c50_dry, c50_fixed
+
+    w_max = 0.20 if cc64_down_ratio > 0.70 else 0.24
+    best_w = 0.04
+    best_c50 = c50_dry
+    best_err = float("inf")
+    w_steps = np.round(np.arange(0.04, w_max + 1e-9, 0.01), 2)
+    for w_val in w_steps:
+        w = float(w_val)
+        dg = float(np.sqrt(max(0.0, 1.0 - w * w)))
+        c_val = _c50_from_bp(dg * dry_bp + w * wet_bp)
+        err = abs(c_val - c50_orig_db)
+        if err < best_err:
+            best_err = err
+            best_w = w
+            best_c50 = c_val
+    return best_w, c50_dry, best_c50
+
+
+def spectral_rolloff_hz(band_freqs: np.ndarray, band_db: np.ndarray, pct: float = 0.95) -> float:
+    """Compute frequency (Hz) below which `pct` of spectral power lies from 1/3-oct bands."""
+    bf = np.asarray(band_freqs, dtype=np.float64)
+    p = 10.0 ** (np.asarray(band_db, dtype=np.float64) / 10.0)
+    tot = float(np.sum(p))
+    if len(bf) == 0 or tot <= 1e-18:
+        return 2600.0
+    cdf = np.cumsum(p) / tot
+    idx = int(np.searchsorted(cdf, pct))
+    return float(bf[min(idx, len(bf) - 1)])
+
+
+def spectral_centroid_hz(x: np.ndarray, sr: int, n_fft: int = 4096) -> float:
+    """Compute median frame spectral centroid (Hz) across active audio frames."""
+    arr = ensure_2d(x)
+    n_s, n_ch = arr.shape
+    if n_s < 256:
+        return 0.0
+    eff = min(n_fft, n_s)
+    hop = max(1, eff // 2)
+    win = np.hanning(eff)
+    freqs = np.fft.rfftfreq(eff, 1.0 / float(sr))
+    n_f = max(1, 1 + (n_s - eff) // hop)
+    centroids: list[float] = []
+    frame_e: list[float] = []
+    for i in range(n_f):
+        s0 = i * hop
+        seg = arr[s0 : s0 + eff]
+        if len(seg) < eff:
+            seg = np.pad(seg, ((0, eff - len(seg)), (0, 0)), mode="constant")
+        mag_acc = np.zeros(eff // 2 + 1, dtype=np.float64)
+        for ch in range(n_ch):
+            mag_acc += np.abs(np.fft.rfft(seg[:, ch] * win, n=eff)) ** 2
+        mag = np.sqrt(mag_acc / float(n_ch))
+        e = float(np.sum(mag))
+        frame_e.append(e)
+        if e > 1e-9:
+            centroids.append(float(np.sum(freqs * mag) / e))
+        else:
+            centroids.append(0.0)
+    if not frame_e:
+        return 0.0
+    e_arr = np.asarray(frame_e, dtype=np.float64)
+    c_arr = np.asarray(centroids, dtype=np.float64)
+    active = e_arr >= (0.05 * float(np.max(e_arr)))
+    return float(np.median(c_arr[active])) if np.any(active) else float(np.median(c_arr))
+
+
+def bar_rms_correlation(
+    orig: np.ndarray,
+    sr_orig: int,
+    rend: np.ndarray,
+    sr_rend: int,
+    tempo_map,
+    max_bar: int,
+) -> float:
+    """Compute Pearson correlation of per-bar stereo RMS (dB) between orig and rend."""
+    o_2d = ensure_2d(orig)
+    r_2d = ensure_2d(rend)
+    o_vals: list[float] = []
+    r_vals: list[float] = []
+    for m in range(0, max_bar + 1):
+        t0, t1 = tempo_map.bar_bounds_sec(m)
+        t0 = max(0.0, float(t0))
+        t1 = float(t1)
+        if t1 <= t0 + 0.05:
+            continue
+        oi0, oi1 = int(t0 * sr_orig), min(o_2d.shape[0], int(t1 * sr_orig))
+        ri0, ri1 = int(t0 * sr_rend), min(r_2d.shape[0], int(t1 * sr_rend))
+        if oi1 <= oi0 or ri1 <= ri0:
+            continue
+        o_db = 10.0 * float(np.log10(max(float(np.mean(o_2d[oi0:oi1] ** 2)), 1e-12)))
+        r_db = 10.0 * float(np.log10(max(float(np.mean(r_2d[ri0:ri1] ** 2)), 1e-12)))
+        if o_db > -65.0 and r_db > -65.0:
+            o_vals.append(o_db)
+            r_vals.append(r_db)
+    if len(o_vals) < 3:
+        return 0.0
+    c = np.corrcoef(o_vals, r_vals)[0, 1]
+    return float(c) if np.isfinite(c) else 0.0
