@@ -268,7 +268,15 @@ def audit_extreme_register_outliers(
         overtone_ghost = overtone_of is not None and (
             (float(overtone_of.get("f0_db", -80.0)) - f0_db) >= overtone_f0_gap_db or og_db < (ghost_og_db + 3.0)
         )
-        is_ghost = weak_acoustic or overtone_ghost
+        # PR-C2 safe deletion policy: only delete when explicitly explained as an overtone of a
+        # simultaneous stronger lower note; weak non-overtone outliers are flagged without deletion
+        # so genuinely soft (pp) high-register notes are never lost.
+        if overtone_ghost:
+            verdict = "CONFIRMED_REGISTER_GHOST"
+        elif weak_acoustic:
+            verdict = "SUSPECT_WEAK_OUTLIER"
+        else:
+            verdict = "REAL_EXTREME_NOTE"
 
         item = {
             "measure": n.get("measure", 0),
@@ -283,10 +291,10 @@ def audit_extreme_register_outliers(
             "snr_db": snr_db,
             "og_db": og_db,
             "overtone_of": overtone_of.get("name") if overtone_of else None,
-            "verdict": "CONFIRMED_REGISTER_GHOST" if is_ghost else "REAL_EXTREME_NOTE",
+            "verdict": verdict,
         }
         outliers.append(item)
-        if is_ghost:
+        if verdict == "CONFIRMED_REGISTER_GHOST":
             confirmed.append(item)
 
     return outliers, confirmed

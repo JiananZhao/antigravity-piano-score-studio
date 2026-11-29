@@ -732,24 +732,56 @@ def evaluate_hand_spans(chords_by_key: dict[tuple[str, str, int], list[tuple[int
 
 
 def evaluate_ledger_lines_and_octave_shifts(root: ET.Element) -> dict:
-    """PR-E2: Count notes exceeding 3 ledger lines (accounting for active clefs & 8va/8vb octave-shifts)."""
-    # Active clef per staff: ("G", 2) -> Treble [E4=30 .. F5=38]; ("F", 4) -> Bass [G2=18 .. A3=26]
+    """PR-E2 / PR-C2: Count notes exceeding 3 ledger lines with exact per-note diagnostics.
+
+    Tracks clef changes by time cursor within each bar (handling `<backup>`/`<forward>` cleanly)
+    and returns `excess_ledger_details` listing measure, staff, voice, pitch, active clef, and ledger count.
+    """
     active_clef: dict[str, tuple[str, int]] = {"1": ("G", 2), "2": ("F", 4)}
-    # Active diatonic octave shift per staff: 8va (type="down") shifts written pitch -7; 8vb (type="up") shifts +7
     active_shift: dict[str, int] = {"1": 0, "2": 0}
     octave_shift_count = 0
     unclosed_shifts = 0
     notes_gt3_ledger = 0
     max_ledger = 0
+    excess_details: list[dict] = []
 
     for m in root.findall(".//part/measure"):
+        b_num = int(m.attrib.get("number", "0"))
+        bar_start_clef = dict(active_clef)
+        # First pass: collect timed clef changes (cur_slot, staff, sign, line)
+        clef_timeline: dict[str, list[tuple[int, tuple[str, int]]]] = {
+            "1": [(0, bar_start_clef["1"])],
+            "2": [(0, bar_start_clef["2"])],
+        }
+        cur = 0
         for el in m:
-            if el.tag == "attributes":
+            if el.tag == "backup":
+                cur -= int(el.findtext("duration", "0"))
+            elif el.tag == "forward":
+                cur += int(el.findtext("duration", "0"))
+            elif el.tag == "note" and el.find("chord") is None:
+                cur += int(el.findtext("duration", "0"))
+            elif el.tag == "attributes":
                 for clef in el.findall("clef"):
                     st = str(clef.attrib.get("number", "1"))
                     sign = (clef.findtext("sign") or "G").strip().upper()
                     line = int(clef.findtext("line") or ("2" if sign == "G" else "4"))
-                    active_clef[st] = (sign, line)
+                    clef_timeline.setdefault(st, [(0, bar_start_clef.get(st, ("G", 2)))]).append((max(0, cur), (sign, line)))
+
+        def _clef_at_slot(st: str, sl: int) -> tuple[str, int]:
+            best = bar_start_clef.get(st, ("G", 2))
+            for t_sl, cl in clef_timeline.get(st, []):
+                if t_sl <= sl:
+                    best = cl
+            return best
+
+        cur = 0
+        last_on = 0
+        for el in m:
+            if el.tag == "backup":
+                cur -= int(el.findtext("duration", "0"))
+            elif el.tag == "forward":
+                cur += int(el.findtext("duration", "0"))
             elif el.tag == "direction":
                 osh = el.find(".//direction-type/octave-shift")
                 if osh is not None:
@@ -766,14 +798,22 @@ def evaluate_ledger_lines_and_octave_shifts(root: ET.Element) -> dict:
                     elif otype == "stop":
                         active_shift[st] = 0
             elif el.tag == "note":
+                is_ch = el.find("chord") is not None
+                dur = int(el.findtext("duration", "0"))
+                on = last_on if is_ch else cur
+                if not is_ch:
+                    last_on = cur
+                    cur += dur
                 p = el.find("pitch")
                 if p is None:
                     continue
                 st = (el.findtext("staff") or "1").strip()
+                voice = (el.findtext("voice") or "1").strip()
                 step = (p.findtext("step") or "C").strip().upper()
+                alter = int(p.findtext("alter") or "0")
                 octv = int(p.findtext("octave") or "4")
                 pos = octv * 7 + DIATONIC_STEP_IDX.get(step, 0) + active_shift.get(st, 0)
-                sign, _ = active_clef.get(st, ("G", 2))
+                sign, _ = _clef_at_slot(st, max(0, on))
                 lo_line, hi_line = (18, 26) if sign == "F" else (30, 38)
                 if pos > hi_line:
                     ledgers = (pos - hi_line) // 2
@@ -785,9 +825,26 @@ def evaluate_ledger_lines_and_octave_shifts(root: ET.Element) -> dict:
                     max_ledger = ledgers
                 if ledgers > 3:
                     notes_gt3_ledger += 1
+                    acc_s = "#" if alter == 1 else ("b" if alter == -1 else "")
+                    excess_details.append({
+                        "measure": b_num,
+                        "staff": st,
+                        "voice": voice,
+                        "pitch": f"{step}{acc_s}{octv}",
+                        "clef": sign,
+                        "ledger_lines": ledgers,
+                    })
 
-    unclosed_shifts = sum(1 for v in active_shift.values() if v != 0)
-    if unclosed_shifts > 0 or notes_gt3_ledger > 5:
+        # Carry end-of-bar clef state into the next bar
+        for st in ("1", "2"):
+            if clef_timeline.get(st):
+                active_clef[st] = clef_timeline[st][-1][1]
+
+    for sh in active_shift.values():
+        if sh != 0:
+            unclosed_shifts += 1
+
+    if unclosed_shifts > 0 or notes_gt3_ledger > 6 or max_ledger > 5:
         verdict = "FAIL"
     elif notes_gt3_ledger > 0:
         verdict = "WARN"
@@ -799,8 +856,8 @@ def evaluate_ledger_lines_and_octave_shifts(root: ET.Element) -> dict:
         "max_ledger_lines": max_ledger,
         "octave_shift_count": octave_shift_count,
         "unclosed_octave_shifts": unclosed_shifts,
+        "excess_ledger_details": excess_details,
     }
-
 
 def evaluate_xml_title_metadata(root: ET.Element) -> dict:
     """PR-E2: Check that MusicXML has a real non-placeholder <work-title>/<movement-title> (or credit title)."""

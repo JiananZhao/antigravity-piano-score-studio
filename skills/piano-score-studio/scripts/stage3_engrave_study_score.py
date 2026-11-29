@@ -219,6 +219,8 @@ def split_hands(
     rh_min_pitch: int = 58,
     max_hand_span: int = 12,
     allow_hand_crossing: bool = True,
+    lh_hard_ceiling: int | None = None,
+    rh_hard_floor: int | None = None,
 ) -> None:
     """PR-C: Viterbi DP temporal hand-splitting with configurable max hand span.
 
@@ -238,6 +240,11 @@ def split_hands(
     slots = sorted(by_slot.keys())
     beam_k = 12
     impossible_span = max(16, max_hand_span + 4)
+    all_pitches = [n.pitch for n in notes]
+    p25 = float(np.percentile(all_pitches, 25))
+    p75 = float(np.percentile(all_pitches, 75))
+    eff_lh_ceil = float(lh_hard_ceiling) if lh_hard_ceiling is not None else min(78.0, max(split_center + 6.0, p75 + 4.0))
+    eff_rh_floor = float(rh_hard_floor) if rh_hard_floor is not None else max(42.0, min(split_center - 10.0, p25 - 4.0))
 
     def _span_cost(pitches: list[int]) -> float:
         if len(pitches) < 2:
@@ -257,15 +264,15 @@ def split_hands(
                 cost += 0.50 * (p - split_center)
             if p > lh_max_pitch:
                 cost += 0.90 * (p - lh_max_pitch)
-            if p > 72:
-                cost += 2.5 * (p - 72)
+            if p > eff_lh_ceil:
+                cost += 2.5 * (p - eff_lh_ceil)
         for p in rh_p:
             if p < split_center:
                 cost += 0.50 * (split_center - p)
             if p < rh_min_pitch:
                 cost += 0.90 * (rh_min_pitch - p)
-            if p < 48:
-                cost += 2.5 * (48 - p)
+            if p < eff_rh_floor:
+                cost += 2.5 * (eff_rh_floor - p)
         # Gentle hand-crossing penalty (allowed when musically optimal or required by span)
         if lh_p and rh_p and lh_p[-1] > rh_p[0]:
             cost += 8.0 + 1.2 * float(lh_p[-1] - rh_p[0])
@@ -384,53 +391,86 @@ def split_hands(
                 x.arpeggiate = True
 
 
-def plan_lh_clefs(
+def plan_staff_clefs(
     bar_voices: dict[tuple[int, int], tuple[list[ChordEvent], list[ChordEvent] | None]],
+    staff: int,
     start_bar: int,
     max_bar: int,
     pc_table: dict[int, tuple[str, int]],
-    min_hold_bars: int = 2,
+    bar_slots: int = 16,
+    beat_slots: int = 4,
+    default_clef: str | None = None,
+    min_hold_beats: float = 4.0,
     switch_cost: float = 6.0,
-) -> dict[int, str]:
-    """PR-C: Ledger-line-driven LH (Staff 2) clef switching ('F' vs 'G') with hysteresis.
+) -> dict[tuple[int, int], str]:
+    """PR-C2: Beat-level ledger-line-driven clef switching ('F' vs 'G') with time-based hysteresis for RH or LH.
 
-    Uses a 2-state DP over bars so LH switches to treble clef when sustained passages would
-    require excessive ledger lines above bass clef, while `switch_cost` + `min_hold_bars`
-    prevent ping-ponging on isolated high notes.
+    - Counts ALL actively sounding notes across ALL voices on this staff in every beat window
+      (not just notes with onsets in that window), so a sustained Voice 2 bass note is never
+      ignored when planning a mid-bar clef switch.
+    - Strictly forbids switching clef at any beat boundary spanned by a sustaining note in any
+      voice (`ev.slot < bs < ev.slot + ev.dur`, or an incoming cross-bar `tie_stop` at `bs == 0`).
     """
-    bars = list(range(start_bar, max_bar + 1))
-    if not bars:
-        return {}
+    def_clef = default_clef or ("G" if staff == 1 else "F")
+    alt_clef = "F" if def_clef == "G" else "G"
+    bstep = max(1, int(beat_slots))
 
-    def _bar_clef_cost(b: int, clef_sign: str) -> float:
-        v1, v2 = bar_voices.get((b, 2), ([], None))
+    # Build chronological beat windows across the entire piece: (bar, beat_slot, sounding_pitches, switch_blocked)
+    windows: list[tuple[int, int, list[int], bool]] = []
+    for b in range(start_bar, max_bar + 1):
+        v1, v2 = bar_voices.get((b, staff), ([], None))
         evs = list(v1) + (list(v2) if v2 else [])
         if not evs:
+            windows.append((b, 0, [], False))
+            continue
+        max_ev_end = max(ev.slot + ev.dur for ev in evs)
+        n_beats = max(1, (max(bar_slots if b > 0 else max_ev_end, max_ev_end) + bstep - 1) // bstep)
+        for bi in range(n_beats):
+            bs = bi * bstep
+            be = bs + bstep
+            sounding: list[int] = []
+            blocked = False
+            for ev in evs:
+                ev_end = ev.slot + ev.dur
+                if ev.slot < be and ev_end > bs:
+                    for seg in ev.segs:
+                        sounding.append(seg.pitch)
+                # Forbid clef switch if any note in any voice is sustaining across this beat boundary
+                if ev.slot < bs < ev_end:
+                    blocked = True
+                elif bs == 0 and ev.slot == 0 and any(seg.tie_stop for seg in ev.segs):
+                    blocked = True
+            windows.append((b, bs, sounding, blocked))
+
+    if not windows:
+        return {}
+
+    def _win_cost(pitches: list[int], clef_sign: str) -> float:
+        if not pitches:
             return 0.0
         cost = 0.0
-        for ev in evs:
-            for seg in ev.segs:
-                _, abs_l = count_ledger_lines(seg.pitch, pc_table, clef_sign=clef_sign)
-                # Penalize any ledger lines, heavily penalize >2 ledger lines
-                cost += float(abs_l) + 3.5 * float(max(0, abs_l - 2))
-        # Slight preference for native Bass clef when costs are tied
-        if clef_sign == "G":
-            cost += 0.5
+        for p in pitches:
+            _, abs_l = count_ledger_lines(p, pc_table, clef_sign=clef_sign)
+            cost += float(abs_l) + 3.5 * float(max(0, abs_l - 2))
+        if clef_sign != def_clef:
+            cost += 0.25
         return cost
 
     states = ("F", "G")
     dp: list[dict[str, tuple[float, str]]] = []
-    for idx, b in enumerate(bars):
+    for idx, (_, _, pitches, blocked) in enumerate(windows):
         row: dict[str, tuple[float, str]] = {}
         for st in states:
-            em = _bar_clef_cost(b, st)
+            em = _win_cost(pitches, st)
             if idx == 0:
-                init_pen = 0.0 if st == "F" else switch_cost
+                init_pen = 0.0 if st == def_clef else switch_cost
                 row[st] = (em + init_pen, st)
             else:
                 best_c = float("inf")
-                best_p = "F"
+                best_p = def_clef
                 for pst in states:
+                    if pst != st and blocked:
+                        continue
                     tr = 0.0 if pst == st else switch_cost
                     tot = dp[-1][pst][0] + tr + em
                     if tot < best_c:
@@ -439,110 +479,179 @@ def plan_lh_clefs(
                 row[st] = (best_c, best_p)
         dp.append(row)
 
-    # Backtrack
     cur = min(states, key=lambda s: dp[-1][s][0])
-    seq = [""] * len(bars)
-    for idx in range(len(bars) - 1, -1, -1):
+    seq = [""] * len(windows)
+    for idx in range(len(windows) - 1, -1, -1):
         seq[idx] = cur
         cur = dp[idx][cur][1]
 
-    # Enforce min_hold_bars hysteresis on short 'G' islands unless that single bar has >3 ledger lines in 'F'
-    if min_hold_bars >= 2:
+    # Enforce time-based hysteresis (`min_hold_beats`) on short alt_clef islands
+    # (only revert islands whose endpoints don't violate a blocked boundary)
+    if min_hold_beats > 0.0:
+        beats_per_bar_f = max(1.0, float(bar_slots) / float(bstep))
         i = 0
         while i < len(seq):
-            if seq[i] == "G":
+            if seq[i] == alt_clef:
                 j = i
-                while j < len(seq) and seq[j] == "G":
+                while j < len(seq) and seq[j] == alt_clef:
                     j += 1
-                run_len = j - i
-                if run_len < min_hold_bars and j < len(seq):
-                    # Check if reverting to 'F' causes >3 ledger lines
-                    has_gt3_in_f = False
+                t0 = windows[i][0] * beats_per_bar_f + (windows[i][1] / float(bstep))
+                t1 = (
+                    windows[j][0] * beats_per_bar_f + (windows[j][1] / float(bstep))
+                    if j < len(windows)
+                    else (windows[j - 1][0] + 1) * beats_per_bar_f
+                )
+                if (t1 - t0) < min_hold_beats and j < len(seq):
                     for k in range(i, j):
-                        v1, v2 = bar_voices.get((bars[k], 2), ([], None))
-                        for ev in list(v1) + (list(v2) if v2 else []):
-                            for seg in ev.segs:
-                                if count_ledger_lines(seg.pitch, pc_table, clef_sign="F")[1] > 3:
-                                    has_gt3_in_f = True
-                    if not has_gt3_in_f:
-                        for k in range(i, j):
-                            seq[k] = "F"
+                        seq[k] = def_clef
                 i = j
             else:
                 i += 1
 
-    return {b: st for b, st in zip(bars, seq)}
+    return {(b, bs): st for (b, bs, _, _), st in zip(windows, seq)}
 
 
-def plan_bar_octave_shifts(
-    atoms: list[RenderedAtom],
-    clef_sign: str,
+def plan_lh_clefs(
+    bar_voices: dict[tuple[int, int], tuple[list[ChordEvent], list[ChordEvent] | None]],
+    start_bar: int,
+    max_bar: int,
     pc_table: dict[int, tuple[str, int]],
-) -> tuple[dict[int, str], dict[int, str]]:
-    """PR-C: Plan slot-level 8va ('down') / 8vb ('up') start & stop markers within a voice's atoms.
+    min_hold_bars: int = 2,
+    switch_cost: float = 6.0,
+) -> dict[int, str]:
+    """Backwards-compatible bar-level wrapper around `plan_staff_clefs` for Staff 2 (LH)."""
+    beat_map = plan_staff_clefs(
+        bar_voices,
+        staff=2,
+        start_bar=start_bar,
+        max_bar=max_bar,
+        pc_table=pc_table,
+        bar_slots=16,
+        beat_slots=4,
+        default_clef="F",
+        min_hold_beats=float(min_hold_bars * 4),
+        switch_cost=switch_cost,
+    )
+    return {b: beat_map.get((b, 0), "F") for b in range(start_bar, max_bar + 1)}
 
-    Returns (starts_before_idx, stops_after_idx) mapping atom index -> MusicXML octave-shift type.
-    All shifts are strictly closed within the bar so `unclosed_octave_shifts` is always 0 and
-    adjacent lower/higher voices are never accidentally shifted.
+
+def resolve_display_staff(
+    pitches: list[int],
+    native_staff: int,
+    native_clef: str,
+    other_clef: str,
+    pc_table: dict[int, tuple[str, int]],
+) -> int:
+    """PR-C2: Cross-staff engraving decision for intra-bar wide arpeggios / register excursions.
+
+    When an LH note/chord in Bass clef exceeds 2 ledger lines above the staff (or an RH note/chord
+    in Treble clef exceeds 2 ledger lines below the staff), render it cross-staff on the opposite
+    staff (while keeping its native `<voice>`) if doing so strictly reduces ledger lines.
     """
-    starts: dict[int, str] = {}
-    stops: dict[int, str] = {}
-    if not atoms:
+    if not pitches or native_clef == other_clef:
+        return native_staff
+    if native_staff == 2 and native_clef == "F" and other_clef == "G":
+        max_native = max(count_ledger_lines(p, pc_table, "F")[0] for p in pitches)
+        if max_native > 2:
+            # Check if writing on Treble staff strictly reduces worst-case abs ledger lines
+            worst_f = max(count_ledger_lines(p, pc_table, "F")[1] for p in pitches)
+            worst_g = max(count_ledger_lines(p, pc_table, "G")[1] for p in pitches)
+            if worst_g < worst_f and min(count_ledger_lines(p, pc_table, "G")[0] for p in pitches) >= -2:
+                return 1
+    elif native_staff == 1 and native_clef == "G" and other_clef == "F":
+        min_native = min(count_ledger_lines(p, pc_table, "G")[0] for p in pitches)
+        if min_native < -2:
+            worst_g = max(count_ledger_lines(p, pc_table, "G")[1] for p in pitches)
+            worst_f = max(count_ledger_lines(p, pc_table, "F")[1] for p in pitches)
+            if worst_f < worst_g and max(count_ledger_lines(p, pc_table, "F")[0] for p in pitches) <= 2:
+                return 2
+    return native_staff
+
+
+def plan_score_octave_shifts(
+    timeline: list[tuple[int, int, int, list[int], str, bool]],
+    pc_table: dict[int, tuple[str, int]],
+) -> tuple[dict[tuple[int, int, int], str], dict[tuple[int, int, int], str]]:
+    """PR-C2: Score-wide cross-bar 8va ('down') / 8vb ('up') planner with gap hysteresis.
+
+    `timeline` is a chronological list of `(bar, voice_slot_id, atom_idx, pitches, clef_sign, has_v2_conflict)`
+    for a single display staff. Allows a single continuous 8va/8vb bracket to span multiple bars
+    (and brief readable dips), avoiding repeated per-bar open/close brackets while guaranteeing
+    every shift is strictly closed (`unclosed_octave_shifts == 0`).
+    """
+    starts: dict[tuple[int, int, int], str] = {}
+    stops: dict[tuple[int, int, int], str] = {}
+    if not timeline:
         return starts, stops
 
-    active_type: str | None = None
-    last_note_idx = -1
+    n = len(timeline)
+    need_8va = [False] * n
+    need_8vb = [False] * n
+    can_hold_8va = [False] * n
+    can_hold_8vb = [False] * n
 
-    for idx, at in enumerate(atoms):
-        if at.is_rest or not at.pitches:
+    for i, (_, _, _, pitches, csign, _) in enumerate(timeline):
+        if not pitches:
             continue
-        pitches = [p[0] for p in at.pitches]
-        need_8va = (
-            clef_sign == "G"
-            and any(count_ledger_lines(p, pc_table, clef_sign="G")[0] > 3 for p in pitches)
-            and all(count_ledger_lines(p, pc_table, clef_sign="G", octave_shift_diatonic=-7)[1] <= 3 for p in pitches)
-        )
-        need_8vb = (
-            clef_sign == "F"
-            and any(count_ledger_lines(p, pc_table, clef_sign="F")[0] < -3 for p in pitches)
-            and all(count_ledger_lines(p, pc_table, clef_sign="F", octave_shift_diatonic=7)[1] <= 3 for p in pitches)
-        )
-        ok_keep_8va = (
-            clef_sign == "G"
-            and all(count_ledger_lines(p, pc_table, clef_sign="G", octave_shift_diatonic=-7)[0] >= 0 for p in pitches)
-            and any(count_ledger_lines(p, pc_table, clef_sign="G")[0] >= 2 for p in pitches)
-        )
-        ok_keep_8vb = (
-            clef_sign == "F"
-            and all(count_ledger_lines(p, pc_table, clef_sign="F", octave_shift_diatonic=7)[0] <= 0 for p in pitches)
-            and any(count_ledger_lines(p, pc_table, clef_sign="F")[0] <= -2 for p in pitches)
-        )
+        if csign == "G":
+            need_8va[i] = (
+                any(count_ledger_lines(p, pc_table, "G")[0] > 3 for p in pitches)
+                and all(count_ledger_lines(p, pc_table, "G", octave_shift_diatonic=-7)[1] <= 3 for p in pitches)
+            )
+            can_hold_8va[i] = all(count_ledger_lines(p, pc_table, "G", octave_shift_diatonic=-7)[0] >= -1 for p in pitches)
+        else:
+            need_8vb[i] = (
+                any(count_ledger_lines(p, pc_table, "F")[0] < -3 for p in pitches)
+                and all(count_ledger_lines(p, pc_table, "F", octave_shift_diatonic=7)[1] <= 3 for p in pitches)
+            )
+            can_hold_8vb[i] = all(count_ledger_lines(p, pc_table, "F", octave_shift_diatonic=7)[0] <= 1 for p in pitches)
 
-        if active_type is None:
-            if need_8va:
-                starts[idx] = "down"
-                active_type = "down"
-            elif need_8vb:
-                starts[idx] = "up"
-                active_type = "up"
-        elif active_type == "down":
-            if not (need_8va or ok_keep_8va):
-                stops[last_note_idx] = "stop"
-                active_type = None
-                if need_8vb:
-                    starts[idx] = "up"
-                    active_type = "up"
-        elif active_type == "up":
-            if not (need_8vb or ok_keep_8vb):
-                stops[last_note_idx] = "stop"
-                active_type = None
-                if need_8va:
-                    starts[idx] = "down"
-                    active_type = "down"
-        last_note_idx = idx
+    active: str | None = None
+    last_key: tuple[int, int, int] | None = None
+    last_bar: int | None = None
 
-    if active_type is not None and last_note_idx >= 0:
-        stops[last_note_idx] = "stop"
+    for i, (b, v_id, a_idx, pitches, csign, has_v2_conflict) in enumerate(timeline):
+        key = (b, v_id, a_idx)
+        # If previous bar had a low V2 conflict on this staff, close before crossing into new bar
+        if active is not None and last_bar is not None and b != last_bar and has_v2_conflict:
+            if last_key is not None:
+                stops[last_key] = "stop"
+            active = None
+
+        if active is None:
+            if need_8va[i]:
+                starts[key] = "down"
+                active = "down"
+            elif need_8vb[i]:
+                starts[key] = "up"
+                active = "up"
+        elif active == "down":
+            # Look ahead up to 6 note events to bridge brief dips inside a continuous 8va phrase
+            upcoming_8va = any(need_8va[j] for j in range(i + 1, min(n, i + 7)))
+            stay = need_8va[i] or (can_hold_8va[i] and (upcoming_8va or any(count_ledger_lines(p, pc_table, "G")[0] >= 2 for p in pitches)))
+            if not stay:
+                if last_key is not None:
+                    stops[last_key] = "stop"
+                active = None
+                if need_8vb[i]:
+                    starts[key] = "up"
+                    active = "up"
+        elif active == "up":
+            upcoming_8vb = any(need_8vb[j] for j in range(i + 1, min(n, i + 7)))
+            stay = need_8vb[i] or (can_hold_8vb[i] and (upcoming_8vb or any(count_ledger_lines(p, pc_table, "F")[0] <= -2 for p in pitches)))
+            if not stay:
+                if last_key is not None:
+                    stops[last_key] = "stop"
+                active = None
+                if need_8va[i]:
+                    starts[key] = "down"
+                    active = "down"
+
+        last_key = key
+        last_bar = b
+
+    if active is not None and last_key is not None:
+        stops[last_key] = "stop"
 
     return starts, stops
 
@@ -815,15 +924,17 @@ def plan_bar_pedal_directions(
         sl_in_bar = max(0, g - b_start)
         bar_events.setdefault(b, []).append((sl_in_bar, ptype))
 
-    for idx, (s_sl, e_sl) in enumerate(consolidated):
-        prev_e = consolidated[idx - 1][1] if idx > 0 else -1
+    # Filter out degenerate spans whose clamped stop would not be strictly after start
+    valid_spans = [(s_sl, e_sl) for s_sl, e_sl in consolidated if min(total_end - 1, e_sl - 1) > max(min_slot, s_sl)]
+    for idx, (s_sl, e_sl) in enumerate(valid_spans):
+        prev_e = valid_spans[idx - 1][1] if idx > 0 else -1
         if idx > 0 and s_sl == prev_e:
             add_ev(s_sl, "change")
         else:
             add_ev(s_sl, "start")
-        nxt_s = consolidated[idx + 1][0] if (idx + 1 < len(consolidated)) else -1
+        nxt_s = valid_spans[idx + 1][0] if (idx + 1 < len(valid_spans)) else -1
         if nxt_s != e_sl:
-            add_ev(max(s_sl, e_sl - 1), "stop")
+            add_ev(e_sl - 1, "stop")
 
     for b in bar_events:
         bar_events[b].sort(key=lambda x: x[0])
@@ -1161,6 +1272,7 @@ def build_voice_atoms(
     divisions: int,
     beat_slots: int,
     beam_group_slots: int,
+    hide_all_rests: bool = False,
 ) -> list[RenderedAtom]:
     if not events:
         return []
@@ -1170,7 +1282,7 @@ def build_voice_atoms(
     for ev in events:
         if ev.slot > cur:
             for ps, pd, pt, pdot, ptup in split_duration(cur, ev.slot - cur, True, divisions, beat_slots):
-                hide = other is not None and all(s in covered for s in range(ps, ps + pd))
+                hide = hide_all_rests or (other is not None and all(s in covered for s in range(ps, ps + pd)))
                 atoms.append(RenderedAtom(ps, pd, pt, pdot, True, not hide, [], tuplet=ptup))
         pieces = split_duration(ev.slot, ev.dur, False, divisions, beat_slots)
         for idx, (ps, pd, pt, pdot, ptup) in enumerate(pieces):
@@ -1185,7 +1297,7 @@ def build_voice_atoms(
         cur = ev.slot + ev.dur
     if cur < bar_len:
         for ps, pd, pt, pdot, ptup in split_duration(cur, bar_len - cur, True, divisions, beat_slots):
-            hide = other is not None and all(s in covered for s in range(ps, ps + pd))
+            hide = hide_all_rests or (other is not None and all(s in covered for s in range(ps, ps + pd)))
             atoms.append(RenderedAtom(ps, pd, pt, pdot, True, not hide, [], tuplet=ptup))
 
     beamable = {"eighth", "16th"}
@@ -1271,6 +1383,8 @@ def find_musescore(explicit: str | None) -> str | None:
         if p.is_file():
             return str(p)
     return None
+
+
 
 
 def main() -> None:
@@ -1440,14 +1554,62 @@ def main() -> None:
             anchor_min_dur_beats=anchor_min_dur_beats, hand=2, pedal_covered_slots=b_ped_slots,
         )
     reconcile_cross_bar_ties(bar_voices, start_bar, max_bar, bar_slots, pickup_start)
-    lh_clef_by_bar = plan_lh_clefs(
-        bar_voices,
-        start_bar=start_bar,
-        max_bar=max_bar,
-        pc_table=pc_table,
-        min_hold_bars=int(eng_cfg.get('min_clef_hold_bars', 2)),
+    min_hold_beats = float(eng_cfg.get("min_clef_hold_beats", int(eng_cfg.get("min_clef_hold_bars", 2)) * args.beats_per_bar))
+    rh_clef_map = plan_staff_clefs(
+        bar_voices, staff=1, start_bar=start_bar, max_bar=max_bar, pc_table=pc_table,
+        bar_slots=bar_slots, beat_slots=beat_slots, default_clef="G", min_hold_beats=min_hold_beats,
     )
-    prev_lh_clef = 'F'
+    lh_clef_map = plan_staff_clefs(
+        bar_voices, staff=2, start_bar=start_bar, max_bar=max_bar, pc_table=pc_table,
+        bar_slots=bar_slots, beat_slots=beat_slots, default_clef="F", min_hold_beats=min_hold_beats,
+    )
+
+    def _clef_at(cmap: dict[tuple[int, int], str], bar_n: int, sl: int, fallback: str) -> str:
+        bs = (sl // max(1, beat_slots)) * max(1, beat_slots)
+        if (bar_n, bs) in cmap:
+            return cmap[(bar_n, bs)]
+        cands = [s for (bb, s) in cmap if bb == bar_n and s <= sl]
+        return cmap[(bar_n, max(cands))] if cands else cmap.get((bar_n, 0), fallback)
+
+    # Pre-build all voice atoms across bars so cross-staff & cross-bar 8va/8vb can be planned globally
+    bar_atoms_cache: dict[tuple[int, int], tuple[list[RenderedAtom], list[RenderedAtom]]] = {}
+    bar_display_staff: dict[tuple[int, int, int], int] = {}
+    staff1_tl: list[tuple[int, int, int, list[int], str, bool]] = []
+    staff2_tl: list[tuple[int, int, int, list[int], str, bool]] = []
+
+    for b in range(start_bar, max_bar + 1):
+        bar_len_b = (bar_slots - pickup_start) if b == 0 else bar_slots
+        for st_native, v1_id, v2_id in ((1, 1, 2), (2, 5, 6)):
+            v1_evs, v2_evs = bar_voices[(b, st_native)]
+            v1_at = build_voice_atoms(v1_evs, bar_len_b, v2_evs, divisions, beat_slots, beam_group_slots) if v1_evs else []
+            v2_at = build_voice_atoms(v2_evs, bar_len_b, v1_evs, divisions, beat_slots, beam_group_slots, hide_all_rests=True) if v2_evs else []
+            bar_atoms_cache[(b, st_native)] = (v1_at, v2_at)
+
+            # Check if V2 in this bar has low notes that would conflict with an active 8va on V1
+            has_v2_conflict = bool(v2_at)
+            for v_id, atoms_list in ((v1_id, v1_at), (v2_id, v2_at)):
+                for a_idx, at in enumerate(atoms_list):
+                    if at.is_rest or not at.pitches:
+                        bar_display_staff[(b, v_id, a_idx)] = st_native
+                        continue
+                    ps = [p[0] for p in at.pitches]
+                    c_rh = _clef_at(rh_clef_map, b, at.slot, "G")
+                    c_lh = _clef_at(lh_clef_map, b, at.slot, "F")
+                    nat_c, oth_c = (c_rh, c_lh) if st_native == 1 else (c_lh, c_rh)
+                    disp_st = resolve_display_staff(ps, st_native, nat_c, oth_c, pc_table)
+                    bar_display_staff[(b, v_id, a_idx)] = disp_st
+                    disp_clef = c_rh if disp_st == 1 else c_lh
+                    if disp_st == 1:
+                        staff1_tl.append((b, v_id, a_idx, ps, disp_clef, has_v2_conflict))
+                    else:
+                        staff2_tl.append((b, v_id, a_idx, ps, disp_clef, has_v2_conflict))
+
+    s1_oct_starts, s1_oct_stops = plan_score_octave_shifts(staff1_tl, pc_table)
+    s2_oct_starts, s2_oct_stops = plan_score_octave_shifts(staff2_tl, pc_table)
+    oct_starts_all = {**s1_oct_starts, **s2_oct_starts}
+    oct_stops_all = {**s1_oct_stops, **s2_oct_stops}
+    prev_rh_clef = "G"
+    prev_lh_clef = "F"
 
     for b in range(start_bar, max_bar + 1):
         bar_len = (bar_slots - pickup_start) if b == 0 else bar_slots
@@ -1476,9 +1638,11 @@ def main() -> None:
             ET.SubElement(tm, "beats").text = str(args.beats_per_bar)
             ET.SubElement(tm, "beat-type").text = str(args.beat_type)
             ET.SubElement(attr, "staves").text = "2"
+            init_rh_clef = rh_clef_map.get((b, 0), "G")
             c1 = ET.SubElement(attr, "clef", number="1")
-            ET.SubElement(c1, "sign").text = "G"; ET.SubElement(c1, "line").text = "2"
-            init_lh_clef = lh_clef_by_bar.get(b, "F")
+            ET.SubElement(c1, "sign").text = init_rh_clef; ET.SubElement(c1, "line").text = ("2" if init_rh_clef == "G" else "4")
+            prev_rh_clef = init_rh_clef
+            init_lh_clef = lh_clef_map.get((b, 0), "F")
             c2 = ET.SubElement(attr, "clef", number="2")
             ET.SubElement(c2, "sign").text = init_lh_clef; ET.SubElement(c2, "line").text = ("2" if init_lh_clef == "G" else "4")
             prev_lh_clef = init_lh_clef
@@ -1497,13 +1661,20 @@ def main() -> None:
             ET.SubElement(ET.SubElement(dp, "direction-type"), "words", {"font-style": "italic", "font-size": "10", "relative-y": "-14"}).text = "con pedale"
             ET.SubElement(dp, "staff").text = "2"
 
-        cur_lh_clef = lh_clef_by_bar.get(b, "F")
-        if b != start_bar and cur_lh_clef != prev_lh_clef:
+        cur_rh_clef = rh_clef_map.get((b, 0), prev_rh_clef)
+        cur_lh_clef = lh_clef_map.get((b, 0), prev_lh_clef)
+        if b != start_bar and (cur_rh_clef != prev_rh_clef or cur_lh_clef != prev_lh_clef):
             attr_c = ET.SubElement(m_el, "attributes")
-            c2_chg = ET.SubElement(attr_c, "clef", number="2")
-            ET.SubElement(c2_chg, "sign").text = cur_lh_clef
-            ET.SubElement(c2_chg, "line").text = "2" if cur_lh_clef == "G" else "4"
-            prev_lh_clef = cur_lh_clef
+            if cur_rh_clef != prev_rh_clef:
+                c1_chg = ET.SubElement(attr_c, "clef", number="1")
+                ET.SubElement(c1_chg, "sign").text = cur_rh_clef
+                ET.SubElement(c1_chg, "line").text = "2" if cur_rh_clef == "G" else "4"
+                prev_rh_clef = cur_rh_clef
+            if cur_lh_clef != prev_lh_clef:
+                c2_chg = ET.SubElement(attr_c, "clef", number="2")
+                ET.SubElement(c2_chg, "sign").text = cur_lh_clef
+                ET.SubElement(c2_chg, "line").text = "2" if cur_lh_clef == "G" else "4"
+                prev_lh_clef = cur_lh_clef
 
         for _, val in dyns.get(b, []):
             dd = ET.SubElement(m_el, "direction", placement="below")
@@ -1538,20 +1709,33 @@ def main() -> None:
                     ET.SubElement(n, "staff").text = str(staff)
                 return
 
-            staff_clef_sign = "G" if staff == 1 else cur_lh_clef
-
             def write_atoms(
                 atoms: list[RenderedAtom],
                 voice: int,
                 stem: str | None,
             ) -> None:
-                oct_starts, oct_stops = plan_bar_octave_shifts(atoms, staff_clef_sign, pc_table)
+                nonlocal prev_rh_clef, prev_lh_clef
                 for at_idx, at in enumerate(atoms):
-                    if at_idx in oct_starts:
-                        otype = oct_starts[at_idx]
+                    # Mid-bar beat-level clef change when planned on this staff's primary voice
+                    if voice in (1, 5):
+                        target_c = _clef_at(rh_clef_map if staff == 1 else lh_clef_map, b, at.slot, prev_rh_clef if staff == 1 else prev_lh_clef)
+                        cur_c = prev_rh_clef if staff == 1 else prev_lh_clef
+                        if target_c != cur_c:
+                            attr_mb = ET.SubElement(m_el, "attributes")
+                            c_mb = ET.SubElement(attr_mb, "clef", number=str(staff))
+                            ET.SubElement(c_mb, "sign").text = target_c
+                            ET.SubElement(c_mb, "line").text = "2" if target_c == "G" else "4"
+                            if staff == 1:
+                                prev_rh_clef = target_c
+                            else:
+                                prev_lh_clef = target_c
+                    disp_st = bar_display_staff.get((b, voice, at_idx), staff)
+                    akey = (b, voice, at_idx)
+                    if akey in oct_starts_all:
+                        otype = oct_starts_all[akey]
                         odir = ET.SubElement(m_el, "direction", placement=("above" if otype == "down" else "below"))
                         ET.SubElement(ET.SubElement(odir, "direction-type"), "octave-shift", type=otype, size="8")
-                        ET.SubElement(odir, "staff").text = str(staff)
+                        ET.SubElement(odir, "staff").text = str(disp_st)
                     if at.is_rest:
                         n = ET.SubElement(m_el, "note")
                         if not at.print_object:
@@ -1600,7 +1784,7 @@ def main() -> None:
                                 ET.SubElement(tmod, "normal-notes").text = str(at.tuplet[1])
                             if stem:
                                 ET.SubElement(n, "stem").text = stem
-                            ET.SubElement(n, "staff").text = str(staff)
+                            ET.SubElement(n, "staff").text = str(disp_st)
                             if idx == 0 and at.beam1:
                                 ET.SubElement(n, "beam", number="1").text = at.beam1
                             if idx == 0 and at.beam2:
@@ -1619,16 +1803,16 @@ def main() -> None:
                                     ET.SubElement(nts, "tuplet", type="start")
                                 if tup_stop:
                                     ET.SubElement(nts, "tuplet", type="stop")
-                    if at_idx in oct_stops:
+                    if akey in oct_stops_all:
                         odir_s = ET.SubElement(m_el, "direction", placement="above")
                         ET.SubElement(ET.SubElement(odir_s, "direction-type"), "octave-shift", type="stop", size="8")
-                        ET.SubElement(odir_s, "staff").text = str(staff)
+                        ET.SubElement(odir_s, "staff").text = str(disp_st)
 
-            v1_atoms = build_voice_atoms(v1, bar_len, v2, divisions, beat_slots, beam_group_slots)
-            write_atoms(v1_atoms, v_id1, "up" if v2 else None)
-            if v2:
+            v1_atoms, v2_atoms = bar_atoms_cache[(b, staff)]
+            write_atoms(v1_atoms, v_id1, "up" if v2_atoms else None)
+            if v2_atoms:
                 ET.SubElement(ET.SubElement(m_el, "backup"), "duration").text = str(bar_len)
-                write_atoms(build_voice_atoms(v2, bar_len, v1, divisions, beat_slots, beam_group_slots), v_id2, "down")
+                write_atoms(v2_atoms, v_id2, "down")
 
         emit_staff(rh_v1, rh_v2, 1, 1, 2)
         ET.SubElement(ET.SubElement(m_el, "backup"), "duration").text = str(bar_len)
