@@ -29,6 +29,7 @@ from transcription_engines import (
     extract_pedal_spans_from_cc64,
     quantize_performance_midi,
     read_midi_cc64_events_sec,
+    read_midi_note_events_sec,
     resolve_transcription_engine,
     run_transkun_transcribe,
 )
@@ -1279,6 +1280,282 @@ def export_baseline_musicxml(midi_path: Path, out_xml: Path, musescore_exe: str)
     return out_xml
 
 
+
+def calibrate_and_quantize_stage1(
+    *,
+    feats: dict[str, np.ndarray],
+    dur_s: float,
+    first_note_sec: float,
+    bt_info: dict,
+    out_dir: Path,
+    audio_path: Path | None = None,
+    sr: int = 22050,
+    pad_sec: float = 0.0,
+    device: str = "cpu",
+    bpm_override: float | None = None,
+    mode_arg: str = "auto",
+    bpb_override: int | None = None,
+    beat_type_override: int | None = None,
+    downbeat_override: float | None = None,
+    grid_override: int | None = None,
+    analyze_only: bool = False,
+    raw_midi_path: Path | None = None,
+    engine: str = "auto",
+    transcribe_fn=None,
+) -> dict:
+    """Canonical Stage 1 calibration + quantization core shared by CLI (`stage1_tempo_and_transcribe.py`)
+    and `piano_studio.py` / end-to-end benchmarks.
+
+    Executes the exact production sequence:
+    `calibrate_bpm_and_mode` -> `calibrate_meter_and_downbeat` (producing `aligned_beats` & `phase_shifts`)
+    -> `resample_beats_to_quarter_pulse` -> `build_bar_map(..., phase_shifts=...)` ->
+    `select_quantization_grid` -> `extract_pedal_spans_from_cc64` -> `quantize_performance_midi`.
+    """
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    bpm_info = calibrate_bpm_and_mode(
+        times=feats["times"],
+        full_flux=feats["full_flux"],
+        dur_s=dur_s,
+        bt_info=bt_info,
+        bpm_override=bpm_override,
+        mode_arg=mode_arg,
+    )
+    meter_info = calibrate_meter_and_downbeat(
+        times=feats["times"],
+        full_flux=feats["full_flux"],
+        bass_flux=feats["bass_flux"],
+        chroma_flux=feats["chroma_flux"],
+        dur_s=dur_s,
+        first_note_sec=first_note_sec,
+        bpm_info=bpm_info,
+        bt_info=bt_info,
+        bpb_override=bpb_override,
+        beat_type_override=beat_type_override,
+        downbeat_override=downbeat_override,
+    )
+
+    sel_bpb = int(meter_info["beats_per_bar"])
+    sel_btype = int(meter_info["beat_type"])
+    sel_bpm = float(meter_info["bpm_for_meter"])
+    first_downbeat = float(meter_info["first_downbeat"])
+    quarter_bpm = sel_bpm * (4.0 / sel_btype)
+    beats_per_bar_quarter = max(1, int(round((sel_bpb * 4) / float(sel_btype))))
+
+    aligned_beats = meter_info.get("aligned_beats")
+    src_beats = aligned_beats if (aligned_beats is not None and len(aligned_beats) >= 2) else bt_info["beats"]
+    quarter_beats, beat_resample_ratio = resample_beats_to_quarter_pulse(
+        beats=src_beats,
+        tracked_bpm=float(bt_info["beat_this_bpm"]),
+        quarter_bpm=quarter_bpm,
+        first_downbeat=first_downbeat,
+    )
+
+    bar_map = build_bar_map(
+        beats=quarter_beats,
+        bpm=sel_bpm,
+        beats_per_bar=sel_bpb,
+        beat_type=sel_btype,
+        first_downbeat=first_downbeat,
+        first_note_sec=first_note_sec,
+        dur_s=dur_s,
+        mode=bpm_info["tempo_mode"],
+        grid=int(grid_override or 4),
+        phase_shifts=meter_info.get("phase_shifts", []),
+    )
+    bass_parity_check = check_8bar_bass_parity(bar_map, feats["times"], feats["bass_flux"])
+
+    flux_peaks = detect_onset_peak_times(feats["times"], feats["full_flux"])
+    pre_tmap = _tempo_map_from_bar_map(bar_map, sel_bpm, sel_bpb, sel_btype, first_downbeat) or TempoMap(
+        bpm=sel_bpm,
+        beats_per_bar=sel_bpb,
+        beat_type=sel_btype,
+        first_downbeat=first_downbeat,
+        mode=bpm_info["tempo_mode"],
+        bar_map=bar_map,
+    )
+    grid_info = select_quantization_grid(
+        onset_times=flux_peaks,
+        quarter_bpm=quarter_bpm,
+        first_downbeat=first_downbeat,
+        beat_type=sel_btype,
+        grid_override=grid_override,
+        tempo_map=pre_tmap,
+    )
+
+    report: dict = {
+        "stage": "stage_1_tempo_meter_grid",
+        "audio": str(audio_path) if audio_path is not None else "",
+        "sample_rate": sr,
+        "duration_sec": round(dur_s, 3),
+        "first_note_sec": round(first_note_sec, 3),
+        "leading_silence_pad_sec": pad_sec,
+        "device": device,
+        "beat_this": {
+            "raw_beat_count": bt_info.get("raw_beat_count", len(bt_info.get("beats", []))),
+            "regularized_beat_count": bt_info.get("regularized_beat_count", len(bt_info.get("beats", []))),
+            "downbeat_count": bt_info.get("downbeat_count", len(bt_info.get("downbeats", []))),
+            "beat_this_bpm": bt_info["beat_this_bpm"],
+            "beat_residual_ms": bt_info.get("beat_residual_ms", 0.0),
+            "beat_this_bpb": bt_info.get("beat_this_bpb", sel_bpb),
+        },
+        "calibration": {
+            "bpm": sel_bpm,
+            "quarter_bpm": round(quarter_bpm, 3),
+            "beats_per_bar": sel_bpb,
+            "beat_type": sel_btype,
+            "first_downbeat": first_downbeat,
+            "pickup_sec": bar_map["pickup_sec"],
+            "pickup_quarters": bar_map["pickup_quarters"],
+            "pickup_reset_to_first_note": bool(meter_info.get("pickup_reset_to_first_note", False)),
+            "has_pickup": bool(bar_map["pickup_quarters"] > 0.0),
+            "bar1_offset_quarters": 0.0,
+            "low_confidence_phase": bool(meter_info.get("low_confidence_phase", False)),
+            "needs_human_confirmation": bool(meter_info.get("needs_human_confirmation", False)),
+            "confirmation_reason": meter_info.get("confirmation_reason"),
+            "repaired_beat_indices": meter_info.get("repaired_beat_indices", []),
+            "repaired_beat_details": meter_info.get("repaired_beat_details", []),
+            "window_phases": meter_info.get("window_phases", []),
+            "phase_shifts": meter_info.get("phase_shifts", []),
+            "bass_parity_8bar_check": bass_parity_check,
+            "circular_R": bpm_info["circular_R"],
+            "max_abs_drift_ms": bpm_info["max_abs_drift_ms"],
+            "tempo_mode": bpm_info["tempo_mode"],
+            "beat_resample_ratio": beat_resample_ratio,
+            "quarter_beat_count": int(len(quarter_beats)),
+            "grid": grid_info["grid"],
+            "grid_pre_transcription": grid_info,
+            "bpm_candidates": bpm_info["candidates"],
+            "meter_scores": meter_info["meter_scores"],
+        },
+        "bar_map": bar_map,
+        "tempo_map": {
+            "mode": bpm_info["tempo_mode"],
+            "first_downbeat": first_downbeat,
+            "quarter_bpm": round(quarter_bpm, 3),
+            "beats_per_bar": sel_bpb,
+            "beat_type": sel_btype,
+            "quarter_beats": [round(float(t), 4) for t in quarter_beats],
+        },
+        "outputs": {},
+    }
+
+    if not analyze_only:
+        quant_mid_path = out_dir / "score.mid"
+        if raw_midi_path is not None and Path(raw_midi_path).is_file():
+            raw_mid_p = Path(raw_midi_path)
+            tk_notes = read_midi_note_events_sec(raw_mid_p, pad_sec=0.0)
+            chosen_engine = engine
+        elif transcribe_fn is not None:
+            raw_mid_p, tk_notes, chosen_engine = transcribe_fn(
+                bpm_info=bpm_info,
+                sel_bpb=sel_bpb,
+                sel_btype=sel_btype,
+                quarter_bpm=quarter_bpm,
+                beats_per_bar_quarter=beats_per_bar_quarter,
+                first_downbeat=first_downbeat,
+                quarter_beats=quarter_beats,
+            )
+            if isinstance(tk_notes, dict):
+                # MuScriptor path already returned tr_out dict directly
+                report["transcription_engine"] = chosen_engine
+                report["calibration"]["grid"] = tk_notes["grid_refined"]["grid"]
+                report["calibration"]["grid_post_transcription"] = tk_notes["grid_refined"]
+                report["calibration"]["transcribed_note_onsets"] = tk_notes["note_onset_count"]
+                report["outputs"]["score_raw_mid"] = tk_notes["raw_midi"]
+                report["outputs"]["score_mid"] = tk_notes["quantized_midi"]
+                cal_path = out_dir / "stage1_calibration.json"
+                cal_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+                return report
+        else:
+            raw_mid_p = None
+            tk_notes = []
+            chosen_engine = engine
+
+        if raw_mid_p is not None:
+            report["transcription_engine"] = chosen_engine
+            note_onsets = np.asarray([n["start_sec"] for n in tk_notes], dtype=np.float64)
+            # P0-2 guard: never leave notes more than 1 bar before first_downbeat (tempo-map aware)
+            if len(note_onsets) > 0 and downbeat_override is None:
+                min_note_t = float(np.min(note_onsets))
+                if bpm_info["tempo_mode"] == "tempo-map" and len(quarter_beats) >= 2:
+                    min_q = pre_tmap.sec_to_q(min_note_t)
+                    if min_q < -float(beats_per_bar_quarter) * 1.05:
+                        shift_bars = int(math.floor(-min_q / float(beats_per_bar_quarter)))
+                        new_fd = max(0.0, float(pre_tmap.q_to_sec(-shift_bars * float(beats_per_bar_quarter))))
+                        first_downbeat = round(new_fd, 4)
+                        report["calibration"]["first_downbeat"] = first_downbeat
+                        report["tempo_map"]["first_downbeat"] = first_downbeat
+                else:
+                    bar_s_approx = beats_per_bar_quarter * (60.0 / max(1e-6, quarter_bpm))
+                    if min_note_t < first_downbeat - bar_s_approx * 1.05:
+                        shift_bars = int(math.floor((first_downbeat - min_note_t) / bar_s_approx))
+                        first_downbeat = round(max(0.0, first_downbeat - shift_bars * bar_s_approx), 4)
+                        report["calibration"]["first_downbeat"] = first_downbeat
+                        report["tempo_map"]["first_downbeat"] = first_downbeat
+
+            bar_map = build_bar_map(
+                beats=quarter_beats,
+                bpm=sel_bpm,
+                beats_per_bar=sel_bpb,
+                beat_type=sel_btype,
+                first_downbeat=first_downbeat,
+                first_note_sec=first_note_sec,
+                dur_s=dur_s,
+                mode=bpm_info["tempo_mode"],
+                grid=int(grid_override or 4),
+                phase_shifts=meter_info.get("phase_shifts", []),
+            )
+            report["bar_map"] = bar_map
+            report["calibration"]["pickup_sec"] = bar_map["pickup_sec"]
+            report["calibration"]["pickup_quarters"] = bar_map["pickup_quarters"]
+            report["calibration"]["bass_parity_8bar_check"] = check_8bar_bass_parity(bar_map, feats["times"], feats["bass_flux"])
+            tmap_s1 = _tempo_map_from_bar_map(bar_map, sel_bpm, sel_bpb, sel_btype, first_downbeat) or TempoMap(
+                bpm=sel_bpm,
+                beats_per_bar=sel_bpb,
+                beat_type=sel_btype,
+                first_downbeat=first_downbeat,
+                mode="fixed-tempo",
+                bar_map=bar_map,
+            )
+            grid_refined = select_quantization_grid(
+                onset_times=note_onsets,
+                quarter_bpm=quarter_bpm,
+                first_downbeat=first_downbeat,
+                beat_type=sel_btype,
+                grid_override=grid_override,
+                tempo_map=tmap_s1,
+            )
+            cc64_events = read_midi_cc64_events_sec(raw_mid_p, pad_sec=0.0) if raw_mid_p.is_file() else []
+            pedal_spans_obj = extract_pedal_spans_from_cc64(cc64_events, tmap_s1, dur_s=dur_s)
+            pedal_spans_path = out_dir / "pedal_spans.json"
+            pedal_spans_path.write_text(json.dumps(pedal_spans_obj, ensure_ascii=False, indent=2), encoding="utf-8")
+            q_res = quantize_performance_midi(
+                note_events=tk_notes,
+                tempo_map=tmap_s1,
+                grid=int(grid_refined["grid"]),
+                beats_per_bar=sel_bpb,
+                beat_type=sel_btype,
+                out_mid=quant_mid_path,
+                trim_leading_bars=True,
+                cc64_events=cc64_events,
+            )
+            report["calibration"]["has_pickup"] = bool(q_res["has_pickup"])
+            report["calibration"]["bar1_offset_quarters"] = float(q_res.get("bar1_offset_quarters", 0.0))
+            report["calibration"]["cc64_down_ratio"] = float(pedal_spans_obj["cc64_down_ratio"])
+            report["calibration"]["pedal_span_count"] = int(pedal_spans_obj["span_count"])
+            report["calibration"]["grid"] = grid_refined["grid"]
+            report["calibration"]["grid_post_transcription"] = grid_refined
+            report["calibration"]["transcribed_note_onsets"] = int(len(note_onsets))
+            report["outputs"]["pedal_spans_json"] = str(pedal_spans_path)
+            report["outputs"]["score_raw_mid"] = str(raw_mid_p)
+            report["outputs"]["score_mid"] = str(quant_mid_path)
+
+    cal_path = out_dir / "stage1_calibration.json"
+    cal_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    return report
+
 def main() -> None:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -1334,143 +1611,23 @@ def main() -> None:
     print(f"[Stage 1] Running beat_this on {audio_path.name} (sr={sr}, dur={dur_s:.2f}s, device={device})...")
     bt_info = run_beat_this(mono, sr, device=device)
 
-    bpm_info = calibrate_bpm_and_mode(
-        times=feats["times"],
-        full_flux=feats["full_flux"],
-        dur_s=dur_s,
-        bt_info=bt_info,
-        bpm_override=args.bpm,
-        mode_arg=args.mode,
-    )
-    meter_info = calibrate_meter_and_downbeat(
-        times=feats["times"],
-        full_flux=feats["full_flux"],
-        bass_flux=feats["bass_flux"],
-        chroma_flux=feats["chroma_flux"],
-        dur_s=dur_s,
-        first_note_sec=first_note_sec,
-        bpm_info=bpm_info,
-        bt_info=bt_info,
-        bpb_override=args.beats_per_bar,
-        beat_type_override=args.beat_type,
-        downbeat_override=args.first_downbeat,
-    )
-
-    sel_bpb = int(meter_info["beats_per_bar"])
-    sel_btype = int(meter_info["beat_type"])
-    sel_bpm = float(meter_info["bpm_for_meter"])
-    first_downbeat = float(meter_info["first_downbeat"])
-    quarter_bpm = sel_bpm * (4.0 / sel_btype)
-    beats_per_bar_quarter = max(1, int(round((sel_bpb * 4) / float(sel_btype))))
-
-    aligned_beats = meter_info.get("aligned_beats")
-    src_beats = aligned_beats if (aligned_beats is not None and len(aligned_beats) >= 2) else bt_info["beats"]
-    quarter_beats, beat_resample_ratio = resample_beats_to_quarter_pulse(
-        beats=src_beats,
-        tracked_bpm=float(bt_info["beat_this_bpm"]),
-        quarter_bpm=quarter_bpm,
-        first_downbeat=first_downbeat,
-    )
-
-    bar_map = build_bar_map(
-        beats=quarter_beats,
-        bpm=sel_bpm,
-        beats_per_bar=sel_bpb,
-        beat_type=sel_btype,
-        first_downbeat=first_downbeat,
-        first_note_sec=first_note_sec,
-        dur_s=dur_s,
-        mode=bpm_info["tempo_mode"],
-        grid=int(args.grid or 4),
-        phase_shifts=meter_info.get("phase_shifts", []),
-    )
-    bass_parity_check = check_8bar_bass_parity(bar_map, feats["times"], feats["bass_flux"])
-
-    flux_peaks = detect_onset_peak_times(feats["times"], feats["full_flux"])
-    pre_tmap = _tempo_map_from_bar_map(bar_map, sel_bpm, sel_bpb, sel_btype, first_downbeat) or TempoMap(
-        bpm=sel_bpm,
-        beats_per_bar=sel_bpb,
-        beat_type=sel_btype,
-        first_downbeat=first_downbeat,
-        mode=bpm_info["tempo_mode"],
-        bar_map=bar_map,
-    )
-    grid_info = select_quantization_grid(
-        onset_times=flux_peaks,
-        quarter_bpm=quarter_bpm,
-        first_downbeat=first_downbeat,
-        beat_type=sel_btype,
-        grid_override=args.grid,
-        tempo_map=pre_tmap,
-    )
-
-    report: dict = {
-        "stage": "stage_1_tempo_meter_grid",
-        "audio": str(audio_path),
-        "sample_rate": sr,
-        "duration_sec": round(dur_s, 3),
-        "first_note_sec": round(first_note_sec, 3),
-        "leading_silence_pad_sec": pad_sec,
-        "device": device,
-        "beat_this": {
-            "raw_beat_count": bt_info["raw_beat_count"],
-            "regularized_beat_count": bt_info["regularized_beat_count"],
-            "downbeat_count": bt_info["downbeat_count"],
-            "beat_this_bpm": bt_info["beat_this_bpm"],
-            "beat_residual_ms": bt_info["beat_residual_ms"],
-            "beat_this_bpb": bt_info["beat_this_bpb"],
-        },
-        "calibration": {
-            "bpm": sel_bpm,
-            "quarter_bpm": round(quarter_bpm, 3),
-            "beats_per_bar": sel_bpb,
-            "beat_type": sel_btype,
-            "first_downbeat": first_downbeat,
-            "pickup_sec": bar_map["pickup_sec"],
-            "pickup_quarters": bar_map["pickup_quarters"],
-            "pickup_reset_to_first_note": bool(meter_info.get("pickup_reset_to_first_note", False)),
-            "has_pickup": bool(bar_map["pickup_quarters"] > 0.0),
-            "bar1_offset_quarters": 0.0,
-            "low_confidence_phase": bool(meter_info.get("low_confidence_phase", False)),
-            "needs_human_confirmation": bool(meter_info.get("needs_human_confirmation", False)),
-            "confirmation_reason": meter_info.get("confirmation_reason"),
-            "repaired_beat_indices": meter_info.get("repaired_beat_indices", []),
-            "repaired_beat_details": meter_info.get("repaired_beat_details", []),
-            "window_phases": meter_info.get("window_phases", []),
-            "phase_shifts": meter_info.get("phase_shifts", []),
-            "bass_parity_8bar_check": bass_parity_check,
-            "circular_R": bpm_info["circular_R"],
-            "max_abs_drift_ms": bpm_info["max_abs_drift_ms"],
-            "tempo_mode": bpm_info["tempo_mode"],
-            "beat_resample_ratio": beat_resample_ratio,
-            "quarter_beat_count": int(len(quarter_beats)),
-            "grid": grid_info["grid"],
-            "grid_pre_transcription": grid_info,
-            "bpm_candidates": bpm_info["candidates"],
-            "meter_scores": meter_info["meter_scores"],
-        },
-        "bar_map": bar_map,
-        "tempo_map": {
-            "mode": bpm_info["tempo_mode"],
-            "first_downbeat": first_downbeat,
-            "quarter_bpm": round(quarter_bpm, 3),
-            "beats_per_bar": sel_bpb,
-            "beat_type": sel_btype,
-            "quarter_beats": [round(float(t), 4) for t in quarter_beats],
-        },
-        "outputs": {},
-    }
-
-    if not args.analyze_only:
+    def _cli_transcribe(
+        *,
+        bpm_info: dict,
+        sel_bpb: int,
+        sel_btype: int,
+        quarter_bpm: float,
+        beats_per_bar_quarter: int,
+        first_downbeat: float,
+        quarter_beats: np.ndarray,
+    ):
         chosen_engine = resolve_transcription_engine(args.engine)
-        report["transcription_engine"] = chosen_engine
         if chosen_engine == "transkun":
             print(
                 f"[Stage 1] Running TransKun v2 (MIT, zero-HF-login, device={device}, "
                 f"pad={pad_sec:.1f}s, mode={bpm_info['tempo_mode']})..."
             )
             raw_mid_path = out_dir / "score_raw.mid"
-            quant_mid_path = out_dir / "score.mid"
             tk_notes = run_transkun_transcribe(
                 audio_path=audio_path,
                 out_raw_mid=raw_mid_path,
@@ -1478,111 +1635,58 @@ def main() -> None:
                 pad_sec=pad_sec,
                 weight_path=args.model,
             )
-            note_onsets = np.asarray([n["start_sec"] for n in tk_notes], dtype=np.float64)
-            # P0-2 guard: never leave notes more than 1 bar before first_downbeat (tempo-map aware)
-            if len(note_onsets) > 0 and args.first_downbeat is None:
-                min_note_t = float(np.min(note_onsets))
-                if bpm_info["tempo_mode"] == "tempo-map" and len(quarter_beats) >= 2:
-                    min_q = pre_tmap.sec_to_q(min_note_t)
-                    if min_q < -float(beats_per_bar_quarter) * 1.05:
-                        shift_bars = int(math.floor(-min_q / float(beats_per_bar_quarter)))
-                        new_fd = max(0.0, float(pre_tmap.q_to_sec(-shift_bars * float(beats_per_bar_quarter))))
-                        first_downbeat = round(new_fd, 4)
-                        report["calibration"]["first_downbeat"] = first_downbeat
-                        report["tempo_map"]["first_downbeat"] = first_downbeat
-                else:
-                    bar_s_approx = beats_per_bar_quarter * (60.0 / max(1e-6, quarter_bpm))
-                    if min_note_t < first_downbeat - bar_s_approx * 1.05:
-                        shift_bars = int(math.floor((first_downbeat - min_note_t) / bar_s_approx))
-                        first_downbeat = round(max(0.0, first_downbeat - shift_bars * bar_s_approx), 4)
-                        report["calibration"]["first_downbeat"] = first_downbeat
-                        report["tempo_map"]["first_downbeat"] = first_downbeat
-            bar_map = build_bar_map(
-                beats=quarter_beats,
-                bpm=sel_bpm,
-                beats_per_bar=sel_bpb,
-                beat_type=sel_btype,
-                first_downbeat=first_downbeat,
-                first_note_sec=first_note_sec,
-                dur_s=dur_s,
-                mode=bpm_info["tempo_mode"],
-                grid=int(args.grid or 4),
-                phase_shifts=meter_info.get("phase_shifts", []),
-            )
-            report["bar_map"] = bar_map
-            report["calibration"]["pickup_sec"] = bar_map["pickup_sec"]
-            report["calibration"]["pickup_quarters"] = bar_map["pickup_quarters"]
-            report["calibration"]["bass_parity_8bar_check"] = check_8bar_bass_parity(bar_map, feats["times"], feats["bass_flux"])
-            tmap_s1 = _tempo_map_from_bar_map(bar_map, sel_bpm, sel_bpb, sel_btype, first_downbeat) or TempoMap(
-                bpm=sel_bpm,
-                beats_per_bar=sel_bpb,
-                beat_type=sel_btype,
-                first_downbeat=first_downbeat,
-                mode="fixed-tempo",
-                bar_map=bar_map,
-            )
-            grid_refined = select_quantization_grid(
-                onset_times=note_onsets,
-                quarter_bpm=quarter_bpm,
-                first_downbeat=first_downbeat,
-                beat_type=sel_btype,
-                grid_override=args.grid,
-                tempo_map=tmap_s1,
-            )
-            cc64_events = read_midi_cc64_events_sec(raw_mid_path, pad_sec=0.0) if raw_mid_path.is_file() else []
-            pedal_spans_obj = extract_pedal_spans_from_cc64(cc64_events, tmap_s1, dur_s=dur_s)
-            pedal_spans_path = out_dir / "pedal_spans.json"
-            pedal_spans_path.write_text(json.dumps(pedal_spans_obj, ensure_ascii=False, indent=2), encoding="utf-8")
-            q_res = quantize_performance_midi(
-                note_events=tk_notes,
-                tempo_map=tmap_s1,
-                grid=int(grid_refined["grid"]),
-                beats_per_bar=sel_bpb,
-                beat_type=sel_btype,
-                out_mid=quant_mid_path,
-                trim_leading_bars=True,
-                cc64_events=cc64_events,
-            )
-            report["calibration"]["has_pickup"] = bool(q_res["has_pickup"])
-            report["calibration"]["bar1_offset_quarters"] = float(q_res.get("bar1_offset_quarters", 0.0))
-            report["calibration"]["cc64_down_ratio"] = float(pedal_spans_obj["cc64_down_ratio"])
-            report["calibration"]["pedal_span_count"] = int(pedal_spans_obj["span_count"])
-            report["outputs"]["pedal_spans_json"] = str(pedal_spans_path)
-            tr_out = {
-                "note_onset_count": int(len(note_onsets)),
-                "grid_refined": grid_refined,
-                "raw_midi": str(raw_mid_path),
-                "quantized_midi": str(quant_mid_path),
-            }
-        else:
-            inst_raw = (args.instruments or "").strip()
-            instruments = None if (not inst_raw or inst_raw.lower() == "all") else [x.strip() for x in inst_raw.split(",") if x.strip()]
-            weights_path = resolve_muscriptor_weights(plugin_root, cfg, args.model)
-            print(
-                f"[Stage 1] Running MuScriptor (weights={weights_path or 'HF default'}, "
-                f"instruments={instruments or 'auto'}, pad={pad_sec:.1f}s, mode={bpm_info['tempo_mode']})..."
-            )
-            tr_out = transcribe_with_muscriptor(
-                audio_path=audio_path,
-                weights_path=weights_path,
-                device=device,
-                instruments=instruments,
-                pad_sec=pad_sec,
-                quarter_bpm=quarter_bpm,
-                beats_per_bar_quarter=beats_per_bar_quarter,
-                first_downbeat=first_downbeat,
-                beats_array=quarter_beats,
-                tempo_mode=bpm_info["tempo_mode"],
-                grid_override=args.grid,
-                beat_type=sel_btype,
-                out_dir=out_dir,
-            )
-        report["calibration"]["grid"] = tr_out["grid_refined"]["grid"]
-        report["calibration"]["grid_post_transcription"] = tr_out["grid_refined"]
-        report["calibration"]["transcribed_note_onsets"] = tr_out["note_onset_count"]
-        report["outputs"]["score_raw_mid"] = tr_out["raw_midi"]
-        report["outputs"]["score_mid"] = tr_out["quantized_midi"]
+            return raw_mid_path, tk_notes, chosen_engine
+        inst_raw = (args.instruments or "").strip()
+        instruments = None if (not inst_raw or inst_raw.lower() == "all") else [x.strip() for x in inst_raw.split(",") if x.strip()]
+        weights_path = resolve_muscriptor_weights(plugin_root, cfg, args.model)
+        print(
+            f"[Stage 1] Running MuScriptor (weights={weights_path or 'HF default'}, "
+            f"instruments={instruments or 'auto'}, pad={pad_sec:.1f}s, mode={bpm_info['tempo_mode']})..."
+        )
+        tr_out = transcribe_with_muscriptor(
+            audio_path=audio_path,
+            weights_path=weights_path,
+            device=device,
+            instruments=instruments,
+            pad_sec=pad_sec,
+            quarter_bpm=quarter_bpm,
+            beats_per_bar_quarter=beats_per_bar_quarter,
+            first_downbeat=first_downbeat,
+            beats_array=quarter_beats,
+            tempo_mode=bpm_info["tempo_mode"],
+            grid_override=args.grid,
+            beat_type=sel_btype,
+            out_dir=out_dir,
+        )
+        return Path(tr_out["raw_midi"]), tr_out, chosen_engine
 
+    report = calibrate_and_quantize_stage1(
+        feats=feats,
+        dur_s=dur_s,
+        first_note_sec=first_note_sec,
+        bt_info=bt_info,
+        out_dir=out_dir,
+        audio_path=audio_path,
+        sr=sr,
+        pad_sec=pad_sec,
+        device=device,
+        bpm_override=args.bpm,
+        mode_arg=args.mode,
+        bpb_override=args.beats_per_bar,
+        beat_type_override=args.beat_type,
+        downbeat_override=args.first_downbeat,
+        grid_override=args.grid,
+        analyze_only=args.analyze_only,
+        engine=args.engine,
+        transcribe_fn=_cli_transcribe,
+    )
+    sel_bpm = float(report["calibration"]["bpm"])
+    sel_bpb = int(report["calibration"]["beats_per_bar"])
+    sel_btype = int(report["calibration"]["beat_type"])
+    first_downbeat = float(report["calibration"]["first_downbeat"])
+
+    if not args.analyze_only:
+        tr_out = {"quantized_midi": report["outputs"]["score_mid"]}
         if not args.skip_musicxml:
             ms = find_musescore(args.musescore, cfg)
             if not ms:
@@ -1619,8 +1723,8 @@ def main() -> None:
     cal_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     print(
         f"Stage 1 Complete: BPM={sel_bpm} ({sel_bpb}/{sel_btype}), downbeat={first_downbeat:.3f}s, "
-        f"|R|={bpm_info['circular_R']:.3f}, drift={bpm_info['max_abs_drift_ms']:.1f}ms "
-        f"({bpm_info['tempo_mode']}), grid={final_grid} -> {cal_path}"
+        f"|R|={report['calibration']['circular_R']:.3f}, drift={report['calibration']['max_abs_drift_ms']:.1f}ms "
+        f"({report['calibration']['tempo_mode']}), grid={final_grid} -> {cal_path}"
     )
 
 
