@@ -379,16 +379,13 @@ def run_production_score_pipeline(
             sr_audio,
             subtype="PCM_16",
         )
-        times = np.arange(0.0, float(duration_sec), 0.01)
-        full_flux = np.full_like(times, 0.15)
-        for t_real in (preserved_onsets or []):
-            full_flux[np.abs(times - float(t_real)) < 0.03] = 0.95
-        feats = {
-            "times": times,
-            "full_flux": full_flux,
-            "bass_flux": full_flux.copy(),
-            "chroma_flux": full_flux.copy(),
-        }
+        feats = s1.synthesize_onset_features_from_midi(raw_midi_path, float(duration_sec))
+        if preserved_onsets:
+            # Ensure explicitly preserved real onsets remain above flux floor
+            t_arr = feats["times"]
+            for t_real in preserved_onsets:
+                m_on = np.abs(t_arr - float(t_real)) < 0.025
+                feats["full_flux"][m_on] = np.maximum(feats["full_flux"][m_on], 0.50)
 
     raw_b_arr = np.asarray(raw_beats, dtype=np.float64)
     bt_info = {
