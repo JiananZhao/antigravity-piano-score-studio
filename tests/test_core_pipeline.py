@@ -954,7 +954,7 @@ def test_stage4_parse_xml_voice_order_no_phantom_cross_bar_tie(tmp_path: Path) -
     </measure>
     <measure number="2">
       <note><rest/><duration>4</duration><voice>1</voice><staff>1</staff></note>
-      <note><pitch><step>F</step><octave>5</octave></pitch><duration>4</duration><voice>1</voice><staff>1</staff></note>
+      <note><pitch><step>F</step><octave>5</octave></pitch><duration>4</duration><tie type="start"/><voice>1</voice><staff>1</staff></note>
       <backup><duration>8</duration></backup>
       <note><pitch><step>F</step><octave>5</octave></pitch><duration>2</duration><tie type="stop"/><voice>2</voice><staff>1</staff></note>
       <note><rest/><duration>6</duration><voice>2</voice><staff>1</staff></note>
@@ -1629,3 +1629,126 @@ def test_pre1_draft_watermark_fallback_safe(tmp_path: Path) -> None:
     res = eg.apply_draft_watermark_to_pdf(fake_pdf)
     assert isinstance(res, dict) and "method" in res
     assert res["watermarked"] is True or Path(res.get("warning_file", "")).is_file()
+
+
+def test_pre1_autorepair_reruns_stage2_and_stage3_reads_fresh_midi(tmp_path: Path) -> None:
+    """PR-E1 fix: Stage 1 auto-repair must invalidate stale score_cleaned.mid, re-run Stage 2, and pass fresh MIDI to Stage 3."""
+    import subprocess
+    root_dir = Path(__file__).resolve().parents[1]
+    if str(root_dir) not in sys.path:
+        sys.path.insert(0, str(root_dir))
+    spec = importlib.util.spec_from_file_location("piano_studio", root_dir / "piano_studio.py")
+    assert spec is not None and spec.loader is not None
+    ps = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ps)
+
+    baseline_dir = tmp_path / "baseline"
+    analysis_dir = tmp_path / "analysis"
+    deliverables_dir = tmp_path / "deliverables"
+    for d in (baseline_dir, analysis_dir, deliverables_dir):
+        d.mkdir(parents=True, exist_ok=True)
+
+    best_audio = tmp_path / "lake.wav"
+    best_audio.write_bytes(b"RIFF")
+    baseline_mid = baseline_dir / "score.mid"
+    baseline_mid.write_bytes(b"OLD_SCORE_MID")
+    cleaned_mid = analysis_dir / "score_cleaned.mid"
+    cleaned_mid.write_bytes(b"STALE_OLD_CLEANED_MID")
+    triage_json = analysis_dir / "triage.json"
+    cal_json = baseline_dir / "stage1_calibration.json"
+    pitch_audit_json = analysis_dir / "pitch_audit.json"
+    dynamics_csv = analysis_dir / "dynamics.csv"
+    study_xml = deliverables_dir / "study.musicxml"
+    study_pdf = deliverables_dir / "study.pdf"
+    manifest_path = tmp_path / "project_manifest.json"
+    manifest = {"artifacts": {}, "stage_status": {}}
+
+    steps_seen: list[tuple[str, list[str]]] = []
+    stage3_midi_bytes: list[bytes] = []
+
+    def fake_run_step(label: str, cmd: list[str]) -> None:
+        steps_seen.append((label, list(cmd)))
+        if "Stage 1" in label:
+            assert "--first-downbeat" in cmd and cmd[cmd.index("--first-downbeat") + 1] == "0.96"
+            baseline_mid.write_bytes(b"FRESH_STAGE1_SCORE_MID")
+        elif "Stage 2" in label:
+            # Stale cleaned_mid must already be deleted before Stage 2 runs
+            assert not cleaned_mid.exists(), "Stale score_cleaned.mid was not invalidated before Stage 2!"
+            assert baseline_mid.read_bytes() == b"FRESH_STAGE1_SCORE_MID"
+            cleaned_mid.write_bytes(b"FRESH_STAGE2_CLEANED_MID")
+        elif "Stage 3" in label:
+            midi_arg = Path(cmd[cmd.index("--midi") + 1])
+            stage3_midi_bytes.append(midi_arg.read_bytes())
+
+    def fake_sub_run(cmd: list[str]):
+        assert cmd[cmd.index("--first-downbeat") + 1] == "0.96"
+        return subprocess.CompletedProcess(cmd, returncode=0)
+
+    eval_cmd = [sys.executable, "eval_gate_runner.py", "--first-downbeat", "4.02"]
+    proc, used_midi, updated_eval_cmd = ps.run_stage1_downbeat_autorepair(
+        py=sys.executable,
+        scripts_dir=SCRIPTS_DIR,
+        best_audio=best_audio,
+        baseline_dir=baseline_dir,
+        baseline_mid=baseline_mid,
+        cleaned_mid=cleaned_mid,
+        triage_json=triage_json,
+        cal_json=cal_json,
+        pitch_audit_json=pitch_audit_json,
+        dynamics_csv=dynamics_csv,
+        study_xml=study_xml,
+        study_pdf=study_pdf,
+        manifest=manifest,
+        manifest_path=manifest_path,
+        eval_cmd=eval_cmd,
+        sfd_str="0.96",
+        title="Lake",
+        bpm="60.74",
+        bpb="4",
+        btype="4",
+        grid="4",
+        key_fifths="-2",
+        style_profile_arg="pop_ballad",
+        engine="transkun",
+        device="cpu",
+        mode="tempo-map",
+        skip_pdf=True,
+        run_step_fn=fake_run_step,
+        subprocess_run_fn=fake_sub_run,
+        save_manifest_fn=lambda _p, _m: None,
+    )
+    assert proc.returncode == 0
+    assert [lbl for lbl, _ in steps_seen] == [
+        "Stage 1 (Auto-Repair First Downbeat)",
+        "Stage 2 (Auto-Repair First Downbeat)",
+        "Stage 3 (Auto-Repair First Downbeat)",
+    ]
+    assert used_midi == cleaned_mid
+    assert stage3_midi_bytes == [b"FRESH_STAGE2_CLEANED_MID"]
+    assert updated_eval_cmd[updated_eval_cmd.index("--first-downbeat") + 1] == "0.96"
+
+
+def test_pre1_long_pickup_exceeding_half_bar_is_warn_not_blocking_fail() -> None:
+    """PR-E1 fix: pickup > half bar with aligned audio phase yields WARN (not blocking FAIL)."""
+    eg = _load_script("eval_gate_runner.py")
+    # Genuine long pickup (> half bar) with PASS audio phase -> WARN (non-blocking)
+    assert eg.evaluate_s1_downbeat_status(
+        audio_phase_verdict="PASS",
+        pickup_exceeds_half_bar=True,
+        pickup_aligned=True,
+        beat_onsets=[20, 10, 12, 8],
+    ) == "WARN"
+    # Odd-beat audio phase FAIL still blocks as FAIL even with long pickup
+    assert eg.evaluate_s1_downbeat_status(
+        audio_phase_verdict="FAIL",
+        pickup_exceeds_half_bar=True,
+        pickup_aligned=True,
+        beat_onsets=[20, 10, 12, 8],
+    ) == "FAIL"
+    # Normal short pickup + aligned audio phase -> PASS
+    assert eg.evaluate_s1_downbeat_status(
+        audio_phase_verdict="PASS",
+        pickup_exceeds_half_bar=False,
+        pickup_aligned=True,
+        beat_onsets=[20, 10, 12, 8],
+    ) == "PASS"
