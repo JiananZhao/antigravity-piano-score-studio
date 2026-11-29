@@ -1,9 +1,10 @@
-"""Programmatic Ground-Truth Benchmark Suite for Piano Score Studio (PR-C+).
+"""Programmatic Ground-Truth Benchmark Suite for Piano Score Studio (PR-C2).
 
-Generates synthetic ground-truth piano scores across diverse meters (3/4, 4/4, 6/8),
-tempos, hand-crossing / LH-melody passages, high/low register clef & 8va/8vb passages,
-and synthetic audio overtone-ghost vs real high-note controls — so regression testing
-never depends solely on a single piece.
+Generates ground-truth piano scores across diverse meters (3/4, 4/4, 6/8), applies
+humanized rubato + micro-timing jitter + CC64 pedaling, runs the shared Stage 1 -> Stage 3
+production entrypoint (`run_raw_midi_to_xml_pipeline`), and compares outputs directly
+against known ground-truth answers (barlines, hands, clefs, cross-staff, cross-bar 8va/8vb,
+and Stage 2 safe outlier verdicts).
 """
 
 from __future__ import annotations
@@ -66,6 +67,40 @@ def _write_score_midi(
     mid.save(str(path))
 
 
+def _write_humanized_raw_midi(
+    path: Path,
+    note_sec_tuples: list[tuple[float, float, int, int]],
+    cc64_sec_tuples: list[tuple[float, int]],
+    tpb: int = 480,
+) -> None:
+    """Write unquantized performance MIDI in real seconds (120 BPM = 960 ticks/sec)."""
+    mid = mido.MidiFile(ticks_per_beat=tpb)
+    tr = mido.MidiTrack()
+    tr.append(mido.MetaMessage("set_tempo", tempo=500_000, time=0))  # 960 ticks/sec
+    evs: list[tuple[int, int, int, int]] = []
+    for t0, t1, pitch, vel in note_sec_tuples:
+        tk0 = max(0, int(round(t0 * 960.0)))
+        tk1 = max(tk0 + 10, int(round(t1 * 960.0)))
+        evs.append((tk0, 2, pitch, vel))
+        evs.append((tk1, 0, pitch, 0))
+    for tc, val in cc64_sec_tuples:
+        evs.append((max(0, int(round(tc * 960.0))), 1, 64, val))
+    evs.sort(key=lambda x: (x[0], x[1], x[2]))
+    cur = 0
+    for tk, kind, p1, p2 in evs:
+        dt = max(0, tk - cur)
+        cur = tk
+        if kind == 1:
+            tr.append(mido.Message("control_change", channel=0, control=p1, value=p2, time=dt))
+        elif kind == 2:
+            tr.append(mido.Message("note_on", channel=0, note=p1, velocity=p2, time=dt))
+        else:
+            tr.append(mido.Message("note_off", channel=0, note=p1, velocity=0, time=dt))
+    tr.append(mido.MetaMessage("end_of_track", time=0))
+    mid.tracks.append(tr)
+    mid.save(str(path))
+
+
 def _collect_xml_chords(root: ET.Element, step_map: dict[str, int]) -> dict[tuple[int, str, str, int], list[tuple[int, bool]]]:
     all_chords: dict[tuple[int, str, str, int], list[tuple[int, bool]]] = {}
     for m in root.findall(".//part/measure"):
@@ -92,6 +127,170 @@ def _collect_xml_chords(root: ET.Element, step_map: dict[str, int]) -> dict[tupl
     return all_chords
 
 
+def test_gt_humanized_rubato_full_pipeline_3_4_and_4_4_with_pickup(tmp_path: Path) -> None:
+    """PR-C2 true ground-truth test: humanized rubato + jitter + CC64 MIDI through full Stage 1 -> Stage 3 pipeline."""
+    s3 = _load_script("stage3_engrave_study_score.py")
+    eg = _load_script("eval_gate_runner.py")
+    rng = np.random.default_rng(123)
+
+    for name, bpb, has_pu in (("rubato_4_4_pickup", 4, True), ("rubato_3_4_full", 3, False)):
+        n_bars = 6
+        # Generate rubato beat timestamps (~72 BPM with +/-12% expressive tempo wave)
+        first_db = 1.20 if has_pu else 0.50
+        ibis = [0.833 * (1.0 + 0.12 * np.sin(2.0 * np.pi * i / 10.0)) for i in range(n_bars * bpb)]
+        beats = np.concatenate([[first_db], first_db + np.cumsum(ibis)])
+        dur_s = float(beats[-1] + 1.5)
+
+        def q_to_t(q: float) -> float:
+            if q < 0.0:
+                return first_db + q * ibis[0]
+            idx = int(min(len(beats) - 2, max(0, int(q))))
+            frac = q - idx
+            return float(beats[idx] + frac * (beats[idx + 1] - beats[idx]))
+
+        perf_notes: list[tuple[float, float, int, int]] = []
+        cc64_evs: list[tuple[float, int]] = []
+        if has_pu:
+            t_pu = q_to_t(-1.0) + float(rng.uniform(-0.015, 0.015))
+            perf_notes.append((t_pu, t_pu + 0.35, 72, 68))
+
+        for b in range(n_bars):
+            q0 = float(b * bpb)
+            cc64_evs.append((q_to_t(q0), 127))
+            cc64_evs.append((q_to_t(q0 + bpb - 0.15), 0))
+            bass = [48, 45, 41, 43, 48, 43][b]
+            # Humanized LH bass + arpeggio with +/-15 ms timing jitter
+            t_b = q_to_t(q0) + float(rng.uniform(-0.015, 0.015))
+            perf_notes.append((t_b, t_b + 0.30, bass, 70))
+            for k in range(1, bpb):
+                tk = q_to_t(q0 + k) + float(rng.uniform(-0.015, 0.015))
+                perf_notes.append((tk, tk + 0.25, bass + 7 + (k % 2) * 5, 58))
+            # Humanized RH melody
+            t_m = q_to_t(q0) + float(rng.uniform(-0.015, 0.015))
+            perf_notes.append((t_m, t_m + 0.70, 72 + (b % 3) * 2, 78))
+
+        raw_mid = tmp_path / f"{name}_raw.mid"
+        _write_humanized_raw_midi(raw_mid, perf_notes, cc64_evs)
+        first_note_sec = min(x[0] for x in perf_notes)
+
+        res = s3.run_raw_midi_to_xml_pipeline(
+            raw_midi_path=raw_mid,
+            raw_beats=beats,
+            duration_sec=dur_s,
+            bpm=60.0 / float(np.median(ibis)),
+            first_downbeat=first_db,
+            first_note_sec=first_note_sec,
+            out_dir=tmp_path / name,
+            title=f"GT {name}",
+            beats_per_bar=bpb,
+            beat_type=4,
+            grid=4,
+            key_fifths=0,
+            style_profile="pop_ballad",
+        )
+        root = ET.parse(str(res["study_xml"])).getroot()
+        measures = root.findall(".//part/measure")
+        expected_measures = n_bars + (1 if has_pu else 0)
+        assert len(measures) == expected_measures, f"{name}: expected {expected_measures} bars, got {len(measures)}"
+        if has_pu:
+            assert measures[0].attrib.get("number") == "0" and measures[0].attrib.get("implicit") == "yes"
+
+        full_bar_units = bpb * 4
+        bar1_slot = full_bar_units if has_pu else 0
+        ped_slots = s3.load_pedal_spans_slots(res["score_mid"], divisions=4, bar1_slot=bar1_slot, pedal_spans_json=res["pedal_spans_json"])
+        ped_eval = eg.evaluate_xml_pedal_coverage(root, ped_slots, full_bar_units=full_bar_units)
+        assert ped_eval["valid_sequence"] is True and ped_eval["xml_cc64_coverage_ratio"] >= 0.80
+        sus_eval = eg.evaluate_sustain_ratio(root, ped_slots, full_bar_units=full_bar_units, divisions=4, max_sustain_beats=4.0)
+        assert sus_eval["sustain_ratio"] >= 0.65, f"{name} sustain too low: {sus_eval}"
+
+
+def test_gt_intra_bar_lh_wide_arpeggio_cross_staff_zero_ledgers(tmp_path: Path, monkeypatch) -> None:
+    """PR-C2 hard case (Lake Bar 43 pattern): intra-bar LH sweep D2 -> G5 uses cross-staff for 0 excess ledger lines."""
+    s3 = _load_script("stage3_engrave_study_score.py")
+    eg = _load_script("eval_gate_runner.py")
+
+    # 2 bars of 4/4 @ grid=4 (16 slots/bar):
+    # Bar 1: LH sweeps D2(38) -> A2(45) -> D3(50) -> A3(57) -> D4(62) -> A4(69) -> D5(74) -> G5(79)
+    #        while RH holds high B5(83) + D6(86)
+    tuples = [
+        (0, 2, 38, 72), (2, 2, 45, 64), (4, 2, 50, 62), (6, 2, 57, 62),
+        (8, 2, 62, 64), (10, 2, 69, 64), (12, 2, 74, 66), (14, 2, 79, 66),
+        (0, 16, 83, 76), (0, 16, 86, 78),
+        # Bar 2: returns to normal register
+        (16, 16, 43, 68), (16, 16, 74, 74),
+    ]
+    mid_p = tmp_path / "lh_sweep.mid"
+    wav_p = tmp_path / "lh_sweep.wav"
+    xml_p = tmp_path / "lh_sweep.musicxml"
+    _write_score_midi(mid_p, tuples, bpm=72.0, divisions=4)
+    sf.write(str(wav_p), np.zeros((4000 * 12, 2), dtype=np.float32), 4000, subtype="PCM_16")
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "stage3_engrave_study_score.py",
+            "--midi", str(mid_p), "--audio", str(wav_p), "--title", "GT LH Sweep",
+            "--bpm", "72", "--beats-per-bar", "4", "--beat-type", "4", "--grid", "4",
+            "--first-downbeat", "0.0", "--out-xml", str(xml_p),
+        ],
+    )
+    s3.main()
+    root = ET.parse(str(xml_p)).getroot()
+    led = eg.evaluate_ledger_lines_and_octave_shifts(root)
+    assert led["notes_gt3_ledger_lines"] == 0, f"Intra-bar LH sweep still had >3 ledger lines: {led}"
+    assert led["max_ledger_lines"] <= 3, f"Max ledger lines > 3: {led}"
+
+
+def test_gt_cross_bar_continuous_8va_single_bracket_and_8vb(tmp_path: Path, monkeypatch) -> None:
+    """PR-C2 hard case: 3 consecutive high-register bars emit ONE continuous cross-bar 8va bracket (not 3)."""
+    s3 = _load_script("stage3_engrave_study_score.py")
+    eg = _load_script("eval_gate_runner.py")
+
+    # Bars 1-3: continuous high RH G6..C7 (48 slots); Bar 4: normal register; Bars 5-6: deep bass E1..C1
+    tuples = []
+    high_seq = [91, 93, 95, 96, 95, 93, 91, 93, 95, 96, 93, 91]
+    for idx, p in enumerate(high_seq):
+        tuples.append((idx * 4, 4, p, 76))
+    for b in range(3):
+        tuples.append((b * 16, 16, 48, 66))
+    # Bar 4: normal register
+    tuples.extend([(48, 16, 67, 72), (48, 16, 48, 66)])
+    # Bars 5-6: deep LH E1(28), D1(26), C1(24), D1(26) across 2 bars
+    low_seq = [28, 26, 24, 26, 28, 26, 24, 26]
+    for idx, p in enumerate(low_seq):
+        tuples.append((64 + idx * 4, 4, p, 70))
+    tuples.extend([(64, 16, 72, 72), (80, 16, 72, 72)])
+
+    mid_p = tmp_path / "cross_bar_8va.mid"
+    wav_p = tmp_path / "cross_bar_8va.wav"
+    xml_p = tmp_path / "cross_bar_8va.musicxml"
+    _write_score_midi(mid_p, tuples, bpm=84.0, divisions=4)
+    sf.write(str(wav_p), np.zeros((4000 * 25, 2), dtype=np.float32), 4000, subtype="PCM_16")
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "stage3_engrave_study_score.py",
+            "--midi", str(mid_p), "--audio", str(wav_p), "--title", "GT Cross-Bar 8va",
+            "--bpm", "84", "--beats-per-bar", "4", "--beat-type", "4", "--grid", "4",
+            "--first-downbeat", "0.0", "--out-xml", str(xml_p),
+        ],
+    )
+    s3.main()
+    root = ET.parse(str(xml_p)).getroot()
+    led = eg.evaluate_ledger_lines_and_octave_shifts(root)
+    assert led["notes_gt3_ledger_lines"] == 0, f"Excess ledger lines remained: {led}"
+    assert led["unclosed_octave_shifts"] == 0, f"Unclosed octave shifts: {led}"
+    assert led["verdict"] == "PASS"
+
+    downs = [el for el in root.findall(".//direction-type/octave-shift") if el.attrib.get("type") == "down"]
+    ups = [el for el in root.findall(".//direction-type/octave-shift") if el.attrib.get("type") == "up"]
+    assert len(downs) == 1, f"Expected ONE continuous cross-bar 8va bracket across 3 bars, got {len(downs)}"
+    assert len(ups) == 1, f"Expected ONE continuous cross-bar 8vb bracket across 2 bars, got {len(ups)}"
+
+
 def test_gt_dp_hand_split_multi_meter_and_configurable_span(tmp_path: Path, monkeypatch) -> None:
     """Ground-truth benchmark: 3/4, 4/4, and 6/8 with wide 20-semitone spreads split cleanly with 0 impossible spans."""
     s3 = _load_script("stage3_engrave_study_score.py")
@@ -106,10 +305,8 @@ def test_gt_dp_hand_split_multi_meter_and_configurable_span(tmp_path: Path, monk
         tuples: list[tuple[int, int, int, int]] = []
         for b in range(4):
             b0 = b * bar_slots
-            # 20-semitone spread (C3=48, G3=55, E4=64, G4=67, C5=72) -> DP must split LH [48,55] & RH [64,67,72]
             for p in (48, 55, 64, 67, 72):
                 tuples.append((b0, bar_slots // 2, p, 74))
-            # Second half of bar: 18-semitone spread (F2=41, C3=48, A3=57, F4=65) -> LH [41,48] & RH [57,65]
             for p in (41, 48, 57, 65):
                 tuples.append((b0 + bar_slots // 2, bar_slots - bar_slots // 2, p, 70))
 
@@ -124,15 +321,9 @@ def test_gt_dp_hand_split_multi_meter_and_configurable_span(tmp_path: Path, monk
             "argv",
             [
                 "stage3_engrave_study_score.py",
-                "--midi", str(mid_p),
-                "--audio", str(wav_p),
-                "--title", f"GT {name}",
-                "--bpm", str(bpm),
-                "--beats-per-bar", str(bpb),
-                "--beat-type", str(bt),
-                "--grid", str(grid),
-                "--first-downbeat", "0.0",
-                "--out-xml", str(xml_p),
+                "--midi", str(mid_p), "--audio", str(wav_p), "--title", f"GT {name}",
+                "--bpm", str(bpm), "--beats-per-bar", str(bpb), "--beat-type", str(bt),
+                "--grid", str(grid), "--first-downbeat", "0.0", "--out-xml", str(xml_p),
             ],
         )
         s3.main()
@@ -147,7 +338,6 @@ def test_gt_dp_hand_split_crossing_and_lh_melody_above_c4() -> None:
     """Ground-truth benchmark: DP preserves LH melody climbing above C4 and supports hand crossing."""
     s3 = _load_script("stage3_engrave_study_score.py")
 
-    # 1) LH lyrical melody climbing C4 -> D4 -> E4 -> F4 -> G4 -> A4 while RH plays C5+E5 accompaniment
     lh_mel_pitches = [60, 62, 64, 65, 67, 69]
     notes_mel: list = []
     for idx, mp in enumerate(lh_mel_pitches):
@@ -159,14 +349,11 @@ def test_gt_dp_hand_split_crossing_and_lh_melody_above_c4() -> None:
     assigned_mel = [n.hand for n in notes_mel if n.pitch in lh_mel_pitches]
     assert assigned_mel == [2, 2, 2, 2, 2, 2], f"LH melody above C4 broke mid-phrase: {assigned_mel}"
 
-    # 2) Hand-crossing: LH starts at C4(60) and climbs to G4(67) above RH accompaniment E4(64)
-    #    where RH holds [57(A3), 64(E4)] (7st) and LH crosses over to play 72(C5) (span 72-57=15 > 12!)
     cross_notes = [
         s3.RawNote(0, 4, 57), s3.RawNote(0, 4, 64), s3.RawNote(0, 4, 72),
         s3.RawNote(4, 4, 57), s3.RawNote(4, 4, 64), s3.RawNote(4, 4, 74),
     ]
     s3.split_hands(cross_notes, max_hand_span=12, allow_hand_crossing=True)
-    # No single hand may exceed 12 semitones at either slice
     for sl in (0, 4):
         for h in (1, 2):
             hp = [n.pitch for n in cross_notes if n.start_slot == sl and n.hand == h]
@@ -174,88 +361,50 @@ def test_gt_dp_hand_split_crossing_and_lh_melody_above_c4() -> None:
                 assert (max(hp) - min(hp)) <= 12, f"Slice {sl} hand {h} exceeded 12st: {hp}"
 
 
-def test_gt_lh_clef_switching_with_hysteresis_and_no_pingpong() -> None:
-    """Ground-truth benchmark: sustained high LH passage switches to Treble clef; single isolated note does NOT ping-pong."""
+def test_gt_rh_bass_clef_switch_and_lh_treble_hysteresis() -> None:
+    """PR-C2: Both RH dipping into bass register and LH climbing into treble switch clefs with hysteresis (no ping-pong)."""
     s3 = _load_script("stage3_engrave_study_score.py")
 
-    def make_bar_v1(bar: int, pitches: list[int]) -> list:
+    def make_bar_v1(bar: int, pitches: list[int], hand: int) -> list:
         return [
-            s3.ChordEvent(slot=i * 4, dur=4, segs=[s3.BarSegment(bar=bar, slot=i * 4, dur=4, pitch=p, hand=2)])
+            s3.ChordEvent(slot=i * 4, dur=4, segs=[s3.BarSegment(bar=bar, slot=i * 4, dur=4, pitch=p, hand=hand)])
             for i, p in enumerate(pitches)
         ]
 
-    # Bars 1-2: low bass (F4); Bars 3-5: high LH C4..G5 (G2); Bar 6: 3 bass notes + 1 high E4 (must stay F4!); Bars 7-8: bass
-    bar_voices = {
-        (1, 2): (make_bar_v1(1, [48, 52, 55, 52]), None),
-        (2, 2): (make_bar_v1(2, [45, 48, 52, 48]), None),
-        (3, 2): (make_bar_v1(3, [64, 67, 72, 76]), None),
-        (4, 2): (make_bar_v1(4, [65, 69, 72, 77]), None),
-        (5, 2): (make_bar_v1(5, [67, 71, 74, 79]), None),
-        (6, 2): (make_bar_v1(6, [48, 52, 64, 48]), None),
-        (7, 2): (make_bar_v1(7, [41, 45, 48, 45]), None),
-        (8, 2): (make_bar_v1(8, [43, 47, 50, 48]), None),
+    # 1) LH sustained treble in bars 3-5, isolated single high note in bar 6 -> G only in bars 3-5
+    lh_voices = {
+        (1, 2): (make_bar_v1(1, [48, 52, 55, 52], 2), None),
+        (2, 2): (make_bar_v1(2, [45, 48, 52, 48], 2), None),
+        (3, 2): (make_bar_v1(3, [64, 67, 72, 76], 2), None),
+        (4, 2): (make_bar_v1(4, [65, 69, 72, 77], 2), None),
+        (5, 2): (make_bar_v1(5, [67, 71, 74, 79], 2), None),
+        (6, 2): (make_bar_v1(6, [48, 52, 64, 48], 2), None),
+        (7, 2): (make_bar_v1(7, [41, 45, 48, 45], 2), None),
     }
-    clefs = s3.plan_lh_clefs(bar_voices, start_bar=1, max_bar=8, pc_table=s3.SHARP_PC_SPELLING, min_hold_bars=2)
-    assert clefs[1] == "F" and clefs[2] == "F"
-    assert clefs[3] == "G" and clefs[4] == "G" and clefs[5] == "G"
-    assert clefs[6] == "F" and clefs[7] == "F" and clefs[8] == "F"
+    lh_c = s3.plan_lh_clefs(lh_voices, start_bar=1, max_bar=7, pc_table=s3.SHARP_PC_SPELLING, min_hold_bars=2)
+    assert lh_c[1] == "F" and lh_c[2] == "F"
+    assert lh_c[3] == "G" and lh_c[4] == "G" and lh_c[5] == "G"
+    assert lh_c[6] == "F" and lh_c[7] == "F"
+
+    # 2) RH dipping into deep bass (C3..G3) in bars 2-4 -> Staff 1 switches to Bass ('F') and returns to 'G'
+    rh_voices = {
+        (1, 1): (make_bar_v1(1, [72, 74, 76, 79], 1), None),
+        (2, 1): (make_bar_v1(2, [48, 50, 52, 55], 1), None),
+        (3, 1): (make_bar_v1(3, [45, 48, 50, 52], 1), None),
+        (4, 1): (make_bar_v1(4, [48, 52, 55, 52], 1), None),
+        (5, 1): (make_bar_v1(5, [72, 74, 76, 79], 1), None),
+    }
+    rh_map = s3.plan_staff_clefs(rh_voices, staff=1, start_bar=1, max_bar=5, pc_table=s3.SHARP_PC_SPELLING, default_clef="G", min_hold_beats=4.0)
+    assert rh_map[(1, 0)] == "G"
+    assert rh_map[(2, 0)] == "F" and rh_map[(3, 0)] == "F" and rh_map[(4, 0)] == "F"
+    assert rh_map[(5, 0)] == "G"
 
 
-def test_gt_octave_shifts_8va_and_8vb_zero_excess_ledgers(tmp_path: Path, monkeypatch) -> None:
-    """Ground-truth benchmark: extreme high RH (G6..C7) emits 8va and deep bass (E1..C1) emits 8vb with 0 >3-ledger notes."""
-    s3 = _load_script("stage3_engrave_study_score.py")
-    eg = _load_script("eval_gate_runner.py")
-
-    # 3 bars of 4/4 @ grid=4 (16 slots/bar)
-    tuples = [
-        # Bar 1: RH extreme high G6(91), A6(93), B6(95), C7(96) + LH normal C3(48)
-        (0, 4, 91, 76), (4, 4, 93, 76), (8, 4, 95, 76), (12, 4, 96, 78),
-        (0, 16, 48, 66),
-        # Bar 2: RH normal C5(72) + LH extreme deep E1(28), D1(26), C1(24), D1(26)
-        (16, 16, 72, 74),
-        (16, 4, 28, 70), (20, 4, 26, 70), (24, 4, 24, 72), (28, 4, 26, 70),
-        # Bar 3: both hands return to normal register
-        (32, 16, 67, 72), (32, 16, 48, 66),
-    ]
-    mid_p = tmp_path / "extreme_octaves.mid"
-    wav_p = tmp_path / "extreme_octaves.wav"
-    xml_p = tmp_path / "extreme_octaves.musicxml"
-    _write_score_midi(mid_p, tuples, bpm=80.0, divisions=4)
-    sf.write(str(wav_p), np.zeros((4000 * 15, 2), dtype=np.float32), 4000, subtype="PCM_16")
-
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [
-            "stage3_engrave_study_score.py",
-            "--midi", str(mid_p),
-            "--audio", str(wav_p),
-            "--title", "GT Octaves",
-            "--bpm", "80",
-            "--beats-per-bar", "4",
-            "--beat-type", "4",
-            "--grid", "4",
-            "--first-downbeat", "0.0",
-            "--out-xml", str(xml_p),
-        ],
-    )
-    s3.main()
-    root = ET.parse(str(xml_p)).getroot()
-    led = eg.evaluate_ledger_lines_and_octave_shifts(root)
-    assert led["notes_gt3_ledger_lines"] == 0, f"Excess ledger lines remained: {led}"
-    assert led["octave_shift_count"] >= 2, f"Expected both 8va and 8vb shifts: {led}"
-    assert led["unclosed_octave_shifts"] == 0, f"Unclosed octave shifts: {led}"
-    assert led["verdict"] == "PASS"
-
-    shift_types = {el.attrib.get("type") for el in root.findall(".//direction-type/octave-shift")}
-    assert {"down", "up", "stop"}.issubset(shift_types), f"Missing 8va/8vb/stop types: {shift_types}"
-
-
-def test_gt_stage2_register_outlier_rejects_overtone_ghost_keeps_real_high_note(tmp_path: Path) -> None:
-    """Ground-truth benchmark: Stage 2 rejects an isolated weak overtone ghost (Eb7) while keeping a real strong F7."""
+def test_gt_stage2_register_outlier_safe_deletion_policy() -> None:
+    """PR-C2 safe deletion: delete overtone ghost (Eb7), flag but DO NOT delete soft pp high note (C7), keep real strong F7."""
     s2 = _load_script("stage2_pitch_audit.py")
     sr = 22050
-    dur = 6.0
+    dur = 6.5
     t = np.arange(int(sr * dur), dtype=np.float64) / sr
     sig = np.zeros_like(t)
 
@@ -267,22 +416,24 @@ def test_gt_stage2_register_outlier_rejects_overtone_ghost_keeps_real_high_note(
         wave = np.sin(2.0 * np.pi * f0 * tt) + 0.35 * np.sin(2.0 * np.pi * 2.0 * f0 * tt) + 0.12 * np.sin(2.0 * np.pi * 4.0 * f0 * tt)
         sig[mask] += amp * env * wave
 
-    # 12 normal mid-register notes (C4..G5)
     notes_list: list[dict] = []
-    base_pitches = [60, 64, 67, 62, 65, 69, 60, 64, 67, 65, 69, 72]
+    base_pitches = [60, 64, 67, 62, 65, 69, 60, 64, 67, 65, 69, 72] * 2 + [60, 64, 67, 72]
     for i, mp in enumerate(base_pitches):
         t_on = 0.2 + i * 0.4
         add_piano_tone(t_on, mp, amp=0.25)
         notes_list.append({"measure": 1 + i // 4, "beat": 1.0 + (i % 4), "t_on": t_on, "midi": mp, "name": f"N{mp}", "staff": 1})
 
-    # At t=2.0s: strong Eb5 (75) with natural 4th harmonic -> inject fake Eb7 (99) overtone ghost into MIDI
+    # 1) Overtone ghost Eb7 (99) riding on strong Eb5 (75) -> CONFIRMED_REGISTER_GHOST (deleted)
     add_piano_tone(2.0, 75, amp=0.40)
     notes_list.append({"measure": 2, "beat": 1.0, "t_on": 2.0, "midi": 75, "name": "Eb5", "staff": 1})
     notes_list.append({"measure": 2, "beat": 1.0, "t_on": 2.0, "midi": 99, "name": "Eb7", "staff": 1})
 
-    # At t=4.8s: REAL strong isolated high bell note F7 (101) with independent fundamental & attack!
-    add_piano_tone(4.8, 101, amp=0.35)
-    notes_list.append({"measure": 4, "beat": 1.0, "t_on": 4.8, "midi": 101, "name": "F7", "staff": 1})
+    # 2) Very soft isolated high note C7 (96) with NO simultaneous lower fundamental -> SUSPECT_WEAK_OUTLIER (NOT deleted!)
+    notes_list.append({"measure": 3, "beat": 3.0, "t_on": 3.55, "midi": 96, "name": "C7", "staff": 1})
+
+    # 3) Real strong isolated high bell note F7 (101) -> REAL_EXTREME_NOTE (kept)
+    add_piano_tone(5.2, 101, amp=0.35)
+    notes_list.append({"measure": 4, "beat": 1.0, "t_on": 5.2, "midi": 101, "name": "F7", "staff": 1})
 
     notes_list.sort(key=lambda x: (x["t_on"], x["midi"]))
     for n in notes_list:
@@ -290,16 +441,14 @@ def test_gt_stage2_register_outlier_rejects_overtone_ghost_keeps_real_high_note(
 
     outliers, confirmed = s2.audit_extreme_register_outliers(notes_list)
     by_midi = {o["weaker_midi"]: o for o in outliers}
-    assert 99 in by_midi and by_midi[99]["verdict"] == "CONFIRMED_REGISTER_GHOST", f"Eb7 overtone ghost missed: {by_midi}"
-    assert 101 in by_midi and by_midi[101]["verdict"] == "REAL_EXTREME_NOTE", f"Real F7 wrongly flagged as ghost: {by_midi}"
-    assert [c["weaker_midi"] for c in confirmed] == [99]
+    assert by_midi[99]["verdict"] == "CONFIRMED_REGISTER_GHOST"
+    assert by_midi[96]["verdict"] == "SUSPECT_WEAK_OUTLIER"
+    assert by_midi[101]["verdict"] == "REAL_EXTREME_NOTE"
+    assert [c["weaker_midi"] for c in confirmed] == [99], f"Only overtone ghost should be deleted, got {confirmed}"
 
 
-def test_gt_lake_real_midi_prc_regression(tmp_path: Path, monkeypatch) -> None:
-    """PR-C regression on real Lake score_raw.mid: unmarked_gt12=0, excess ledgers <= 5 (down from 19), 0 unclosed shifts."""
-    s1 = _load_script("stage1_tempo_and_transcribe.py")
-    tm = _load_script("tempo_map.py")
-    te = _load_script("transcription_engines.py")
+def test_gt_lake_real_midi_via_shared_production_pipeline(tmp_path: Path) -> None:
+    """PR-C2 regression on real Lake via shared production entrypoint (with pedal_spans.json)."""
     s3 = _load_script("stage3_engrave_study_score.py")
     eg = _load_script("eval_gate_runner.py")
 
@@ -308,55 +457,30 @@ def test_gt_lake_real_midi_prc_regression(tmp_path: Path, monkeypatch) -> None:
     raw_mid_path = tmp_path / "lake_score_raw.mid"
     raw_mid_path.write_bytes(base64.b64decode((fix_dir / "lake_score_raw.mid.b64").read_text(encoding="utf-8")))
 
-    raw_beats = np.asarray(beats_data["raw_beats"], dtype=np.float64)
-    times = np.arange(0.0, float(beats_data["duration_sec"]), 0.01)
-    flux = np.full_like(times, 0.15)
-    for t_real in beats_data["expected"]["preserved_real_onsets"]:
-        flux[np.abs(times - float(t_real)) < 0.03] = 0.95
-    cleaned, _ = s1.clean_beat_sequence(raw_beats, times=times, full_flux=flux, return_details=True)
-    bar_map = tm.build_bar_map(
-        beats=cleaned, bpm=float(beats_data["beat_this_bpm"]), beats_per_bar=4, beat_type=4,
-        first_downbeat=0.96, first_note_sec=float(beats_data["first_note_sec"]),
-        dur_s=float(beats_data["duration_sec"]), mode="tempo-map", grid=4,
+    res = s3.run_raw_midi_to_xml_pipeline(
+        raw_midi_path=raw_mid_path,
+        raw_beats=np.asarray(beats_data["raw_beats"], dtype=np.float64),
+        duration_sec=float(beats_data["duration_sec"]),
+        bpm=float(beats_data["beat_this_bpm"]),
+        first_downbeat=0.96,
+        first_note_sec=float(beats_data["first_note_sec"]),
+        out_dir=tmp_path / "lake_out",
+        title="Lake by Forestbay",
+        beats_per_bar=4,
+        beat_type=4,
+        grid=4,
+        key_fifths=-2,
+        style_profile="pop_ballad",
+        preserved_onsets=beats_data["expected"]["preserved_real_onsets"],
     )
-    tmap = tm._tempo_map_from_bar_map(bar_map, float(beats_data["beat_this_bpm"]), 4, 4, 0.96)
-    perf_notes = te.read_midi_note_events_sec(raw_mid_path, pad_sec=0.0)
-    cc64_evs = te.read_midi_cc64_events_sec(raw_mid_path, pad_sec=0.0)
-
-    q_mid = tmp_path / "lake_score.mid"
-    te.quantize_performance_midi(perf_notes, tmap, grid=4, beats_per_bar=4, beat_type=4, out_mid=q_mid, cc64_events=cc64_evs)
-
-    wav_path = tmp_path / "lake_silence.wav"
-    sf.write(str(wav_path), np.zeros((4000 * 225, 2), dtype=np.float32), 4000, subtype="PCM_16")
-    out_xml = tmp_path / "lake_prc.musicxml"
-
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [
-            "stage3_engrave_study_score.py",
-            "--midi", str(q_mid),
-            "--audio", str(wav_path),
-            "--title", "Lake by Forestbay",
-            "--bpm", str(beats_data["beat_this_bpm"]),
-            "--beats-per-bar", "4",
-            "--beat-type", "4",
-            "--grid", "4",
-            "--first-downbeat", "0.96",
-            "--key-fifths", "-2",
-            "--style-profile", "pop_ballad",
-            "--out-xml", str(out_xml),
-        ],
-    )
-    s3.main()
-    root = ET.parse(str(out_xml)).getroot()
-    ped_slots = s3.load_pedal_spans_slots(q_mid, divisions=4, bar1_slot=16)
+    root = ET.parse(str(res["study_xml"])).getroot()
+    ped_slots = s3.load_pedal_spans_slots(res["score_mid"], divisions=4, bar1_slot=16, pedal_spans_json=res["pedal_spans_json"])
 
     span_res = eg.evaluate_hand_spans(_collect_xml_chords(root, eg.STEP_MAP))
     assert span_res["unmarked_gt12"] == 0, f"Lake unmarked >12st: {span_res}"
 
     led_res = eg.evaluate_ledger_lines_and_octave_shifts(root)
-    assert led_res["notes_gt3_ledger_lines"] <= 5, f"Lake >3 ledger lines too high: {led_res}"
+    assert led_res["notes_gt3_ledger_lines"] <= 3, f"Lake >3 ledger lines too high: {led_res}"
     assert led_res["unclosed_octave_shifts"] == 0, f"Lake unclosed octave shifts: {led_res}"
 
     ped_res = eg.evaluate_xml_pedal_coverage(root, ped_slots, full_bar_units=16, pedal_style="legato_harmonic")
