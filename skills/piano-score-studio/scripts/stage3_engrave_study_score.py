@@ -1191,60 +1191,94 @@ def align_pedal_events_to_staff_anchors(
     start_bar: int,
     max_bar: int,
 ) -> dict[int, list[tuple[int, str, int]]]:
-    """PR-E3: Align `<pedal>` start/change/stop events to real Staff-2 note/rest onsets or barlines.
+    """PR-E3: Align `<pedal>` start/change/stop events to real Staff-2 note/rest onsets or barlines
+    while strictly preserving event ordering and interval boundaries.
 
-    Prevents renderers (such as Verovio) from snapping a mid-note `<pedal type="stop">` backward
-    onto a sustaining note's onset (which can fall at or before `<pedal type="start">`).
-    Returns `aligned[bar] = [(emit_slot, ptype, offset_divs), ...]`.
+    Every event `i` is bounded strictly inside `(prev_eff_global, next_event_global)` so a `stop`
+    can NEVER jump past a subsequent `start`/`change` in the same bar. When no real Staff-2 onset
+    exists inside that open interval, the event anchors on the preceding Staff-2 onset with an
+    explicit `<offset>` so both renderers (e.g. Verovio) and sequence validators remain monotonic.
+
+    Returns `aligned[bar] = [(emit_slot, ptype, offset_divs), ...]` in exact chronological order.
     """
-    aligned: dict[int, list[tuple[int, str, int]]] = {}
-    cur_bar_start = 0
-    last_anchor_global = -10**9
+    bar_starts: dict[int, int] = {}
+    cur_g = 0
+    for b in range(start_bar, max_bar + 1):
+        bar_starts[b] = cur_g
+        cur_g += int(bar_lengths.get(b, 16))
 
+    # Flatten planned events in strict chronological order across the whole score
+    # Tie-break order at same slot: stop < change < start (never invert stop/start)
+    _order_rank = {"stop": 0, "change": 1, "start": 2}
+    flat: list[tuple[int, int, str, int]] = []
     for b in range(start_bar, max_bar + 1):
         bar_len = int(bar_lengths.get(b, 16))
-        evs = sorted(bar_pedal_events.get(b, []), key=lambda x: x[0])
-        if not evs:
-            cur_bar_start += bar_len
-            continue
+        evs = sorted(bar_pedal_events.get(b, []), key=lambda x: (int(x[0]), _order_rank.get(x[1], 1)))
+        for p_sl, ptype in evs:
+            t_loc = max(0, min(bar_len, int(p_sl)))
+            flat.append((b, t_loc, ptype, bar_starts[b] + t_loc))
+
+    aligned: dict[int, list[tuple[int, str, int]]] = {}
+    last_eff_global = -10**9
+    last_emit_in_bar: dict[int, int] = {}
+
+    for idx, (b, target, ptype, g_target) in enumerate(flat):
+        bar_len = int(bar_lengths.get(b, 16))
+        b_start = bar_starts[b]
         raw_onsets = sorted(set(int(s) for s in staff2_onsets_by_bar.get(b, []) if 0 <= int(s) < bar_len))
         all_anchors = sorted(set(raw_onsets) | {0, bar_len})
-        out_b: list[tuple[int, str, int]] = []
 
-        for p_sl, ptype in evs:
-            target = max(0, min(bar_len, int(p_sl)))
-            if target in all_anchors and (ptype == "start" or cur_bar_start + target > last_anchor_global):
-                emit_pos, offset = target, 0
-            elif ptype == "stop":
-                # Snap stop forward to earliest real Staff-2 onset or right barline strictly after last anchor
-                fwd = [a for a in all_anchors if a >= target and (cur_bar_start + a) > last_anchor_global]
-                if fwd:
-                    emit_pos, offset = fwd[0], 0
-                else:
-                    emit_pos, offset = bar_len, 0
+        # Strict lower bound: strictly after previous event's effective position (for stop/change)
+        # and emit_pos must not move backwards inside the same bar
+        min_emit_loc = last_emit_in_bar.get(b, 0)
+        lo_global = (last_eff_global + 1) if ptype in ("stop", "change") else max(last_eff_global + 1, b_start)
+        lo_local = max(0, lo_global - b_start)
+
+        # Strict upper bound: NEVER cross the next planned pedal event in the same bar
+        nxt = flat[idx + 1] if (idx + 1 < len(flat)) else None
+        if nxt is not None and nxt[0] == b:
+            hi_local = max(lo_local, nxt[1] - 1)
+            allow_barline = False
+        else:
+            hi_local = bar_len
+            allow_barline = True
+
+        valid_anchors = [
+            a for a in (all_anchors if allow_barline else (sorted(set(raw_onsets) | {0})))
+            if lo_local <= a <= hi_local and a >= min_emit_loc
+        ]
+
+        if target in valid_anchors:
+            emit_pos, offset = target, 0
+        elif ptype == "stop":
+            # Prefer earliest real anchor >= target within [lo_local, hi_local]
+            fwd = [a for a in valid_anchors if a >= target]
+            if fwd:
+                emit_pos, offset = fwd[0], 0
             else:
-                # start / change: prefer nearby real onset (<=2 slots) preserving strict monotonicity
-                near = [
-                    a for a in (raw_onsets or [0])
-                    if abs(a - target) <= 2 and (ptype == "start" or (cur_bar_start + a) > last_anchor_global)
-                ]
-                if near:
-                    emit_pos = min(near, key=lambda a: (abs(a - target), a))
-                    offset = 0
-                else:
-                    prev_anc = max((a for a in ([0] + raw_onsets) if a <= target), default=0)
-                    emit_pos = prev_anc
-                    offset = target - prev_anc
-                    if ptype != "start" and (cur_bar_start + emit_pos + offset) <= last_anchor_global:
-                        fwd = [a for a in all_anchors if (cur_bar_start + a) > last_anchor_global]
-                        emit_pos = fwd[0] if fwd else bar_len
-                        offset = 0
+                # No real onset strictly between previous event and next event -> anchor on prev onset + <offset>
+                eff_target = max(lo_local, min(hi_local, target))
+                prev_cands = [a for a in (sorted(set(raw_onsets) | {0})) if min_emit_loc <= a <= eff_target]
+                emit_pos = prev_cands[-1] if prev_cands else min_emit_loc
+                offset = eff_target - emit_pos
+                if (b_start + emit_pos + offset) <= last_eff_global:
+                    offset = max(0, (last_eff_global + 1) - (b_start + emit_pos))
+        else:
+            # start / change: prefer nearby real onset (<= 2 slots) strictly inside [lo_local, hi_local]
+            near = [a for a in valid_anchors if a < bar_len and abs(a - target) <= 2]
+            if near:
+                emit_pos = min(near, key=lambda a: (abs(a - target), a))
+                offset = 0
+            else:
+                eff_target = max(lo_local, min(hi_local, target))
+                prev_cands = [a for a in (sorted(set(raw_onsets) | {0})) if min_emit_loc <= a <= eff_target]
+                emit_pos = prev_cands[-1] if prev_cands else min_emit_loc
+                offset = eff_target - emit_pos
 
-            out_b.append((emit_pos, ptype, offset))
-            last_anchor_global = cur_bar_start + emit_pos + offset
+        aligned.setdefault(b, []).append((emit_pos, ptype, offset))
+        last_eff_global = b_start + emit_pos + offset
+        last_emit_in_bar[b] = max(min_emit_loc, emit_pos)
 
-        aligned[b] = out_b
-        cur_bar_start += bar_len
     return aligned
 
 def slice_into_bars(
@@ -2216,7 +2250,7 @@ def main() -> None:
         if bar_peds:
             ET.SubElement(ET.SubElement(m_el, "backup"), "duration").text = str(bar_len)
             ped_cursor = 0
-            for p_sl, ptype, p_off in sorted(bar_peds, key=lambda x: (x[0], x[2])):
+            for p_sl, ptype, p_off in bar_peds:
                 target = max(0, min(bar_len, int(p_sl)))
                 if target > ped_cursor:
                     ET.SubElement(ET.SubElement(m_el, "forward"), "duration").text = str(target - ped_cursor)
