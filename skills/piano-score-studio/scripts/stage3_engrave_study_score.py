@@ -2,8 +2,8 @@
 
 Produces a clean, human-readable study edition for any solo piano MIDI/audio:
 - Proper anacrusis (Bar 0 implicit=yes) or full-bar start
-- Locked RH (G2) and LH (F4) clefs with zero intra-bar clef flipping
-- Span-aware hand splitting with <arpeggiate/> on wide chords (>12 semitones)
+- Ledger-line-driven LH clef switching with hysteresis and 8va/8vb octave shifts
+- Viterbi DP temporal hand splitting (configurable span limit, hand-crossing & LH melody aware)
 - Max 2 voices per hand, hidden structural spacer rests, audio-aware legato gap fill
 - Configurable quantization grid (8th / triplet-8th / 16th) & simple/compound meters (beat-type 4 or 8)
 - Beat-grouped beaming and key-consistent enharmonic spelling
@@ -185,90 +185,366 @@ def load_slot_rms_db(
     return dbs
 
 
+DIATONIC_STEP_IDX = {"C": 0, "D": 1, "E": 2, "F": 3, "G": 4, "A": 5, "B": 6}
+
+
+def count_ledger_lines(
+    midi_pitch: int,
+    pc_table: dict[int, tuple[str, int]],
+    clef_sign: str = "G",
+    octave_shift_diatonic: int = 0,
+) -> tuple[int, int]:
+    """Return (signed_ledgers, abs_ledgers) for a sounding MIDI pitch on treble ('G') or bass ('F') clef.
+
+    Positive signed_ledgers = above staff; negative = below staff.
+    `octave_shift_diatonic` is -7 for 8va (type='down') and +7 for 8vb (type='up').
+    """
+    step, _ = pc_table[midi_pitch % 12]
+    octv = (midi_pitch // 12) - 1
+    pos = octv * 7 + DIATONIC_STEP_IDX[step] + octave_shift_diatonic
+    lo_line, hi_line = (18, 26) if clef_sign == "F" else (30, 38)
+    if pos > hi_line:
+        n = (pos - hi_line) // 2
+        return n, n
+    if pos < lo_line:
+        n = (lo_line - pos) // 2
+        return -n, n
+    return 0, 0
+
+
 def split_hands(
     notes: list[RawNote],
     split_center: float = 63.5,
     lh_max_pitch: int = 65,
     rh_min_pitch: int = 58,
     max_hand_span: int = 12,
+    allow_hand_crossing: bool = True,
 ) -> None:
+    """PR-C: Viterbi DP temporal hand-splitting with configurable max hand span.
+
+    Optimizes hand assignment jointly over time rather than greedily per onset:
+    - Enforces human hand-span feasibility (`max_hand_span`, heavily penalizing >16st impossible spans)
+    - Preserves temporal voice continuity (supporting LH melody above C4 and hand crossing)
+    - Uses a soft register comfort prior instead of hard pitch walls
+    """
+    if not notes:
+        return
+
     by_slot: dict[int, list[RawNote]] = {}
     for n in notes:
+        n.arpeggiate = False
         by_slot.setdefault(n.start_slot, []).append(n)
-    active_lh: list[tuple[int, int]] = []
-    active_rh: list[tuple[int, int]] = []
-    prev_lh_c, prev_rh_c = 50.0, 72.0
-    last_lh_slot, last_lh_pitch = -999, 50
 
-    for t in sorted(by_slot):
-        active_lh = [(e, p) for e, p in active_lh if e > t]
-        active_rh = [(e, p) for e, p in active_rh if e > t]
-        grp = sorted(by_slot[t], key=lambda x: x.pitch)
+    slots = sorted(by_slot.keys())
+    beam_k = 12
+    impossible_span = max(16, max_hand_span + 4)
 
-        if len(grp) >= 2:
-            best_cost, best_s = float("inf"), 0
-            for s in range(len(grp) + 1):
-                lh, rh = grp[:s], grp[s:]
-                cost = 0.0
-                if lh:
-                    sp = lh[-1].pitch - lh[0].pitch
-                    if sp > max_hand_span:
-                        cost += 25.0 * (sp - max_hand_span) ** 2
-                    for x in lh:
-                        if x.pitch > lh_max_pitch:
-                            cost += 40.0 * (x.pitch - lh_max_pitch) ** 2
-                        cost += 1.5 * max(0.0, x.pitch - split_center)
-                    cost += 0.5 * abs(sum(x.pitch for x in lh) / len(lh) - prev_lh_c)
-                if rh:
-                    sp = rh[-1].pitch - rh[0].pitch
-                    if sp > max_hand_span:
-                        cost += 25.0 * (sp - max_hand_span) ** 2
-                    for x in rh:
-                        if x.pitch < rh_min_pitch:
-                            cost += 30.0 * (rh_min_pitch - x.pitch) ** 2
-                        cost += 1.5 * max(0.0, split_center - x.pitch)
-                    cost += 0.5 * abs(sum(x.pitch for x in rh) / len(rh) - prev_rh_c)
-                if cost < best_cost:
-                    best_cost, best_s = cost, s
-            lh_n, rh_n = grp[:best_s], grp[best_s:]
-            for x in lh_n:
-                x.hand = 2
-            for x in rh_n:
-                x.hand = 1
-            if len(rh_n) >= 2 and (rh_n[-1].pitch - rh_n[0].pitch) > 12:
-                for x in rh_n:
-                    x.arpeggiate = True
-            if len(lh_n) >= 2 and (lh_n[-1].pitch - lh_n[0].pitch) > 12:
-                for x in lh_n:
-                    x.arpeggiate = True
+    def _span_cost(pitches: list[int]) -> float:
+        if len(pitches) < 2:
+            return 0.0
+        sp = pitches[-1] - pitches[0]
+        if sp <= max_hand_span:
+            return 0.6 * max(0, sp - 10)
+        if sp <= impossible_span:
+            return 35.0 * float((sp - max_hand_span) ** 2)
+        return 400.0 * float((sp - max_hand_span) ** 2)
+
+    def _static_cost(lh_p: list[int], rh_p: list[int]) -> float:
+        cost = _span_cost(lh_p) + _span_cost(rh_p)
+        # Soft linear register comfort prior (never overrides span feasibility or strong voice continuity)
+        for p in lh_p:
+            if p > split_center:
+                cost += 0.50 * (p - split_center)
+            if p > lh_max_pitch:
+                cost += 0.90 * (p - lh_max_pitch)
+            if p > 72:
+                cost += 2.5 * (p - 72)
+        for p in rh_p:
+            if p < split_center:
+                cost += 0.50 * (split_center - p)
+            if p < rh_min_pitch:
+                cost += 0.90 * (rh_min_pitch - p)
+            if p < 48:
+                cost += 2.5 * (48 - p)
+        # Gentle hand-crossing penalty (allowed when musically optimal or required by span)
+        if lh_p and rh_p and lh_p[-1] > rh_p[0]:
+            cost += 8.0 + 1.2 * float(lh_p[-1] - rh_p[0])
+        return cost
+
+    def _candidates(grp: list[RawNote]) -> list[tuple[tuple[int, ...], float, list[int], list[int]]]:
+        k = len(grp)
+        cands: list[tuple[tuple[int, ...], float, list[int], list[int]]] = []
+        if k == 1:
+            p = grp[0].pitch
+            cands.append(((2,), _static_cost([p], []), [p], []))
+            cands.append(((1,), _static_cost([], [p]), [], [p]))
+            return cands
+
+        if allow_hand_crossing and k <= 6:
+            # Enumerate all 2^k hand masks (<= 64) to allow hand-crossing and LH melody above C4
+            for mask in range(1 << k):
+                lh_p: list[int] = []
+                rh_p: list[int] = []
+                hands: list[int] = []
+                for idx in range(k):
+                    if (mask >> idx) & 1:
+                        rh_p.append(grp[idx].pitch)
+                        hands.append(1)
+                    else:
+                        lh_p.append(grp[idx].pitch)
+                        hands.append(2)
+                cands.append((tuple(hands), _static_cost(lh_p, rh_p), lh_p, rh_p))
         else:
-            x = grp[0]
-            p = x.pitch
-            if p <= 59:
-                x.hand = 2
-            elif p >= 66:
-                x.hand = 1
-            elif any(ap >= p + 10 for _, ap in active_rh):
-                x.hand = 2
-            elif any(ap <= p - 13 for _, ap in active_lh):
-                x.hand = 1
-            elif last_lh_slot == t - 1 and abs(last_lh_pitch - p) <= 9 and any(ap > p for _, ap in active_rh):
-                x.hand = 2
+            for s in range(k + 1):
+                lh_p = [x.pitch for x in grp[:s]]
+                rh_p = [x.pitch for x in grp[s:]]
+                hands = [2] * s + [1] * (k - s)
+                cands.append((tuple(hands), _static_cost(lh_p, rh_p), lh_p, rh_p))
+
+        cands.sort(key=lambda item: item[1])
+        return cands[:beam_k]
+
+    # Viterbi state: (lh_centroid, rh_centroid, cum_cost, back_idx, hands_tuple)
+    init_lh_c = 50.0
+    init_rh_c = 72.0
+    layers: list[list[tuple[float, float, float, int, tuple[int, ...]]]] = []
+    prev_slot = slots[0]
+
+    for s_idx, t in enumerate(slots):
+        grp = sorted(by_slot[t], key=lambda x: x.pitch)
+        cands = _candidates(grp)
+        layer: list[tuple[float, float, float, int, tuple[int, ...]]] = []
+
+        if s_idx == 0:
+            for hands, e_cost, lh_p, rh_p in cands:
+                lh_c = (sum(lh_p) / len(lh_p)) if lh_p else init_lh_c
+                rh_c = (sum(rh_p) / len(rh_p)) if rh_p else init_rh_c
+                layer.append((lh_c, rh_c, e_cost, -1, hands))
+        else:
+            dt = max(1, t - prev_slot)
+            w_cont = 1.8 / (1.0 + 0.12 * dt)
+            prev_layer = layers[-1]
+            for hands, e_cost, lh_p, rh_p in cands:
+                cur_lh_c = (sum(lh_p) / len(lh_p)) if lh_p else None
+                cur_rh_c = (sum(rh_p) / len(rh_p)) if rh_p else None
+                best_tot = float("inf")
+                best_prev = 0
+                best_lh_out = init_lh_c
+                best_rh_out = init_rh_c
+
+                for p_idx, (p_lh, p_rh, p_cost, _, p_hands) in enumerate(prev_layer):
+                    tr_cost = 0.0
+                    prev_had_lh = 2 in p_hands
+                    prev_had_rh = 1 in p_hands
+                    if cur_lh_c is not None:
+                        tr_cost += w_cont * abs(cur_lh_c - p_lh)
+                    elif prev_had_lh and dt <= 6 and len(rh_p) >= 2 and abs(min(rh_p) - p_lh) <= 4:
+                        # Avoid dropping an active LH voice mid-phrase into RH when pitch is continuous with LH
+                        tr_cost += 24.0 * (w_cont / 1.8)
+                    if cur_rh_c is not None:
+                        tr_cost += w_cont * abs(cur_rh_c - p_rh)
+                    elif prev_had_rh and dt <= 6 and len(lh_p) >= 2 and abs(max(lh_p) - p_rh) <= 4:
+                        tr_cost += 24.0 * (w_cont / 1.8)
+                    tot = p_cost + e_cost + tr_cost
+                    if tot < best_tot:
+                        best_tot = tot
+                        best_prev = p_idx
+                        best_lh_out = cur_lh_c if cur_lh_c is not None else (0.88 * p_lh + 0.12 * init_lh_c)
+                        best_rh_out = cur_rh_c if cur_rh_c is not None else (0.88 * p_rh + 0.12 * init_rh_c)
+                layer.append((best_lh_out, best_rh_out, best_tot, best_prev, hands))
+
+        layers.append(layer)
+        prev_slot = t
+
+    # Backtrack optimal assignment
+    best_last = min(range(len(layers[-1])), key=lambda idx: layers[-1][idx][2])
+    chosen_hands: list[tuple[int, ...]] = [()] * len(slots)
+    cur_idx = best_last
+    for s_idx in range(len(slots) - 1, -1, -1):
+        chosen_hands[s_idx] = layers[s_idx][cur_idx][4]
+        cur_idx = layers[s_idx][cur_idx][3]
+
+    # Apply hands and mark <arpeggiate/> only on chords still exceeding max_hand_span
+    for s_idx, t in enumerate(slots):
+        grp = sorted(by_slot[t], key=lambda x: x.pitch)
+        hands = chosen_hands[s_idx]
+        lh_notes: list[RawNote] = []
+        rh_notes: list[RawNote] = []
+        for note, h in zip(grp, hands):
+            note.hand = h
+            if h == 2:
+                lh_notes.append(note)
             else:
-                x.hand = 2 if p <= 62 else 1
-            lh_n = [x] if x.hand == 2 else []
-            rh_n = [x] if x.hand == 1 else []
+                rh_notes.append(note)
+        if len(rh_notes) >= 2 and (rh_notes[-1].pitch - rh_notes[0].pitch) > max_hand_span:
+            for x in rh_notes:
+                x.arpeggiate = True
+        if len(lh_notes) >= 2 and (lh_notes[-1].pitch - lh_notes[0].pitch) > max_hand_span:
+            for x in lh_notes:
+                x.arpeggiate = True
 
-        for x in lh_n:
-            active_lh.append((x.start_slot + x.dur, x.pitch))
-        for x in rh_n:
-            active_rh.append((x.start_slot + x.dur, x.pitch))
-        if lh_n:
-            prev_lh_c = 0.65 * prev_lh_c + 0.35 * (sum(x.pitch for x in lh_n) / len(lh_n))
-            last_lh_slot, last_lh_pitch = t, lh_n[-1].pitch
-        if rh_n:
-            prev_rh_c = 0.65 * prev_rh_c + 0.35 * (sum(x.pitch for x in rh_n) / len(rh_n))
 
+def plan_lh_clefs(
+    bar_voices: dict[tuple[int, int], tuple[list[ChordEvent], list[ChordEvent] | None]],
+    start_bar: int,
+    max_bar: int,
+    pc_table: dict[int, tuple[str, int]],
+    min_hold_bars: int = 2,
+    switch_cost: float = 6.0,
+) -> dict[int, str]:
+    """PR-C: Ledger-line-driven LH (Staff 2) clef switching ('F' vs 'G') with hysteresis.
+
+    Uses a 2-state DP over bars so LH switches to treble clef when sustained passages would
+    require excessive ledger lines above bass clef, while `switch_cost` + `min_hold_bars`
+    prevent ping-ponging on isolated high notes.
+    """
+    bars = list(range(start_bar, max_bar + 1))
+    if not bars:
+        return {}
+
+    def _bar_clef_cost(b: int, clef_sign: str) -> float:
+        v1, v2 = bar_voices.get((b, 2), ([], None))
+        evs = list(v1) + (list(v2) if v2 else [])
+        if not evs:
+            return 0.0
+        cost = 0.0
+        for ev in evs:
+            for seg in ev.segs:
+                _, abs_l = count_ledger_lines(seg.pitch, pc_table, clef_sign=clef_sign)
+                # Penalize any ledger lines, heavily penalize >2 ledger lines
+                cost += float(abs_l) + 3.5 * float(max(0, abs_l - 2))
+        # Slight preference for native Bass clef when costs are tied
+        if clef_sign == "G":
+            cost += 0.5
+        return cost
+
+    states = ("F", "G")
+    dp: list[dict[str, tuple[float, str]]] = []
+    for idx, b in enumerate(bars):
+        row: dict[str, tuple[float, str]] = {}
+        for st in states:
+            em = _bar_clef_cost(b, st)
+            if idx == 0:
+                init_pen = 0.0 if st == "F" else switch_cost
+                row[st] = (em + init_pen, st)
+            else:
+                best_c = float("inf")
+                best_p = "F"
+                for pst in states:
+                    tr = 0.0 if pst == st else switch_cost
+                    tot = dp[-1][pst][0] + tr + em
+                    if tot < best_c:
+                        best_c = tot
+                        best_p = pst
+                row[st] = (best_c, best_p)
+        dp.append(row)
+
+    # Backtrack
+    cur = min(states, key=lambda s: dp[-1][s][0])
+    seq = [""] * len(bars)
+    for idx in range(len(bars) - 1, -1, -1):
+        seq[idx] = cur
+        cur = dp[idx][cur][1]
+
+    # Enforce min_hold_bars hysteresis on short 'G' islands unless that single bar has >3 ledger lines in 'F'
+    if min_hold_bars >= 2:
+        i = 0
+        while i < len(seq):
+            if seq[i] == "G":
+                j = i
+                while j < len(seq) and seq[j] == "G":
+                    j += 1
+                run_len = j - i
+                if run_len < min_hold_bars and j < len(seq):
+                    # Check if reverting to 'F' causes >3 ledger lines
+                    has_gt3_in_f = False
+                    for k in range(i, j):
+                        v1, v2 = bar_voices.get((bars[k], 2), ([], None))
+                        for ev in list(v1) + (list(v2) if v2 else []):
+                            for seg in ev.segs:
+                                if count_ledger_lines(seg.pitch, pc_table, clef_sign="F")[1] > 3:
+                                    has_gt3_in_f = True
+                    if not has_gt3_in_f:
+                        for k in range(i, j):
+                            seq[k] = "F"
+                i = j
+            else:
+                i += 1
+
+    return {b: st for b, st in zip(bars, seq)}
+
+
+def plan_bar_octave_shifts(
+    atoms: list[RenderedAtom],
+    clef_sign: str,
+    pc_table: dict[int, tuple[str, int]],
+) -> tuple[dict[int, str], dict[int, str]]:
+    """PR-C: Plan slot-level 8va ('down') / 8vb ('up') start & stop markers within a voice's atoms.
+
+    Returns (starts_before_idx, stops_after_idx) mapping atom index -> MusicXML octave-shift type.
+    All shifts are strictly closed within the bar so `unclosed_octave_shifts` is always 0 and
+    adjacent lower/higher voices are never accidentally shifted.
+    """
+    starts: dict[int, str] = {}
+    stops: dict[int, str] = {}
+    if not atoms:
+        return starts, stops
+
+    active_type: str | None = None
+    last_note_idx = -1
+
+    for idx, at in enumerate(atoms):
+        if at.is_rest or not at.pitches:
+            continue
+        pitches = [p[0] for p in at.pitches]
+        need_8va = (
+            clef_sign == "G"
+            and any(count_ledger_lines(p, pc_table, clef_sign="G")[0] > 3 for p in pitches)
+            and all(count_ledger_lines(p, pc_table, clef_sign="G", octave_shift_diatonic=-7)[1] <= 3 for p in pitches)
+        )
+        need_8vb = (
+            clef_sign == "F"
+            and any(count_ledger_lines(p, pc_table, clef_sign="F")[0] < -3 for p in pitches)
+            and all(count_ledger_lines(p, pc_table, clef_sign="F", octave_shift_diatonic=7)[1] <= 3 for p in pitches)
+        )
+        ok_keep_8va = (
+            clef_sign == "G"
+            and all(count_ledger_lines(p, pc_table, clef_sign="G", octave_shift_diatonic=-7)[0] >= 0 for p in pitches)
+            and any(count_ledger_lines(p, pc_table, clef_sign="G")[0] >= 2 for p in pitches)
+        )
+        ok_keep_8vb = (
+            clef_sign == "F"
+            and all(count_ledger_lines(p, pc_table, clef_sign="F", octave_shift_diatonic=7)[0] <= 0 for p in pitches)
+            and any(count_ledger_lines(p, pc_table, clef_sign="F")[0] <= -2 for p in pitches)
+        )
+
+        if active_type is None:
+            if need_8va:
+                starts[idx] = "down"
+                active_type = "down"
+            elif need_8vb:
+                starts[idx] = "up"
+                active_type = "up"
+        elif active_type == "down":
+            if not (need_8va or ok_keep_8va):
+                stops[last_note_idx] = "stop"
+                active_type = None
+                if need_8vb:
+                    starts[idx] = "up"
+                    active_type = "up"
+        elif active_type == "up":
+            if not (need_8vb or ok_keep_8vb):
+                stops[last_note_idx] = "stop"
+                active_type = None
+                if need_8va:
+                    starts[idx] = "down"
+                    active_type = "down"
+        last_note_idx = idx
+
+    if active_type is not None and last_note_idx >= 0:
+        stops[last_note_idx] = "stop"
+
+    return starts, stops
 
 def load_pedal_spans_slots(
     midi_path: Path | None,
@@ -899,11 +1175,12 @@ def build_voice_atoms(
         pieces = split_duration(ev.slot, ev.dur, False, divisions, beat_slots)
         for idx, (ps, pd, pt, pdot, ptup) in enumerate(pieces):
             is_f, is_l = (idx == 0), (idx == len(pieces) - 1)
+            ev_span = (max(s.pitch for s in ev.segs) - min(s.pitch for s in ev.segs)) if len(ev.segs) >= 2 else 0
             plist = []
             for seg in ev.segs:
                 t_stop = seg.tie_stop if is_f else True
                 t_start = True if not is_l else (seg.tie_start if ev.slot + ev.dur == bar_len else False)
-                plist.append((seg.pitch, t_stop, t_start, seg.arpeggiate and is_f))
+                plist.append((seg.pitch, t_stop, t_start, (seg.arpeggiate or ev_span > 12) and is_f))
             atoms.append(RenderedAtom(ps, pd, pt, pdot, False, True, plist, tuplet=ptup))
         cur = ev.slot + ev.dur
     if cur < bar_len:
@@ -1163,6 +1440,14 @@ def main() -> None:
             anchor_min_dur_beats=anchor_min_dur_beats, hand=2, pedal_covered_slots=b_ped_slots,
         )
     reconcile_cross_bar_ties(bar_voices, start_bar, max_bar, bar_slots, pickup_start)
+    lh_clef_by_bar = plan_lh_clefs(
+        bar_voices,
+        start_bar=start_bar,
+        max_bar=max_bar,
+        pc_table=pc_table,
+        min_hold_bars=int(eng_cfg.get('min_clef_hold_bars', 2)),
+    )
+    prev_lh_clef = 'F'
 
     for b in range(start_bar, max_bar + 1):
         bar_len = (bar_slots - pickup_start) if b == 0 else bar_slots
@@ -1193,8 +1478,10 @@ def main() -> None:
             ET.SubElement(attr, "staves").text = "2"
             c1 = ET.SubElement(attr, "clef", number="1")
             ET.SubElement(c1, "sign").text = "G"; ET.SubElement(c1, "line").text = "2"
+            init_lh_clef = lh_clef_by_bar.get(b, "F")
             c2 = ET.SubElement(attr, "clef", number="2")
-            ET.SubElement(c2, "sign").text = "F"; ET.SubElement(c2, "line").text = "4"
+            ET.SubElement(c2, "sign").text = init_lh_clef; ET.SubElement(c2, "line").text = ("2" if init_lh_clef == "G" else "4")
+            prev_lh_clef = init_lh_clef
 
             d_top = ET.SubElement(m_el, "direction", placement="above", system="only-top")
             ET.SubElement(ET.SubElement(d_top, "direction-type"), "words", {"font-weight": "bold", "font-size": "11", "relative-y": "24"}).text = "Moderato espressivo"
@@ -1209,6 +1496,14 @@ def main() -> None:
             dp = ET.SubElement(m_el, "direction", placement="below")
             ET.SubElement(ET.SubElement(dp, "direction-type"), "words", {"font-style": "italic", "font-size": "10", "relative-y": "-14"}).text = "con pedale"
             ET.SubElement(dp, "staff").text = "2"
+
+        cur_lh_clef = lh_clef_by_bar.get(b, "F")
+        if b != start_bar and cur_lh_clef != prev_lh_clef:
+            attr_c = ET.SubElement(m_el, "attributes")
+            c2_chg = ET.SubElement(attr_c, "clef", number="2")
+            ET.SubElement(c2_chg, "sign").text = cur_lh_clef
+            ET.SubElement(c2_chg, "line").text = "2" if cur_lh_clef == "G" else "4"
+            prev_lh_clef = cur_lh_clef
 
         for _, val in dyns.get(b, []):
             dd = ET.SubElement(m_el, "direction", placement="below")
@@ -1243,12 +1538,20 @@ def main() -> None:
                     ET.SubElement(n, "staff").text = str(staff)
                 return
 
+            staff_clef_sign = "G" if staff == 1 else cur_lh_clef
+
             def write_atoms(
                 atoms: list[RenderedAtom],
                 voice: int,
                 stem: str | None,
             ) -> None:
-                for at in atoms:
+                oct_starts, oct_stops = plan_bar_octave_shifts(atoms, staff_clef_sign, pc_table)
+                for at_idx, at in enumerate(atoms):
+                    if at_idx in oct_starts:
+                        otype = oct_starts[at_idx]
+                        odir = ET.SubElement(m_el, "direction", placement=("above" if otype == "down" else "below"))
+                        ET.SubElement(ET.SubElement(odir, "direction-type"), "octave-shift", type=otype, size="8")
+                        ET.SubElement(odir, "staff").text = str(staff)
                     if at.is_rest:
                         n = ET.SubElement(m_el, "note")
                         if not at.print_object:
@@ -1316,6 +1619,10 @@ def main() -> None:
                                     ET.SubElement(nts, "tuplet", type="start")
                                 if tup_stop:
                                     ET.SubElement(nts, "tuplet", type="stop")
+                    if at_idx in oct_stops:
+                        odir_s = ET.SubElement(m_el, "direction", placement="above")
+                        ET.SubElement(ET.SubElement(odir_s, "direction-type"), "octave-shift", type="stop", size="8")
+                        ET.SubElement(odir_s, "staff").text = str(staff)
 
             v1_atoms = build_voice_atoms(v1, bar_len, v2, divisions, beat_slots, beam_group_slots)
             write_atoms(v1_atoms, v_id1, "up" if v2 else None)
