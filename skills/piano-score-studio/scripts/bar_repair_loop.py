@@ -152,6 +152,28 @@ def propose_bar_repairs(
     return proposals
 
 
+def propose_stage1_repairs(eval_report: dict | None) -> dict | None:
+    """Inspect failing s1_downbeat_meter in eval_report and emit actionable --first-downbeat proposal."""
+    if not isinstance(eval_report, dict):
+        return None
+    for st in eval_report.get("stages", []):
+        for chk in st.get("checks", []):
+            if chk.get("id") == "s1_downbeat_meter" and chk.get("status") == "FAIL":
+                measured = chk.get("measured") or {}
+                sfd = measured.get("suggested_first_downbeat")
+                if sfd is not None:
+                    fd_val = round(float(sfd), 2)
+                    return {
+                        "action": "rerun_stage1",
+                        "suggested_first_downbeat": fd_val,
+                        "cli_flag": f"--first-downbeat {fd_val:.2f}",
+                        "misaligned_bar_ranges": measured.get("misaligned_bar_ranges", []),
+                        "pickup_exceeds_half_bar": bool(measured.get("pickup_exceeds_half_bar", False)),
+                        "reason": "s1_downbeat_meter_phase_fail",
+                    }
+    return None
+
+
 def main() -> None:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -173,6 +195,12 @@ def main() -> None:
     eval_data = json.loads(eval_path.read_text(encoding="utf-8")) if eval_path.is_file() else None
     pa_data = json.loads(pa_path.read_text(encoding="utf-8")) if pa_path.is_file() else None
     proposals = propose_bar_repairs(eval_data, pa_data, xml_path if xml_path.is_file() else None)
+    s1_proposal = propose_stage1_repairs(eval_data)
+
+    if args.write and s1_proposal:
+        manifest["stage1_repair_proposal"] = s1_proposal
+        m_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+        print(f"Stage 1 Repair Proposal: rerun Stage 1 with {s1_proposal['cli_flag']} ({s1_proposal['misaligned_bar_ranges']})")
 
     if args.write and proposals:
         existing = manifest.setdefault("bar_overrides", {})
