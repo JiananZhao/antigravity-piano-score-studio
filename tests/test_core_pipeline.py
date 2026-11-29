@@ -954,7 +954,7 @@ def test_stage4_parse_xml_voice_order_no_phantom_cross_bar_tie(tmp_path: Path) -
     </measure>
     <measure number="2">
       <note><rest/><duration>4</duration><voice>1</voice><staff>1</staff></note>
-      <note><pitch><step>F</step><octave>5</octave></pitch><duration>4</duration><tie type="start"/><voice>1</voice><staff>1</staff></note>
+      <note><pitch><step>F</step><octave>5</octave></pitch><duration>4</duration><voice>1</voice><staff>1</staff></note>
       <backup><duration>8</duration></backup>
       <note><pitch><step>F</step><octave>5</octave></pitch><duration>2</duration><tie type="stop"/><voice>2</voice><staff>1</staff></note>
       <note><rest/><duration>6</duration><voice>2</voice><staff>1</staff></note>
