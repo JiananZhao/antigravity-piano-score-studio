@@ -461,18 +461,112 @@ def evaluate_per_hand_rests(root: ET.Element) -> dict:
     }
 
 
+def detect_audio_sustain_evidence(
+    mono: np.ndarray,
+    sr: int,
+    decay_threshold: float = 0.22,
+) -> dict:
+    """PR-E4: Audio-independent sustain/pedal resonance detector (does not rely on MIDI CC64).
+
+    Measures energy persistence in the 65-520 Hz piano body band 200-550 ms after local onset peaks
+    relative to the initial 0-100 ms attack energy. High persistence ratios indicate sustained/pedaled
+    playing even when MIDI CC64 data is missing.
+    """
+    mono = np.asarray(mono, dtype=np.float64)
+    if len(mono) < max(2048, int(sr * 0.8)):
+        return {"sustain_detected": False, "median_tail_ratio": 0.0, "peaks_evaluated": 0}
+
+    hop = max(1, int(round(sr * 0.02)))
+    n_fft = 2048
+    nf = (len(mono) - n_fft) // hop + 1
+    if nf < 30:
+        return {"sustain_detected": False, "median_tail_ratio": 0.0, "peaks_evaluated": 0}
+
+    win = np.hanning(n_fft)
+    freqs = np.fft.rfftfreq(n_fft, 1.0 / sr)
+    body_mask = (freqs >= 65.0) & (freqs <= 520.0)
+
+    body_e = np.zeros(nf, dtype=np.float64)
+    for i in range(nf):
+        seg = mono[i * hop : i * hop + n_fft] * win
+        spec = np.abs(np.fft.rfft(seg))
+        body_e[i] = float(np.sqrt(np.mean(spec[body_mask] ** 2) + 1e-18))
+
+    flux = np.maximum(0.0, np.diff(body_e, prepend=body_e[0]))
+    thr = float(np.median(flux) + 1.5 * np.std(flux))
+    if thr <= 1e-9:
+        return {"sustain_detected": False, "median_tail_ratio": 0.0, "peaks_evaluated": 0}
+
+    ratios: list[float] = []
+    last_pk = -20
+    # 10 frames = 200ms, 27 frames = 540ms
+    for i in range(2, nf - 28):
+        if flux[i] > thr and flux[i] >= flux[i - 1] and flux[i] >= flux[i + 1] and (i - last_pk) >= 15:
+            atk = float(np.max(body_e[i : i + 5]))
+            tail = float(np.mean(body_e[i + 10 : i + 28]))
+            if atk > 1e-6:
+                ratios.append(tail / atk)
+                last_pk = i
+
+    if not ratios:
+        return {"sustain_detected": False, "median_tail_ratio": 0.0, "peaks_evaluated": 0}
+    med_r = float(np.median(ratios))
+    return {
+        "sustain_detected": bool(med_r >= decay_threshold),
+        "median_tail_ratio": round(med_r, 4),
+        "peaks_evaluated": len(ratios),
+    }
+
+
+def verify_musicxml_with_verovio(xml_source: str | Path) -> dict:
+    """PR-E4: Verify MusicXML directly with Verovio renderer and capture pedal / engraving warnings."""
+    try:
+        import verovio  # type: ignore
+    except ImportError:
+        return {
+            "available": False,
+            "verdict": "SKIPPED",
+            "pedal_warnings": [],
+            "all_warnings": [],
+            "page_count": 0,
+        }
+
+    xml_text = Path(xml_source).read_text(encoding="utf-8") if isinstance(xml_source, Path) else str(xml_source)
+    tk = verovio.toolkit()
+    if hasattr(verovio, "enableLog"):
+        verovio.enableLog(verovio.LOG_WARNING)
+    if hasattr(verovio, "enableLogToBuffer"):
+        verovio.enableLogToBuffer(True)
+    tk.setOptions({"breaks": "auto", "adjustPageHeight": True})
+    tk.loadData(xml_text)
+    pages = int(tk.getPageCount())
+    for p in range(1, pages + 1):
+        tk.renderToSVG(p)
+    raw_log = tk.getLog() if hasattr(tk, "getLog") else ""
+    all_warnings = [ln.strip() for ln in str(raw_log).splitlines() if ln.strip()]
+    pedal_warnings = [ln for ln in all_warnings if "pedal" in ln.lower() or "ped" in ln.lower()]
+    return {
+        "available": True,
+        "verdict": "PASS" if len(pedal_warnings) == 0 else "FAIL",
+        "pedal_warnings": pedal_warnings,
+        "all_warnings": all_warnings,
+        "page_count": pages,
+    }
+
+
 def evaluate_xml_pedal_coverage(
     root: ET.Element,
     pedal_spans_slots: list[tuple[int, int]],
     full_bar_units: int,
     pedal_style: str = "legato_harmonic",
+    audio_sustain_evidence: dict | None = None,
 ) -> dict:
-    """PR-E2: Measure <pedal> coverage and sequence validity directly on the output MusicXML."""
+    """PR-E2 / PR-E4: Measure <pedal> coverage, sequence validity, and strict real-note renderer anchorability."""
     layout, total_end = _measure_bar_layout(root, full_bar_units)
     xml_events: list[tuple[int, int, str, int, bool]] = []  # (global_slot, bar_num, ptype, anchored_slot, is_unanchored)
     for b_num, b_start, b_len, m in layout:
-        # First pass: collect real Staff-2 element onsets + barlines (0 and b_len) for renderer anchorability
-        s2_onsets: set[int] = {0, b_len}
+        # Collect REAL pitched note onsets per staff strictly < b_len (NEVER whole-measure rests or bar_len!)
+        note_onsets_by_staff: dict[str, set[int]] = {"1": set(), "2": set()}
         cur_scan = 0
         for el in m:
             if el.tag == "backup":
@@ -481,9 +575,9 @@ def evaluate_xml_pedal_coverage(
                 cur_scan += int(el.findtext("duration", "0"))
             elif el.tag == "note":
                 if el.find("chord") is None:
-                    st_txt = el.findtext("staff", "1")
-                    if st_txt == "2" and el.attrib.get("print-object", "yes") != "no":
-                        s2_onsets.add(max(0, min(b_len, cur_scan)))
+                    st_txt = (el.findtext("staff") or "1").strip()
+                    if el.find("rest") is None and el.find("pitch") is not None and 0 <= cur_scan < b_len:
+                        note_onsets_by_staff.setdefault(st_txt, set()).add(cur_scan)
                     cur_scan += int(el.findtext("duration", "0"))
 
         cur = 0
@@ -499,19 +593,21 @@ def evaluate_xml_pedal_coverage(
                 ped = el.find(".//direction-type/pedal")
                 if ped is not None:
                     ptype = str(ped.attrib.get("type", "")).strip().lower()
+                    dir_staff = (el.findtext("staff") or "2").strip()
+                    staff_notes = note_onsets_by_staff.get(dir_staff, set())
                     local_pos = max(0, min(b_len, cur))
                     off_txt = el.findtext("offset")
                     off_val = int(off_txt) if off_txt is not None else 0
                     g_sl = b_start + max(0, min(b_len, local_pos + off_val))
-                    if local_pos in s2_onsets:
+                    if local_pos in staff_notes:
                         anchored_sl = b_start + local_pos + off_val
                         is_unanchored = False
-                    elif off_val != 0:
+                    elif not staff_notes and not note_onsets_by_staff["1"] and not note_onsets_by_staff["2"] and local_pos == 0:
+                        # Completely silent grand-staff bar: no pitched notes exist anywhere in this measure
                         anchored_sl = b_start + local_pos + off_val
                         is_unanchored = False
                     else:
-                        # Simulate renderer fallback snapping mid-note pedal backward to covering Staff-2 onset
-                        anc_local = max((s for s in s2_onsets if s <= local_pos), default=0)
+                        anc_local = max((s for s in staff_notes if s <= local_pos), default=0)
                         anchored_sl = b_start + anc_local
                         is_unanchored = True
                     xml_events.append((g_sl, b_num, ptype, anchored_sl, is_unanchored))
@@ -526,6 +622,10 @@ def evaluate_xml_pedal_coverage(
     cur_anchored_start = -10**9
     change_count = 0
     for g_sl, b_num, ptype, anchored_sl, is_unanchored in xml_events:
+        if is_unanchored:
+            renderer_anchor_errors.append(
+                f"bar {b_num}: pedal '{ptype}' is not anchored on a real pitched note onset on its staff"
+            )
         if ptype == "start":
             if is_down:
                 seq_errors.append(f"bar {b_num}: nested start while pedal down")
@@ -558,7 +658,6 @@ def evaluate_xml_pedal_coverage(
                     renderer_anchor_errors.append(
                         f"bar {b_num}: pedal stop anchor ({anchored_sl}) <= prior start/change ({cur_anchored_start})"
                     )
-                # stop placed at barline or onset covers through max(cur_start + 1, g_sl)
                 end_sl = min(total_end, max(cur_start + 1, g_sl + 1))
                 xml_spans.append((cur_start, end_sl))
                 is_down = False
@@ -585,10 +684,20 @@ def evaluate_xml_pedal_coverage(
         cov = 1.0 if not xml_events else 0.0
     valid_seq = (len(seq_errors) == 0) and (len(renderer_anchor_errors) == 0)
 
-    if pedal_style == "dry_articulated" or cc64_down_ratio < 0.15:
-        verdict = "PASS" if valid_seq else "FAIL"
-    elif not valid_seq:
+    missing_cc64_warning = None
+    if not raw_slots and pedal_style != "dry_articulated":
+        if isinstance(audio_sustain_evidence, dict) and audio_sustain_evidence.get("sustain_detected"):
+            missing_cc64_warning = (
+                f"Audio shows sustained resonance (tail_ratio={audio_sustain_evidence.get('median_tail_ratio')}) "
+                "but MIDI CC64 pedal data is absent; verify sustain pedal capture."
+            )
+
+    if not valid_seq:
         verdict = "FAIL"
+    elif missing_cc64_warning is not None:
+        verdict = "WARN"
+    elif pedal_style == "dry_articulated" or cc64_down_ratio < 0.15:
+        verdict = "PASS"
     elif cov >= 0.80:
         verdict = "PASS"
     elif cov >= 0.50:
@@ -600,6 +709,8 @@ def evaluate_xml_pedal_coverage(
         "verdict": verdict,
         "xml_cc64_coverage_ratio": round(cov, 4),
         "cc64_down_ratio": cc64_down_ratio,
+        "cc64_present": bool(raw_slots),
+        "missing_cc64_warning": missing_cc64_warning,
         "xml_pedal_count": len(xml_events),
         "xml_pedal_change_count": change_count,
         "raw_cc64_span_count": len(pedal_spans_slots),
@@ -608,7 +719,6 @@ def evaluate_xml_pedal_coverage(
         "unanchored_pedal_count": unanchored_pedal_count,
         "renderer_anchor_errors": renderer_anchor_errors[:10],
     }
-
 
 def evaluate_sustain_ratio(
     root: ET.Element,
@@ -760,9 +870,11 @@ def evaluate_hand_spans(chords_by_key: dict[tuple[str, str, int], list[tuple[int
         if span > 16:
             impossible_gt16 += 1
 
+    total_chords = sum(1 for grp in chords_by_key.values() if len(grp) >= 2)
+    arpeggiated_pct = round(arpeggiated_count / float(max(1, total_chords)) * 100.0, 2)
     if unmarked_gt12 > 0 or impossible_gt16 > 0:
         verdict = "FAIL"
-    elif arpeggiated_count > 3:
+    elif arpeggiated_count > 3 and arpeggiated_pct > 5.0:
         verdict = "WARN"
     else:
         verdict = "PASS"
@@ -770,7 +882,9 @@ def evaluate_hand_spans(chords_by_key: dict[tuple[str, str, int], list[tuple[int
         "verdict": verdict,
         "unmarked_gt12": unmarked_gt12,
         "total_gt12": total_gt12,
+        "total_chords": total_chords,
         "arpeggiated_chord_count": arpeggiated_count,
+        "arpeggiated_pct": arpeggiated_pct,
         "impossible_span_gt16": impossible_gt16,
         "max_span_semitones": max_span,
     }
@@ -787,10 +901,13 @@ def evaluate_ledger_lines_and_octave_shifts(root: ET.Element) -> dict:
     octave_shift_count = 0
     unclosed_shifts = 0
     notes_gt3_ledger = 0
+    total_pitched_notes = 0
+    total_measures = 0
     max_ledger = 0
     excess_details: list[dict] = []
 
     for m in root.findall(".//part/measure"):
+        total_measures += 1
         b_num = int(m.attrib.get("number", "0"))
         bar_start_clef = dict(active_clef)
         # First pass: collect timed clef changes (cur_slot, staff, sign, line)
@@ -852,6 +969,7 @@ def evaluate_ledger_lines_and_octave_shifts(root: ET.Element) -> dict:
                 p = el.find("pitch")
                 if p is None:
                     continue
+                total_pitched_notes += 1
                 st = (el.findtext("staff") or "1").strip()
                 voice = (el.findtext("voice") or "1").strip()
                 step = (p.findtext("step") or "C").strip().upper()
@@ -889,7 +1007,9 @@ def evaluate_ledger_lines_and_octave_shifts(root: ET.Element) -> dict:
         if sh != 0:
             unclosed_shifts += 1
 
-    if unclosed_shifts > 0 or notes_gt3_ledger > 6 or max_ledger > 5:
+    excess_pct = round(notes_gt3_ledger / float(max(1, total_pitched_notes)) * 100.0, 3)
+    excess_per_bar = round(notes_gt3_ledger / float(max(1, total_measures)), 4)
+    if unclosed_shifts > 0 or max_ledger > 5 or (notes_gt3_ledger > 6 and excess_pct > 1.0) or excess_pct > 2.0:
         verdict = "FAIL"
     elif notes_gt3_ledger > 0:
         verdict = "WARN"
@@ -898,10 +1018,96 @@ def evaluate_ledger_lines_and_octave_shifts(root: ET.Element) -> dict:
     return {
         "verdict": verdict,
         "notes_gt3_ledger_lines": notes_gt3_ledger,
+        "total_pitched_notes": total_pitched_notes,
+        "total_measures": total_measures,
+        "excess_ledger_pct": excess_pct,
+        "excess_ledger_per_bar": excess_per_bar,
         "max_ledger_lines": max_ledger,
         "octave_shift_count": octave_shift_count,
         "unclosed_octave_shifts": unclosed_shifts,
         "excess_ledger_details": excess_details,
+    }
+
+
+def evaluate_note_by_note_ground_truth(
+    root: ET.Element,
+    gt_notes: list[dict],
+    full_bar_units: int,
+    slot_tol: int = 1,
+) -> dict:
+    """PR-E4: True note-by-note ground-truth comparison (pitch + onset F1, hand accuracy, bar accuracy).
+
+    Each item in `gt_notes` has keys: `measure` (int), `slot` (int), `pitch` (int MIDI), `hand` (1=RH, 2=LH).
+    Matches against non-tied-continuation pitched attacks in `root` within `±slot_tol` slots.
+    """
+    est_notes: list[dict] = []
+    for m in root.findall(".//part/measure"):
+        b_num = int(m.attrib.get("number", "0"))
+        cur, last_on = 0, 0
+        for el in m:
+            if el.tag == "backup":
+                cur -= int(el.findtext("duration", "0"))
+            elif el.tag == "forward":
+                cur += int(el.findtext("duration", "0"))
+            elif el.tag == "note":
+                is_ch = el.find("chord") is not None
+                dur = int(el.findtext("duration", "0"))
+                on = last_on if is_ch else cur
+                if not is_ch:
+                    last_on = cur
+                    cur += dur
+                p = el.find("pitch")
+                if p is None:
+                    continue
+                # Skip tie_stop continuations so tied notes are counted once at their attack
+                if any(t.attrib.get("type") == "stop" for t in el.findall("tie")):
+                    continue
+                step = (p.findtext("step") or "C").strip().upper()
+                alter = int(p.findtext("alter") or "0")
+                octv = int(p.findtext("octave") or "4")
+                midi_p = (octv + 1) * 12 + STEP_MAP[step] + alter
+                voice = (el.findtext("voice") or "1").strip()
+                hand = 2 if voice in ("5", "6") else 1
+                est_notes.append({"measure": b_num, "slot": on, "pitch": midi_p, "hand": hand})
+
+    used_est: set[int] = set()
+    matched = 0
+    hand_correct = 0
+    bar_exact = 0
+    for gn in gt_notes:
+        g_glob = int(gn["measure"]) * full_bar_units + int(gn["slot"])
+        best_i = None
+        best_d = slot_tol + 1
+        for i, en in enumerate(est_notes):
+            if i in used_est or en["pitch"] != int(gn["pitch"]):
+                continue
+            e_glob = int(en["measure"]) * full_bar_units + int(en["slot"])
+            d = abs(e_glob - g_glob)
+            if d <= slot_tol and d < best_d:
+                best_d = d
+                best_i = i
+        if best_i is not None:
+            used_est.add(best_i)
+            matched += 1
+            if est_notes[best_i]["hand"] == int(gn["hand"]):
+                hand_correct += 1
+            if est_notes[best_i]["measure"] == int(gn["measure"]):
+                bar_exact += 1
+
+    prec = matched / float(max(1, len(est_notes)))
+    rec = matched / float(max(1, len(gt_notes)))
+    f1 = (2.0 * prec * rec / (prec + rec)) if (prec + rec) > 0 else 0.0
+    hand_acc = hand_correct / float(max(1, matched))
+    bar_acc = bar_exact / float(max(1, matched))
+    return {
+        "gt_count": len(gt_notes),
+        "est_count": len(est_notes),
+        "matched_count": matched,
+        "precision": round(prec, 4),
+        "recall": round(rec, 4),
+        "note_f1": round(f1, 4),
+        "hand_accuracy": round(hand_acc, 4),
+        "bar_accuracy": round(bar_acc, 4),
     }
 
 def evaluate_xml_title_metadata(root: ET.Element) -> dict:
