@@ -2022,3 +2022,204 @@ def test_prb_pedal_marks_preserved_in_empty_lh_bars_and_valid_xml_sequence(tmp_p
             assert is_down, f"Orphan stop without prior start: {seq}"
             is_down = False
     assert not is_down, f"Unclosed pedal at end of piece: {seq}"
+
+
+def test_pre2_sustain_ratio_catches_truncated_bass_and_passes_sustained() -> None:
+    """PR-E2: evaluate_sustain_ratio fails truncated pedaled bass (<0.6) and passes full-bar sustained bass (>=0.8)."""
+    import xml.etree.ElementTree as ET
+    eg = _load_script("eval_gate_runner.py")
+
+    def make_xml(bass_dur: int) -> ET.Element:
+        rest_dur = 16 - bass_dur
+        rest_el = f"<note><rest/><duration>{rest_dur}</duration><voice>5</voice><staff>2</staff></note>" if rest_dur > 0 else ""
+        return ET.fromstring(f"""<score-partwise version="4.0"><part id="P1">
+          <measure number="1">
+            <attributes><divisions>4</divisions><time><beats>4</beats><beat-type>4</beat-type></time></attributes>
+            <note><pitch><step>C</step><octave>5</octave></pitch><duration>16</duration><voice>1</voice><staff>1</staff></note>
+            <backup><duration>16</duration></backup>
+            <note><pitch><step>C</step><octave>3</octave></pitch><duration>{bass_dur}</duration><voice>5</voice><staff>2</staff></note>
+            {rest_el}
+          </measure>
+        </part></score-partwise>""")
+
+    pedal_spans = [(0, 16)]
+    res_bad = eg.evaluate_sustain_ratio(make_xml(2), pedal_spans, full_bar_units=16, divisions=4, max_sustain_beats=4.0)
+    assert res_bad["verdict"] == "FAIL" and res_bad["sustain_ratio"] < 0.25
+
+    res_ok = eg.evaluate_sustain_ratio(make_xml(16), pedal_spans, full_bar_units=16, divisions=4, max_sustain_beats=4.0)
+    assert res_ok["verdict"] == "PASS" and res_ok["sustain_ratio"] >= 0.99
+
+
+def test_pre2_xml_pedal_coverage_and_sequence_validation() -> None:
+    """PR-E2: evaluate_xml_pedal_coverage measures coverage directly on MusicXML and catches invalid sequences."""
+    import xml.etree.ElementTree as ET
+    eg = _load_script("eval_gate_runner.py")
+
+    # 1) Valid XML with start -> stop covering full bar -> PASS
+    xml_ok = ET.fromstring("""<score-partwise version="4.0"><part id="P1">
+      <measure number="1">
+        <attributes><divisions>4</divisions><time><beats>4</beats><beat-type>4</beat-type></time></attributes>
+        <direction placement="below"><direction-type><pedal type="start" line="yes"/></direction-type><staff>2</staff></direction>
+        <note><pitch><step>C</step><octave>3</octave></pitch><duration>15</duration><voice>5</voice><staff>2</staff></note>
+        <direction placement="below"><direction-type><pedal type="stop" line="yes"/></direction-type><staff>2</staff></direction>
+        <note><rest/><duration>1</duration><voice>5</voice><staff>2</staff></note>
+      </measure>
+    </part></score-partwise>""")
+    r_ok = eg.evaluate_xml_pedal_coverage(xml_ok, [(0, 16)], full_bar_units=16)
+    assert r_ok["verdict"] == "PASS" and r_ok["valid_sequence"] is True and r_ok["xml_cc64_coverage_ratio"] >= 0.95
+
+    # 2) Invalid XML starting with orphan 'change' (no 'start') -> FAIL
+    xml_bad = ET.fromstring("""<score-partwise version="4.0"><part id="P1">
+      <measure number="1">
+        <attributes><divisions>4</divisions><time><beats>4</beats><beat-type>4</beat-type></time></attributes>
+        <direction placement="below"><direction-type><pedal type="change" line="yes"/></direction-type><staff>2</staff></direction>
+        <note><pitch><step>C</step><octave>3</octave></pitch><duration>16</duration><voice>5</voice><staff>2</staff></note>
+      </measure>
+    </part></score-partwise>""")
+    r_bad = eg.evaluate_xml_pedal_coverage(xml_bad, [(0, 16)], full_bar_units=16)
+    assert r_bad["verdict"] == "FAIL" and r_bad["valid_sequence"] is False and len(r_bad["sequence_errors"]) >= 1
+
+    # 3) Missing pedal marks when CC64 is heavily used -> FAIL
+    xml_none = ET.fromstring("""<score-partwise version="4.0"><part id="P1">
+      <measure number="1">
+        <note><pitch><step>C</step><octave>3</octave></pitch><duration>16</duration><voice>5</voice><staff>2</staff></note>
+      </measure>
+    </part></score-partwise>""")
+    r_none = eg.evaluate_xml_pedal_coverage(xml_none, [(0, 16)], full_bar_units=16)
+    assert r_none["verdict"] == "FAIL" and r_none["xml_cc64_coverage_ratio"] == 0.0
+
+
+def test_pre2_hand_spans_counts_arpeggiated_and_impossible_chords() -> None:
+    """PR-E2: evaluate_hand_spans catches impossible >16st chords even when marked <arpeggiate/>."""
+    eg = _load_script("eval_gate_runner.py")
+
+    # 24-semitone LH chord WITH arpeggiate=True must still FAIL as impossible_span_gt16!
+    chords_imp = {(13, "2", "5", 0): [(36, True), (60, True)]}
+    r_imp = eg.evaluate_hand_spans(chords_imp)
+    assert r_imp["verdict"] == "FAIL"
+    assert r_imp["unmarked_gt12"] == 0
+    assert r_imp["total_gt12"] == 1
+    assert r_imp["impossible_span_gt16"] == 1
+    assert r_imp["max_span_semitones"] == 24
+
+    # Normal 10-semitone chord -> PASS
+    chords_ok = {(1, "2", "5", 0): [(48, False), (58, False)]}
+    r_ok = eg.evaluate_hand_spans(chords_ok)
+    assert r_ok["verdict"] == "PASS" and r_ok["max_span_semitones"] == 10
+
+
+def test_pre2_ledger_lines_octave_shifts_per_hand_rests_and_title() -> None:
+    """PR-E2: verify >3 ledger line detection with/without 8va, per-hand rests, and work-title check."""
+    import xml.etree.ElementTree as ET
+    eg = _load_script("eval_gate_runner.py")
+
+    # 1) G6 (4 ledger lines above treble) without 8va -> WARN; 6 notes -> FAIL; WITH 8va -> PASS
+    xml_no_8va = ET.fromstring("""<score-partwise version="4.0"><part id="P1"><measure number="1">
+      <attributes><clef number="1"><sign>G</sign><line>2</line></clef><clef number="2"><sign>F</sign><line>4</line></clef></attributes>
+      <note><pitch><step>G</step><octave>6</octave></pitch><duration>4</duration><staff>1</staff></note>
+      <note><rest/><duration>4</duration><staff>1</staff></note>
+      <note><rest/><duration>8</duration><staff>2</staff></note>
+      <note print-object="no"><rest/><duration>8</duration><staff>2</staff></note>
+    </measure></part></score-partwise>""")
+    led_no = eg.evaluate_ledger_lines_and_octave_shifts(xml_no_8va)
+    assert led_no["notes_gt3_ledger_lines"] == 1 and led_no["max_ledger_lines"] == 4 and led_no["verdict"] == "WARN"
+    rm = eg.evaluate_per_hand_rests(xml_no_8va)
+    assert rm["rh_visible_rests"] == 1 and rm["lh_visible_rests"] == 1 and rm["visible_rests"] == 2
+
+    xml_with_8va = ET.fromstring("""<score-partwise version="4.0">
+      <work><work-title>Lake by Forestbay</work-title></work>
+      <part id="P1"><measure number="1">
+        <attributes><clef number="1"><sign>G</sign><line>2</line></clef></attributes>
+        <direction><direction-type><octave-shift type="down" size="8"/></direction-type><staff>1</staff></direction>
+        <note><pitch><step>G</step><octave>6</octave></pitch><duration>4</duration><staff>1</staff></note>
+        <direction><direction-type><octave-shift type="stop" size="8"/></direction-type><staff>1</staff></direction>
+      </measure></part></score-partwise>""")
+    led_ok = eg.evaluate_ledger_lines_and_octave_shifts(xml_with_8va)
+    assert led_ok["notes_gt3_ledger_lines"] == 0 and led_ok["octave_shift_count"] == 1 and led_ok["verdict"] == "PASS"
+
+    # Title checks: real work-title -> PASS; placeholder -> FAIL
+    t_ok = eg.evaluate_xml_title_metadata(xml_with_8va)
+    assert t_ok["verdict"] == "PASS" and t_ok["title_text"] == "Lake by Forestbay"
+    t_bad = eg.evaluate_xml_title_metadata(xml_no_8va)
+    assert t_bad["verdict"] == "FAIL" and t_bad["is_placeholder_title"] is True
+
+
+def test_pre2_lake_real_midi_end_to_end_stage1_stage3_and_eval_checks(tmp_path: Path, monkeypatch) -> None:
+    """PR-E2: End-to-end test using REAL Lake score_raw.mid (1022 notes, 196 CC64) + lake_beats.json through Stage 3 & Eval."""
+    import base64
+    import xml.etree.ElementTree as ET
+    s1 = _load_script("stage1_tempo_and_transcribe.py")
+    tm = _load_script("tempo_map.py")
+    te = _load_script("transcription_engines.py")
+    s3 = _load_script("stage3_engrave_study_score.py")
+    eg = _load_script("eval_gate_runner.py")
+
+    fix_dir = Path(__file__).resolve().parent / "fixtures"
+    beats_data = json.loads((fix_dir / "lake_beats.json").read_text(encoding="utf-8"))
+    raw_mid_path = tmp_path / "lake_score_raw.mid"
+    raw_mid_path.write_bytes(base64.b64decode((fix_dir / "lake_score_raw.mid.b64").read_text(encoding="utf-8")))
+
+    # Stage 1: clean beats + BarMap + quantize real notes & CC64
+    raw_beats = np.asarray(beats_data["raw_beats"], dtype=np.float64)
+    times = np.arange(0.0, float(beats_data["duration_sec"]), 0.01)
+    flux = np.full_like(times, 0.15)
+    for t_real in beats_data["expected"]["preserved_real_onsets"]:
+        flux[np.abs(times - float(t_real)) < 0.03] = 0.95
+    cleaned, _ = s1.clean_beat_sequence(raw_beats, times=times, full_flux=flux, return_details=True)
+    bar_map = tm.build_bar_map(
+        beats=cleaned, bpm=float(beats_data["beat_this_bpm"]), beats_per_bar=4, beat_type=4,
+        first_downbeat=0.96, first_note_sec=float(beats_data["first_note_sec"]),
+        dur_s=float(beats_data["duration_sec"]), mode="tempo-map", grid=4,
+    )
+    tmap = tm._tempo_map_from_bar_map(bar_map, float(beats_data["beat_this_bpm"]), 4, 4, 0.96)
+    perf_notes = te.read_midi_note_events_sec(raw_mid_path, pad_sec=0.0)
+    cc64_evs = te.read_midi_cc64_events_sec(raw_mid_path, pad_sec=0.0)
+    assert len(perf_notes) > 900 and len(cc64_evs) > 150
+
+    q_mid = tmp_path / "lake_score.mid"
+    q_res = te.quantize_performance_midi(perf_notes, tmap, grid=4, beats_per_bar=4, beat_type=4, out_mid=q_mid, cc64_events=cc64_evs)
+    assert q_res["has_pickup"] is True and q_res["cc64_count"] == len(cc64_evs)
+
+    # Minimal silent WAV for Stage 3 RMS loader
+    sr = 4000
+    wav_path = tmp_path / "lake_silence.wav"
+    sf.write(str(wav_path), np.zeros((int(sr * 225), 2), dtype=np.float32), sr, subtype="PCM_16")
+    out_xml = tmp_path / "lake_study.musicxml"
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "stage3_engrave_study_score.py",
+            "--midi", str(q_mid),
+            "--audio", str(wav_path),
+            "--title", "Lake by Forestbay",
+            "--bpm", str(beats_data["beat_this_bpm"]),
+            "--beats-per-bar", "4",
+            "--beat-type", "4",
+            "--grid", "4",
+            "--first-downbeat", "0.96",
+            "--key-fifths", "-2",
+            "--style-profile", "pop_ballad",
+            "--out-xml", str(out_xml),
+        ],
+    )
+    s3.main()
+
+    root = ET.parse(str(out_xml)).getroot()
+    ped_slots = s3.load_pedal_spans_slots(q_mid, divisions=4, bar1_slot=16)
+
+    # 1. XML pedal sequence strictly valid & high coverage directly on XML
+    ped_eval = eg.evaluate_xml_pedal_coverage(root, ped_slots, full_bar_units=16, pedal_style="legato_harmonic")
+    assert ped_eval["valid_sequence"] is True, f"Invalid Lake XML pedal sequence: {ped_eval['sequence_errors']}"
+    assert ped_eval["xml_cc64_coverage_ratio"] >= 0.80, f"Low XML pedal coverage: {ped_eval}"
+    assert ped_eval["verdict"] == "PASS"
+
+    # 2. Per-hand rests: LH <= 1.0/bar
+    rests = eg.evaluate_per_hand_rests(root)
+    assert rests["lh_rests_per_bar"] <= 1.0, f"LH rests/bar too high: {rests}"
+
+    # 3. Sustain ratio >= 0.80 on real Lake bass/inner notes
+    sus_eval = eg.evaluate_sustain_ratio(root, ped_slots, full_bar_units=16, divisions=4, max_sustain_beats=4.0)
+    assert sus_eval["sustain_ratio"] >= 0.80, f"Lake sustain ratio too low: {sus_eval}"
+    assert sus_eval["verdict"] == "PASS"
