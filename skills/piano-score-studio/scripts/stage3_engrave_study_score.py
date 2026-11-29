@@ -474,16 +474,19 @@ def plan_bar_pedal_directions(
     if pedal_style == "dry_articulated" or not pedal_spans_slots:
         return {}, {"cc64_coverage_ratio": 0.0, "pedal_event_count": 0}
 
+    min_slot = pickup_start if start_bar == 0 else bar1_slot
     total_end = bar1_slot + max_bar * bar_slots
     beat_step = max(1, int(beat_slots))
 
     def snap_beat(sl: int) -> int:
-        return max(0, min(total_end, int(round(sl / float(beat_step))) * beat_step))
+        return max(min_slot, min(total_end, int(round(sl / float(beat_step))) * beat_step))
 
     # 1. Quantize spans to beat boundaries and discard sub-beat flickers
     q_spans: list[list[int]] = []
     for s_sl, e_sl in pedal_spans_slots:
-        qs = snap_beat(s_sl)
+        if e_sl <= min_slot:
+            continue
+        qs = snap_beat(max(min_slot, s_sl))
         qe = snap_beat(e_sl)
         if qe <= qs:
             qe = min(total_end, qs + beat_step)
@@ -1244,23 +1247,8 @@ def main() -> None:
                 atoms: list[RenderedAtom],
                 voice: int,
                 stem: str | None,
-                pedal_evs: list[tuple[int, str]] | None = None,
             ) -> None:
-                ped_idx = 0
-                ped_list = pedal_evs or []
-
-                def _emit_pedals_up_to(target_slot: int) -> None:
-                    nonlocal ped_idx
-                    while ped_idx < len(ped_list) and ped_list[ped_idx][0] <= target_slot:
-                        _, ptype = ped_list[ped_idx]
-                        dp = ET.SubElement(m_el, "direction", placement="below")
-                        dt = ET.SubElement(dp, "direction-type")
-                        ET.SubElement(dt, "pedal", type=ptype, line="yes")
-                        ET.SubElement(dp, "staff").text = str(staff)
-                        ped_idx += 1
-
                 for at in atoms:
-                    _emit_pedals_up_to(at.slot)
                     if at.is_rest:
                         n = ET.SubElement(m_el, "note")
                         if not at.print_object:
@@ -1329,18 +1317,8 @@ def main() -> None:
                                 if tup_stop:
                                     ET.SubElement(nts, "tuplet", type="stop")
 
-            staff_pedals = bar_pedal_events.get(b, []) if staff == 2 else []
             v1_atoms = build_voice_atoms(v1, bar_len, v2, divisions, beat_slots, beam_group_slots)
-            write_atoms(v1_atoms, v_id1, "up" if v2 else None, pedal_evs=staff_pedals)
-            if staff == 2 and staff_pedals:
-                # Flush any trailing pedal stop at bar end
-                last_sl = v1_atoms[-1].slot if v1_atoms else -1
-                for p_sl, ptype in staff_pedals:
-                    if p_sl > last_sl:
-                        dp = ET.SubElement(m_el, "direction", placement="below")
-                        dt = ET.SubElement(dp, "direction-type")
-                        ET.SubElement(dt, "pedal", type=ptype, line="yes")
-                        ET.SubElement(dp, "staff").text = "2"
+            write_atoms(v1_atoms, v_id1, "up" if v2 else None)
             if v2:
                 ET.SubElement(ET.SubElement(m_el, "backup"), "duration").text = str(bar_len)
                 write_atoms(build_voice_atoms(v2, bar_len, v1, divisions, beat_slots, beam_group_slots), v_id2, "down")
@@ -1348,6 +1326,23 @@ def main() -> None:
         emit_staff(rh_v1, rh_v2, 1, 1, 2)
         ET.SubElement(ET.SubElement(m_el, "backup"), "duration").text = str(bar_len)
         emit_staff(lh_v1, lh_v2, 2, 5, 6)
+
+        # Emit beat-aligned <pedal> directions independently via <backup>/<forward> so empty LH bars never drop marks
+        bar_peds = bar_pedal_events.get(b, [])
+        if bar_peds:
+            ET.SubElement(ET.SubElement(m_el, "backup"), "duration").text = str(bar_len)
+            ped_cursor = 0
+            for p_sl, ptype in sorted(bar_peds, key=lambda x: x[0]):
+                target = max(0, min(bar_len, int(p_sl)))
+                if target > ped_cursor:
+                    ET.SubElement(ET.SubElement(m_el, "forward"), "duration").text = str(target - ped_cursor)
+                    ped_cursor = target
+                dp = ET.SubElement(m_el, "direction", placement="below")
+                dt = ET.SubElement(dp, "direction-type")
+                ET.SubElement(dt, "pedal", type=ptype, line="yes")
+                ET.SubElement(dp, "staff").text = "2"
+            if ped_cursor < bar_len:
+                ET.SubElement(ET.SubElement(m_el, "forward"), "duration").text = str(bar_len - ped_cursor)
 
         if b == max_bar:
             ET.SubElement(ET.SubElement(m_el, "barline", location="right"), "bar-style").text = "light-heavy"

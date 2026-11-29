@@ -1922,3 +1922,103 @@ def test_prb_lake_fixture_end_to_end_stage1_stage3_and_pedal_coverage(tmp_path: 
         pickup_start=pickup_start, beat_slots=beat_slots,
     )
     assert pstats["cc64_coverage_ratio"] >= 0.80
+
+
+def test_prb_pedal_marks_preserved_in_empty_lh_bars_and_valid_xml_sequence(tmp_path: Path, monkeypatch) -> None:
+    """PR-B fix: <pedal> marks must not be dropped when LH has whole-measure rests (including Bar 0 and final bar),
+    and the full MusicXML pedal sequence must strictly follow start -> change* -> stop."""
+    import xml.etree.ElementTree as ET
+    s3 = _load_script("stage3_engrave_study_score.py")
+
+    # 4/4 @ 60 BPM, grid=4 (tpb=480, 1 beat=480 ticks, 1 bar=1920 ticks).
+    # Bar 0 (pickup, Beat 4): RH-only C5 (72), LH empty, CC64 starts at Beat 4 (tick 1440)
+    # Bar 1 (ticks 1920..3840): RH E5 + LH C3, CC64 changes at Bar 1 beat 1 (tick 1920)
+    # Bar 2 (ticks 3840..5760): RH-only G5 (LH empty!), CC64 changes at Bar 2 beat 1 (tick 3840)
+    # Bar 3 (ticks 5760..7680): RH-only C6 (LH empty!), CC64 stops at end of Bar 3 (tick 7560)
+    mid = mido.MidiFile(ticks_per_beat=480)
+    tr = mido.MidiTrack()
+    tr.append(mido.MetaMessage("set_tempo", tempo=1_000_000, time=0))
+    evs = [
+        (1440, 1, 64, 127),   # Bar 0 Beat 4: pedal start (LH is empty!)
+        (1440, 2, 72, 75),    # Bar 0 Beat 4: RH C5
+        (1920, 0, 72, 0),
+        (1920, 1, 64, 0),     # Bar 1 Beat 1: pedal change
+        (1920, 1, 64, 127),
+        (1920, 2, 48, 70),    # Bar 1 Beat 1: LH C3
+        (1920, 2, 76, 80),    # Bar 1 Beat 1: RH E5
+        (2880, 0, 48, 0),
+        (2880, 0, 76, 0),
+        (3840, 1, 64, 0),     # Bar 2 Beat 1: pedal change (LH is empty!)
+        (3840, 1, 64, 127),
+        (3840, 2, 79, 78),    # Bar 2 Beat 1: RH G5
+        (4800, 0, 79, 0),
+        (5760, 2, 84, 80),    # Bar 3 Beat 1: RH C6 (LH is empty!)
+        (6720, 0, 84, 0),
+        (7560, 1, 64, 0),     # Bar 3 end: pedal stop (LH is empty!)
+    ]
+    cur_tk = 0
+    for tk, kind, p1, p2 in evs:
+        dt = max(0, tk - cur_tk)
+        cur_tk = tk
+        if kind == 1:
+            tr.append(mido.Message("control_change", channel=0, control=p1, value=p2, time=dt))
+        elif kind == 2:
+            tr.append(mido.Message("note_on", channel=0, note=p1, velocity=p2, time=dt))
+        else:
+            tr.append(mido.Message("note_off", channel=0, note=p1, velocity=0, time=dt))
+    tr.append(mido.MetaMessage("end_of_track", time=0))
+    mid.tracks.append(tr)
+    mid_path = tmp_path / "empty_lh_pedals.mid"
+    mid.save(str(mid_path))
+
+    # Minimal silent WAV for Stage 3 RMS loader
+    sr = 8000
+    wav_path = tmp_path / "silence.wav"
+    sf.write(str(wav_path), np.zeros((sr * 18, 2), dtype=np.float32), sr, subtype="PCM_16")
+    out_xml = tmp_path / "out.musicxml"
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "stage3_engrave_study_score.py",
+            "--midi", str(mid_path),
+            "--audio", str(wav_path),
+            "--bpm", "60",
+            "--beats-per-bar", "4",
+            "--beat-type", "4",
+            "--grid", "4",
+            "--first-downbeat", "4.0",
+            "--out-xml", str(out_xml),
+        ],
+    )
+    s3.main()
+
+    root = ET.parse(str(out_xml)).getroot()
+    pedals_by_bar: dict[int, list[str]] = {}
+    seq: list[str] = []
+    for m_el in root.findall(".//measure"):
+        b_num = int(m_el.attrib["number"])
+        for ped in m_el.findall(".//direction/direction-type/pedal"):
+            ptype = ped.attrib["type"]
+            pedals_by_bar.setdefault(b_num, []).append(ptype)
+            seq.append(ptype)
+
+    # Empty LH bars (Bar 0, Bar 2, Bar 3) must NOT drop their pedal marks!
+    assert "start" in pedals_by_bar.get(0, []), f"Bar 0 start dropped: {pedals_by_bar}"
+    assert "change" in pedals_by_bar.get(2, []), f"Bar 2 change dropped: {pedals_by_bar}"
+    assert "stop" in pedals_by_bar.get(3, []), f"Bar 3 stop dropped: {pedals_by_bar}"
+    assert seq == ["start", "change", "change", "stop"], f"Unexpected pedal sequence: {seq}"
+
+    # Verify strict start -> change* -> stop state machine across the entire piece
+    is_down = False
+    for ptype in seq:
+        if ptype == "start":
+            assert not is_down, f"Nested start while pedal already down: {seq}"
+            is_down = True
+        elif ptype == "change":
+            assert is_down, f"Orphan change without prior start: {seq}"
+        elif ptype == "stop":
+            assert is_down, f"Orphan stop without prior start: {seq}"
+            is_down = False
+    assert not is_down, f"Unclosed pedal at end of piece: {seq}"
