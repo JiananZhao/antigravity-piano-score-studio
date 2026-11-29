@@ -26,7 +26,9 @@ if str(Path(__file__).resolve().parent) not in sys.path:
 from stage0_audio_triage import detect_first_note_sec
 from tempo_map import TempoMap, _tempo_map_from_bar_map, build_bar_map
 from transcription_engines import (
+    extract_pedal_spans_from_cc64,
     quantize_performance_midi,
+    read_midi_cc64_events_sec,
     resolve_transcription_engine,
     run_transkun_transcribe,
 )
@@ -1527,6 +1529,10 @@ def main() -> None:
                 grid_override=args.grid,
                 tempo_map=tmap_s1,
             )
+            cc64_events = read_midi_cc64_events_sec(raw_mid_path, pad_sec=0.0) if raw_mid_path.is_file() else []
+            pedal_spans_obj = extract_pedal_spans_from_cc64(cc64_events, tmap_s1, dur_s=dur_s)
+            pedal_spans_path = out_dir / "pedal_spans.json"
+            pedal_spans_path.write_text(json.dumps(pedal_spans_obj, ensure_ascii=False, indent=2), encoding="utf-8")
             q_res = quantize_performance_midi(
                 note_events=tk_notes,
                 tempo_map=tmap_s1,
@@ -1535,9 +1541,13 @@ def main() -> None:
                 beat_type=sel_btype,
                 out_mid=quant_mid_path,
                 trim_leading_bars=True,
+                cc64_events=cc64_events,
             )
             report["calibration"]["has_pickup"] = bool(q_res["has_pickup"])
             report["calibration"]["bar1_offset_quarters"] = float(q_res.get("bar1_offset_quarters", 0.0))
+            report["calibration"]["cc64_down_ratio"] = float(pedal_spans_obj["cc64_down_ratio"])
+            report["calibration"]["pedal_span_count"] = int(pedal_spans_obj["span_count"])
+            report["outputs"]["pedal_spans_json"] = str(pedal_spans_path)
             tr_out = {
                 "note_onset_count": int(len(note_onsets)),
                 "grid_refined": grid_refined,
