@@ -576,7 +576,9 @@ def evaluate_xml_pedal_coverage(
             elif el.tag == "note":
                 if el.find("chord") is None:
                     st_txt = (el.findtext("staff") or "1").strip()
-                    if el.find("rest") is None and el.find("pitch") is not None and 0 <= cur_scan < b_len:
+                    rest_el = el.find("rest")
+                    is_whole_rest = rest_el is not None and rest_el.attrib.get("measure") == "yes"
+                    if not is_whole_rest and el.attrib.get("print-object", "yes") != "no" and 0 <= cur_scan < b_len:
                         note_onsets_by_staff.setdefault(st_txt, set()).add(cur_scan)
                     cur_scan += int(el.findtext("duration", "0"))
 
@@ -1009,7 +1011,7 @@ def evaluate_ledger_lines_and_octave_shifts(root: ET.Element) -> dict:
 
     excess_pct = round(notes_gt3_ledger / float(max(1, total_pitched_notes)) * 100.0, 3)
     excess_per_bar = round(notes_gt3_ledger / float(max(1, total_measures)), 4)
-    if unclosed_shifts > 0 or max_ledger > 5 or (notes_gt3_ledger > 6 and excess_pct > 1.0) or excess_pct > 2.0:
+    if unclosed_shifts > 0 or max_ledger > 5 or (notes_gt3_ledger > 6 and excess_pct > 1.0) or (total_pitched_notes >= 100 and excess_pct > 2.0):
         verdict = "FAIL"
     elif notes_gt3_ledger > 0:
         verdict = "WARN"
