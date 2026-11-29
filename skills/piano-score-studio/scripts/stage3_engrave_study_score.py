@@ -435,11 +435,22 @@ def plan_staff_clefs(
                 if ev.slot < be and ev_end > bs:
                     for seg in ev.segs:
                         sounding.append(seg.pitch)
-                # Forbid clef switch if any note in any voice is sustaining across this beat boundary
+                # Forbid clef switch if any sustaining note crossing this beat boundary would need
+                # >1 ledger line in either clef (allows textbook tie-across-clef only in the shared A3..D4 zone)
                 if ev.slot < bs < ev_end:
-                    blocked = True
+                    if any(
+                        count_ledger_lines(seg.pitch, pc_table, "F")[1] > 1
+                        or count_ledger_lines(seg.pitch, pc_table, "G")[1] > 1
+                        for seg in ev.segs
+                    ):
+                        blocked = True
                 elif bs == 0 and ev.slot == 0 and any(seg.tie_stop for seg in ev.segs):
-                    blocked = True
+                    if any(
+                        count_ledger_lines(seg.pitch, pc_table, "F")[1] > 1
+                        or count_ledger_lines(seg.pitch, pc_table, "G")[1] > 1
+                        for seg in ev.segs
+                    ):
+                        blocked = True
             windows.append((b, bs, sounding, blocked))
 
     if not windows:
@@ -451,7 +462,7 @@ def plan_staff_clefs(
         cost = 0.0
         for p in pitches:
             _, abs_l = count_ledger_lines(p, pc_table, clef_sign=clef_sign)
-            cost += float(abs_l) + 3.5 * float(max(0, abs_l - 2))
+            cost += float(abs_l) + 4.5 * float(max(0, abs_l - 2) ** 2)
         if clef_sign != def_clef:
             cost += 0.25
         return cost
@@ -501,7 +512,13 @@ def plan_staff_clefs(
                     if j < len(windows)
                     else (windows[j - 1][0] + 1) * beats_per_bar_f
                 )
-                if (t1 - t0) < min_hold_beats and j < len(seq):
+                def_has_excess = any(
+                    count_ledger_lines(p, pc_table, def_clef)[1] > 3
+                    and count_ledger_lines(p, pc_table, alt_clef)[1] <= 2
+                    for k in range(i, j)
+                    for p in windows[k][2]
+                )
+                if (t1 - t0) < min_hold_beats and j < len(seq) and not def_has_excess:
                     for k in range(i, j):
                         seq[k] = def_clef
                 i = j
@@ -601,6 +618,144 @@ def select_tempo_expression(
     return "Vivace"
 
 
+def plan_cross_staff_dp(
+    items: list[tuple[int, int, int, list[int]]],
+    native_staff: int,
+    rh_clef_map: dict[tuple[int, int], str],
+    lh_clef_map: dict[tuple[int, int], str],
+    bar_slots: int,
+    beat_slots: int,
+    beam_group_slots: int,
+    pc_table: dict[int, tuple[str, int]],
+    opp_onset_map: dict[tuple[int, int], list[int]] | None = None,
+    opp_sounding_by_bar: dict[int, list[tuple[int, int, int]]] | None = None,
+) -> list[int]:
+    """PR-E3: Phrase-level cost-function DP for cross-staff engraving.
+
+    Balances:
+    - Ledger-line cost on native vs opposite staff (strongly penalizing >3 ledger lines)
+    - Opposite-hand collision & register-overlap cost (penalizing same-onset 2nds/unisons and
+      vertical pitch overlap with the other hand on the target staff)
+    - Native-staff preference (prefers native-staff clef switch over cross-staff jumping)
+    - Smooth switching cost (higher inside contiguous beam groups, lower across rests/phrases)
+    """
+    n = len(items)
+    if n == 0:
+        return []
+    other_staff = 1 if native_staff == 2 else 2
+    opp_onsets = opp_onset_map or {}
+    opp_sounding = opp_sounding_by_bar or {}
+
+    def _clef_at_local(cmap: dict[tuple[int, int], str], bar_n: int, sl: int, fallback: str) -> str:
+        bs = (sl // max(1, beat_slots)) * max(1, beat_slots)
+        if (bar_n, bs) in cmap:
+            return cmap[(bar_n, bs)]
+        cands = [s for (bb, s) in cmap if bb == bar_n and s <= sl]
+        return cmap[(bar_n, max(cands))] if cands else cmap.get((bar_n, 0), fallback)
+
+    def _emission_cost(bar_n: int, slot: int, dur: int, pitches: list[int], target_st: int) -> float:
+        c_rh = _clef_at_local(rh_clef_map, bar_n, slot, "G")
+        c_lh = _clef_at_local(lh_clef_map, bar_n, slot, "F")
+        nat_c = c_rh if native_staff == 1 else c_lh
+        oth_c = c_lh if native_staff == 1 else c_rh
+        clef = c_rh if target_st == 1 else c_lh
+
+        signed_leds = [count_ledger_lines(p, pc_table, clef)[0] for p in pitches]
+        abs_leds = [abs(x) for x in signed_leds]
+        max_led = max(abs_leds)
+        excess_sq = sum(max(0, x - 2) ** 2 for x in abs_leds)
+        cost = 1.2 * float(max_led) + 6.0 * float(excess_sq)
+
+        if target_st == other_staff:
+            # Never cross-staff if native staff already switched to the same clef
+            if nat_c == oth_c:
+                return cost + 100.0
+            # Guard against crossing into the wrong direction past 2 ledger lines
+            if other_staff == 1 and clef == "G" and min(signed_leds) < -2:
+                return cost + 100.0
+            if other_staff == 2 and clef == "F" and max(signed_leds) > 2:
+                return cost + 100.0
+            # Native-staff preference bias (only cross when genuinely saving >=3 ledgers)
+            cost += 4.5
+
+            # Opposite-hand same-onset collision penalty (e.g. LH G5 vs RH A5 on same beat)
+            opp_at = opp_onsets.get((bar_n, slot), [])
+            if opp_at:
+                min_dist = min(abs(p - q) for p in pitches for q in opp_at)
+                if min_dist <= 2:
+                    cost += 50.0
+                elif min_dist <= 4:
+                    cost += 20.0
+                elif min_dist <= 7:
+                    cost += 8.0
+
+            # Opposite-hand register overlap / encroachment penalty:
+            # strong penalty when overlapping a simultaneous attack, milder when merely passing under a sustained note
+            lo_p, hi_p = min(pitches), max(pitches)
+            if opp_at:
+                lo_a, hi_a = min(opp_at), max(opp_at)
+                if lo_p <= hi_a and hi_p >= lo_a:
+                    cost += 24.0
+                elif other_staff == 1 and hi_p >= lo_a - 2:
+                    cost += 18.0
+                elif other_staff == 2 and lo_p <= hi_a + 2:
+                    cost += 18.0
+            end_sl = slot + dur
+            opp_snd = [q for (s0, e0, q) in opp_sounding.get(bar_n, []) if s0 < end_sl and e0 > slot]
+            if opp_snd:
+                lo_o, hi_o = min(opp_snd), max(opp_snd)
+                if lo_p <= hi_o and hi_p >= lo_o:
+                    cost += 6.0
+                elif other_staff == 1 and hi_p >= lo_o - 2:
+                    cost += 4.0
+                elif other_staff == 2 and lo_p <= hi_o + 2:
+                    cost += 4.0
+        return cost
+
+    def _transition_cost(i_prev: int, i_cur: int, s_prev: int, s_cur: int) -> float:
+        if s_prev == s_cur:
+            return 0.0
+        b0, sl0, d0, _ = items[i_prev]
+        b1, sl1, _d1, _ = items[i_cur]
+        same_bar = (b0 == b1)
+        if same_bar:
+            same_beam = (sl0 // max(1, beam_group_slots)) == (sl1 // max(1, beam_group_slots))
+            contiguous = (sl1 == sl0 + d0)
+            if same_beam and contiguous:
+                return 5.0
+            gap = sl1 - (sl0 + d0)
+            return 4.5 if gap <= beat_slots else 0.5
+        if b1 == b0 + 1 and (sl0 + d0) >= bar_slots - 1 and sl1 <= beat_slots:
+            return 4.5
+        return 0.5
+
+    states = (native_staff, other_staff)
+    dp: list[dict[int, tuple[float, int]]] = []
+    for i, (b, sl, dur, ps) in enumerate(items):
+        row: dict[int, tuple[float, int]] = {}
+        for st in states:
+            em = _emission_cost(b, sl, dur, ps, st)
+            if i == 0:
+                row[st] = (em, st)
+            else:
+                best_c = float("inf")
+                best_p = native_staff
+                for pst in states:
+                    tot = dp[-1][pst][0] + _transition_cost(i - 1, i, pst, st) + em
+                    if tot < best_c:
+                        best_c = tot
+                        best_p = pst
+                row[st] = (best_c, best_p)
+        dp.append(row)
+
+    cur_st = min(states, key=lambda s: dp[-1][s][0])
+    out = [native_staff] * n
+    for i in range(n - 1, -1, -1):
+        out[i] = cur_st
+        cur_st = dp[i][cur_st][1]
+    return out
+
+
 def plan_grouped_cross_staff(
     atoms: list[RenderedAtom],
     native_staff: int,
@@ -610,86 +765,36 @@ def plan_grouped_cross_staff(
     beat_slots: int,
     beam_group_slots: int,
     pc_table: dict[int, tuple[str, int]],
+    opp_onset_map: dict[tuple[int, int], list[int]] | None = None,
+    opp_sounding_by_bar: dict[int, list[tuple[int, int, int]]] | None = None,
+    bar_slots: int = 16,
 ) -> list[int]:
-    """PR-D: Plan cross-staff display per contiguous beamed/arpeggio group rather than per single note.
-
-    Groups consecutive non-rest atoms within the same beam/beat group (or connected beam run) and
-    decides cross-staff placement jointly for the group when crossing strictly reduces worst-case
-    ledger lines without pushing other notes in the group past 2 ledger lines.
-    """
+    """Single-bar wrapper around `plan_cross_staff_dp` for backward compatibility."""
     n = len(atoms)
     result = [native_staff] * n
-    if n == 0:
-        return result
-
-    def _clef_at_local(cmap: dict[tuple[int, int], str], sl: int, fallback: str) -> str:
-        bs = (sl // max(1, beat_slots)) * max(1, beat_slots)
-        if (bar, bs) in cmap:
-            return cmap[(bar, bs)]
-        cands = [s for (bb, s) in cmap if bb == bar and s <= sl]
-        return cmap[(bar, max(cands))] if cands else cmap.get((bar, 0), fallback)
-
-    # Partition non-rest atoms into contiguous beam/beat groups
-    groups: list[list[int]] = []
-    cur_grp: list[int] = []
+    non_rest_indices: list[int] = []
+    items: list[tuple[int, int, int, list[int]]] = []
     for idx, at in enumerate(atoms):
-        if at.is_rest or not at.pitches:
-            if cur_grp:
-                groups.append(cur_grp)
-                cur_grp = []
-            continue
-        if not cur_grp:
-            cur_grp = [idx]
-        else:
-            prev_at = atoms[cur_grp[-1]]
-            same_beam_grp = (at.slot // max(1, beam_group_slots)) == (prev_at.slot // max(1, beam_group_slots))
-            contiguous = at.slot == (prev_at.slot + prev_at.dur)
-            if same_beam_grp and contiguous:
-                cur_grp.append(idx)
-            else:
-                groups.append(cur_grp)
-                cur_grp = [idx]
-    if cur_grp:
-        groups.append(cur_grp)
-
-    for grp in groups:
-        # Evaluate per-atom desired staff and group-level feasibility
-        desired = []
-        grp_pitches: list[int] = []
-        for idx in grp:
-            at = atoms[idx]
-            ps = [p[0] for p in at.pitches]
-            grp_pitches.extend(ps)
-            c_rh = _clef_at_local(rh_clef_map, at.slot, "G")
-            c_lh = _clef_at_local(lh_clef_map, at.slot, "F")
-            nat_c, oth_c = (c_rh, c_lh) if native_staff == 1 else (c_lh, c_rh)
-            desired.append(resolve_display_staff(ps, native_staff, nat_c, oth_c, pc_table))
-
-        other_staff = 1 if native_staff == 2 else 2
-        n_cross = sum(1 for d in desired if d == other_staff)
-        if n_cross == 0:
-            continue
-        # If >= half the group wants cross-staff and the whole group is readable on other_staff,
-        # move the entire group together to avoid flickering; otherwise keep individual decisions
-        # only for atoms that truly exceed 3 ledger lines on native staff.
-        c_rh0 = _clef_at_local(rh_clef_map, atoms[grp[0]].slot, "G")
-        c_lh0 = _clef_at_local(lh_clef_map, atoms[grp[0]].slot, "F")
-        oth_c0 = c_rh0 if other_staff == 1 else c_lh0
-        nat_c0 = c_lh0 if native_staff == 2 else c_rh0
-        whole_readable = (
-            all(count_ledger_lines(p, pc_table, oth_c0)[1] <= 2 for p in grp_pitches)
-            and max(count_ledger_lines(p, pc_table, oth_c0)[1] for p in grp_pitches)
-            < max(count_ledger_lines(p, pc_table, nat_c0)[1] for p in grp_pitches)
-        )
-        if n_cross * 2 >= len(grp) and whole_readable:
-            for idx in grp:
-                result[idx] = other_staff
-        else:
-            for idx, d in zip(grp, desired):
-                result[idx] = d
-
+        if not at.is_rest and at.pitches:
+            non_rest_indices.append(idx)
+            items.append((bar, at.slot, at.dur, [p[0] for p in at.pitches]))
+    if not items:
+        return result
+    chosen = plan_cross_staff_dp(
+        items=items,
+        native_staff=native_staff,
+        rh_clef_map=rh_clef_map,
+        lh_clef_map=lh_clef_map,
+        bar_slots=bar_slots,
+        beat_slots=beat_slots,
+        beam_group_slots=beam_group_slots,
+        pc_table=pc_table,
+        opp_onset_map=opp_onset_map,
+        opp_sounding_by_bar=opp_sounding_by_bar,
+    )
+    for idx, st in zip(non_rest_indices, chosen):
+        result[idx] = st
     return result
-
 
 def plan_score_octave_shifts(
     timeline: list[tuple[int, int, int, list[int], str, bool]],
@@ -735,8 +840,12 @@ def plan_score_octave_shifts(
 
     for i, (b, v_id, a_idx, pitches, csign, has_v2_conflict) in enumerate(timeline):
         key = (b, v_id, a_idx)
-        # If previous bar had a low V2 conflict on this staff, close before crossing into new bar
-        if active is not None and last_bar is not None and b != last_bar and has_v2_conflict:
+        # Only break a cross-bar 8va/8vb bracket when V2 actually conflicts with the active direction
+        if isinstance(has_v2_conflict, tuple):
+            v2_blocks_active = (has_v2_conflict[0] if active == "down" else has_v2_conflict[1])
+        else:
+            v2_blocks_active = bool(has_v2_conflict)
+        if active is not None and last_bar is not None and b != last_bar and v2_blocks_active:
             if last_key is not None:
                 stops[last_key] = "stop"
             active = None
@@ -1073,6 +1182,104 @@ def plan_bar_pedal_directions(
     ev_cnt = sum(len(v) for v in bar_events.values())
     return bar_events, {"cc64_coverage_ratio": round(cov, 4), "pedal_event_count": ev_cnt}
 
+
+
+def align_pedal_events_to_staff_anchors(
+    bar_pedal_events: dict[int, list[tuple[int, str]]],
+    staff2_onsets_by_bar: dict[int, list[int]],
+    bar_lengths: dict[int, int],
+    start_bar: int,
+    max_bar: int,
+) -> dict[int, list[tuple[int, str, int]]]:
+    """PR-E3: Align `<pedal>` start/change/stop events to real Staff-2 note/rest onsets or barlines
+    while strictly preserving event ordering and interval boundaries.
+
+    Every event `i` is bounded strictly inside `(prev_eff_global, next_event_global)` so a `stop`
+    can NEVER jump past a subsequent `start`/`change` in the same bar. When no real Staff-2 onset
+    exists inside that open interval, the event anchors on the preceding Staff-2 onset with an
+    explicit `<offset>` so both renderers (e.g. Verovio) and sequence validators remain monotonic.
+
+    Returns `aligned[bar] = [(emit_slot, ptype, offset_divs), ...]` in exact chronological order.
+    """
+    bar_starts: dict[int, int] = {}
+    cur_g = 0
+    for b in range(start_bar, max_bar + 1):
+        bar_starts[b] = cur_g
+        cur_g += int(bar_lengths.get(b, 16))
+
+    # Flatten planned events in strict chronological order across the whole score
+    # Tie-break order at same slot: stop < change < start (never invert stop/start)
+    _order_rank = {"stop": 0, "change": 1, "start": 2}
+    flat: list[tuple[int, int, str, int]] = []
+    for b in range(start_bar, max_bar + 1):
+        bar_len = int(bar_lengths.get(b, 16))
+        evs = sorted(bar_pedal_events.get(b, []), key=lambda x: (int(x[0]), _order_rank.get(x[1], 1)))
+        for p_sl, ptype in evs:
+            t_loc = max(0, min(bar_len, int(p_sl)))
+            flat.append((b, t_loc, ptype, bar_starts[b] + t_loc))
+
+    aligned: dict[int, list[tuple[int, str, int]]] = {}
+    last_eff_global = -10**9
+    last_emit_in_bar: dict[int, int] = {}
+
+    for idx, (b, target, ptype, g_target) in enumerate(flat):
+        bar_len = int(bar_lengths.get(b, 16))
+        b_start = bar_starts[b]
+        raw_onsets = sorted(set(int(s) for s in staff2_onsets_by_bar.get(b, []) if 0 <= int(s) < bar_len))
+        all_anchors = sorted(set(raw_onsets) | {0, bar_len})
+
+        # Strict lower bound: strictly after previous event's effective position (for stop/change)
+        # and emit_pos must not move backwards inside the same bar
+        min_emit_loc = last_emit_in_bar.get(b, 0)
+        lo_global = (last_eff_global + 1) if ptype in ("stop", "change") else max(last_eff_global + 1, b_start)
+        lo_local = max(0, lo_global - b_start)
+
+        # Strict upper bound: NEVER cross the next planned pedal event in the same bar
+        nxt = flat[idx + 1] if (idx + 1 < len(flat)) else None
+        if nxt is not None and nxt[0] == b:
+            hi_local = max(lo_local, nxt[1] - 1)
+            allow_barline = False
+        else:
+            hi_local = bar_len
+            allow_barline = True
+
+        valid_anchors = [
+            a for a in (all_anchors if allow_barline else (sorted(set(raw_onsets) | {0})))
+            if lo_local <= a <= hi_local and a >= min_emit_loc
+        ]
+
+        if target in valid_anchors:
+            emit_pos, offset = target, 0
+        elif ptype == "stop":
+            # Prefer earliest real anchor >= target within [lo_local, hi_local]
+            fwd = [a for a in valid_anchors if a >= target]
+            if fwd:
+                emit_pos, offset = fwd[0], 0
+            else:
+                # No real onset strictly between previous event and next event -> anchor on prev onset + <offset>
+                eff_target = max(lo_local, min(hi_local, target))
+                prev_cands = [a for a in (sorted(set(raw_onsets) | {0})) if min_emit_loc <= a <= eff_target]
+                emit_pos = prev_cands[-1] if prev_cands else min_emit_loc
+                offset = eff_target - emit_pos
+                if (b_start + emit_pos + offset) <= last_eff_global:
+                    offset = max(0, (last_eff_global + 1) - (b_start + emit_pos))
+        else:
+            # start / change: prefer nearby real onset (<= 2 slots) strictly inside [lo_local, hi_local]
+            near = [a for a in valid_anchors if a < bar_len and abs(a - target) <= 2]
+            if near:
+                emit_pos = min(near, key=lambda a: (abs(a - target), a))
+                offset = 0
+            else:
+                eff_target = max(lo_local, min(hi_local, target))
+                prev_cands = [a for a in (sorted(set(raw_onsets) | {0})) if min_emit_loc <= a <= eff_target]
+                emit_pos = prev_cands[-1] if prev_cands else min_emit_loc
+                offset = eff_target - emit_pos
+
+        aligned.setdefault(b, []).append((emit_pos, ptype, offset))
+        last_eff_global = b_start + emit_pos + offset
+        last_emit_in_bar[b] = max(min_emit_loc, emit_pos)
+
+    return aligned
 
 def slice_into_bars(
     notes: list[RawNote], pickup_start: int, bar_slots: int
@@ -1705,39 +1912,123 @@ def main() -> None:
         cands = [s for (bb, s) in cmap if bb == bar_n and s <= sl]
         return cmap[(bar_n, max(cands))] if cands else cmap.get((bar_n, 0), fallback)
 
-    # Pre-build all voice atoms across bars so cross-staff & cross-bar 8va/8vb can be planned globally
+    # Pre-build all voice atoms across bars so cross-staff DP, cross-bar 8va/8vb & pedal anchors can be planned globally
     bar_atoms_cache: dict[tuple[int, int], tuple[list[RenderedAtom], list[RenderedAtom]]] = {}
     bar_display_staff: dict[tuple[int, int, int], int] = {}
-    staff1_tl: list[tuple[int, int, int, list[int], str, bool]] = []
-    staff2_tl: list[tuple[int, int, int, list[int], str, bool]] = []
+    bar_lengths_map: dict[int, int] = {}
+    staff2_onsets_by_bar: dict[int, list[int]] = {}
+
+    # Pass 1: Build atoms & collect per-hand onset/sounding maps for opposite-hand collision awareness
+    hand_onsets: dict[int, dict[tuple[int, int], list[int]]] = {1: {}, 2: {}}
+    hand_sounding: dict[int, dict[int, list[tuple[int, int, int]]]] = {1: {}, 2: {}}
+    voice_items: dict[tuple[int, int], list[tuple[int, int, int, list[int]]]] = {
+        (1, 1): [], (1, 2): [], (2, 5): [], (2, 6): [],
+    }
+    voice_item_keys: dict[tuple[int, int], list[tuple[int, int, int]]] = {
+        (1, 1): [], (1, 2): [], (2, 5): [], (2, 6): [],
+    }
 
     for b in range(start_bar, max_bar + 1):
         bar_len_b = (bar_slots - pickup_start) if b == 0 else bar_slots
+        bar_lengths_map[b] = bar_len_b
         for st_native, v1_id, v2_id in ((1, 1, 2), (2, 5, 6)):
             v1_evs, v2_evs = bar_voices[(b, st_native)]
             v1_at = build_voice_atoms(v1_evs, bar_len_b, v2_evs, divisions, beat_slots, beam_group_slots) if v1_evs else []
             v2_at = build_voice_atoms(v2_evs, bar_len_b, v1_evs, divisions, beat_slots, beam_group_slots, hide_all_rests=True) if v2_evs else []
             bar_atoms_cache[(b, st_native)] = (v1_at, v2_at)
-
-            # Check if V2 in this bar has low notes that would conflict with an active 8va on V1
-            has_v2_conflict = bool(v2_at)
             for v_id, atoms_list in ((v1_id, v1_at), (v2_id, v2_at)):
-                disp_list = plan_grouped_cross_staff(
-                    atoms_list, st_native, b, rh_clef_map, lh_clef_map, beat_slots, beam_group_slots, pc_table
-                )
                 for a_idx, at in enumerate(atoms_list):
-                    disp_st = disp_list[a_idx]
-                    bar_display_staff[(b, v_id, a_idx)] = disp_st
+                    bar_display_staff[(b, v_id, a_idx)] = st_native
+                    if not at.is_rest and at.pitches:
+                        ps = [p[0] for p in at.pitches]
+                        hand_onsets[st_native].setdefault((b, at.slot), []).extend(ps)
+                        for p_midi in ps:
+                            hand_sounding[st_native].setdefault(b, []).append((at.slot, at.slot + at.dur, p_midi))
+                        voice_items[(st_native, v_id)].append((b, at.slot, at.dur, ps))
+                        voice_item_keys[(st_native, v_id)].append((b, v_id, a_idx))
+
+    # Pass 2: Phrase-level cost-function DP for cross-staff placement (aware of opposite hand collisions)
+    for st_native, v_id in ((1, 1), (1, 2), (2, 5), (2, 6)):
+        opp_st = 2 if st_native == 1 else 1
+        items_v = voice_items[(st_native, v_id)]
+        if not items_v:
+            continue
+        chosen_st = plan_cross_staff_dp(
+            items=items_v,
+            native_staff=st_native,
+            rh_clef_map=rh_clef_map,
+            lh_clef_map=lh_clef_map,
+            bar_slots=bar_slots,
+            beat_slots=beat_slots,
+            beam_group_slots=beam_group_slots,
+            pc_table=pc_table,
+            opp_onset_map=hand_onsets[opp_st],
+            opp_sounding_by_bar=hand_sounding[opp_st],
+        )
+        for key_bva, disp_st in zip(voice_item_keys[(st_native, v_id)], chosen_st):
+            bar_display_staff[key_bva] = disp_st
+
+    # Pass 3: Collect Staff-2 real onsets for pedal anchoring + precise V2 8va/8vb conflict flags per bar & staff
+    v2_bar_conflicts: dict[tuple[int, int], tuple[bool, bool]] = {}
+    for b in range(start_bar, max_bar + 1):
+        s2_ons: list[int] = []
+        v2_notes_on_staff: dict[int, list[tuple[int, str]]] = {1: [], 2: []}
+        for st_native, v1_id, v2_id in ((1, 1, 2), (2, 5, 6)):
+            v1_at, v2_at = bar_atoms_cache[(b, st_native)]
+            for v_id, atoms_list in ((v1_id, v1_at), (v2_id, v2_at)):
+                for a_idx, at in enumerate(atoms_list):
+                    disp_st = bar_display_staff.get((b, v_id, a_idx), st_native)
+                    if disp_st == 2 and (not at.is_rest or at.print_object):
+                        s2_ons.append(at.slot)
+                    if v_id in (2, 6) and not at.is_rest and at.pitches:
+                        c_rh = _clef_at(rh_clef_map, b, at.slot, "G")
+                        c_lh = _clef_at(lh_clef_map, b, at.slot, "F")
+                        disp_clef = c_rh if disp_st == 1 else c_lh
+                        for p_tup in at.pitches:
+                            v2_notes_on_staff[disp_st].append((p_tup[0], disp_clef))
+        staff2_onsets_by_bar[b] = sorted(set(s2_ons))
+        for dst in (1, 2):
+            v2_8va = any(
+                count_ledger_lines(p, pc_table, "G", octave_shift_diatonic=-7)[1] > 2
+                for p, c in v2_notes_on_staff[dst] if c == "G"
+            )
+            v2_8vb = any(
+                count_ledger_lines(p, pc_table, "F", octave_shift_diatonic=7)[1] > 2
+                for p, c in v2_notes_on_staff[dst] if c == "F"
+            )
+            v2_bar_conflicts[(b, dst)] = (v2_8va, v2_8vb)
+
+    aligned_bar_pedal_events = align_pedal_events_to_staff_anchors(
+        bar_pedal_events=bar_pedal_events,
+        staff2_onsets_by_bar=staff2_onsets_by_bar,
+        bar_lengths=bar_lengths_map,
+        start_bar=start_bar,
+        max_bar=max_bar,
+    )
+
+    staff1_raw: list[tuple[int, int, int, int, list[int], str, tuple[bool, bool]]] = []
+    staff2_raw: list[tuple[int, int, int, int, list[int], str, tuple[bool, bool]]] = []
+    for b in range(start_bar, max_bar + 1):
+        for st_native, v1_id, v2_id in ((1, 1, 2), (2, 5, 6)):
+            v1_at, v2_at = bar_atoms_cache[(b, st_native)]
+            for v_id, atoms_list in ((v1_id, v1_at), (v2_id, v2_at)):
+                for a_idx, at in enumerate(atoms_list):
                     if at.is_rest or not at.pitches:
                         continue
+                    disp_st = bar_display_staff.get((b, v_id, a_idx), st_native)
                     ps = [p[0] for p in at.pitches]
                     c_rh = _clef_at(rh_clef_map, b, at.slot, "G")
                     c_lh = _clef_at(lh_clef_map, b, at.slot, "F")
                     disp_clef = c_rh if disp_st == 1 else c_lh
+                    v2_conf = v2_bar_conflicts.get((b, disp_st), (False, False))
                     if disp_st == 1:
-                        staff1_tl.append((b, v_id, a_idx, ps, disp_clef, has_v2_conflict))
+                        staff1_raw.append((b, at.slot, v_id, a_idx, ps, disp_clef, v2_conf))
                     else:
-                        staff2_tl.append((b, v_id, a_idx, ps, disp_clef, has_v2_conflict))
+                        staff2_raw.append((b, at.slot, v_id, a_idx, ps, disp_clef, v2_conf))
+    staff1_raw.sort(key=lambda x: (x[0], x[1], x[2]))
+    staff2_raw.sort(key=lambda x: (x[0], x[1], x[2]))
+    staff1_tl = [(b, v_id, a_idx, ps, dc, vc) for (b, _sl, v_id, a_idx, ps, dc, vc) in staff1_raw]
+    staff2_tl = [(b, v_id, a_idx, ps, dc, vc) for (b, _sl, v_id, a_idx, ps, dc, vc) in staff2_raw]
 
     s1_oct_starts, s1_oct_stops = plan_score_octave_shifts(staff1_tl, pc_table)
     s2_oct_starts, s2_oct_stops = plan_score_octave_shifts(staff2_tl, pc_table)
@@ -1954,12 +2245,12 @@ def main() -> None:
         ET.SubElement(ET.SubElement(m_el, "backup"), "duration").text = str(bar_len)
         emit_staff(lh_v1, lh_v2, 2, 5, 6)
 
-        # Emit beat-aligned <pedal> directions independently via <backup>/<forward> so empty LH bars never drop marks
-        bar_peds = bar_pedal_events.get(b, [])
+        # Emit renderer-anchorable <pedal> directions independently via <backup>/<forward>
+        bar_peds = aligned_bar_pedal_events.get(b, [])
         if bar_peds:
             ET.SubElement(ET.SubElement(m_el, "backup"), "duration").text = str(bar_len)
             ped_cursor = 0
-            for p_sl, ptype in sorted(bar_peds, key=lambda x: x[0]):
+            for p_sl, ptype, p_off in bar_peds:
                 target = max(0, min(bar_len, int(p_sl)))
                 if target > ped_cursor:
                     ET.SubElement(ET.SubElement(m_el, "forward"), "duration").text = str(target - ped_cursor)
@@ -1967,6 +2258,8 @@ def main() -> None:
                 dp = ET.SubElement(m_el, "direction", placement="below")
                 dt = ET.SubElement(dp, "direction-type")
                 ET.SubElement(dt, "pedal", type=ptype, line="yes")
+                if p_off:
+                    ET.SubElement(dp, "offset").text = str(int(p_off))
                 ET.SubElement(dp, "staff").text = "2"
             if ped_cursor < bar_len:
                 ET.SubElement(ET.SubElement(m_el, "forward"), "duration").text = str(bar_len - ped_cursor)

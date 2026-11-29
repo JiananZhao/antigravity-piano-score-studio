@@ -55,6 +55,440 @@ def _count_full_bars_from_xml(xml_path: Path) -> int:
     return max(1, len(measures) - (1 if int(measures[0].attrib.get("number", "1")) == 0 else 0))
 
 
+def build_stage3_engrave_cmd(
+    *,
+    py: str,
+    scripts_dir: Path,
+    midi_path: Path,
+    audio_path: Path,
+    title: str,
+    bpm: str | float,
+    beats_per_bar: str | int,
+    beat_type: str | int,
+    grid: str | int,
+    first_downbeat: str | float,
+    key_fifths: str | int,
+    style_profile: str,
+    out_xml: Path,
+    stage1_cal: Path | None = None,
+    dynamics_csv: Path | None = None,
+    pedal_spans_json: Path | None = None,
+    bar_overrides: Path | None = None,
+    composer: str | None = None,
+    tempo_text: str | None = None,
+    out_pdf: Path | None = None,
+    musescore: str | None = None,
+) -> list[str]:
+    """Build the canonical Stage 3 engraving CLI command shared by production and benchmarks."""
+    cmd = [
+        py,
+        str(scripts_dir / "stage3_engrave_study_score.py"),
+        "--midi", str(midi_path),
+        "--audio", str(audio_path),
+        "--title", str(title),
+        "--bpm", str(bpm),
+        "--beats-per-bar", str(beats_per_bar),
+        "--beat-type", str(beat_type),
+        "--grid", str(grid),
+        "--first-downbeat", str(first_downbeat),
+        "--key-fifths", str(key_fifths),
+        "--style-profile", str(style_profile),
+        "--out-xml", str(out_xml),
+    ]
+    if stage1_cal is not None and Path(stage1_cal).is_file():
+        cmd.extend(["--stage1-cal", str(stage1_cal)])
+    if dynamics_csv is not None and Path(dynamics_csv).is_file():
+        cmd.extend(["--dynamics-csv", str(dynamics_csv)])
+    if pedal_spans_json is not None and Path(pedal_spans_json).is_file():
+        cmd.extend(["--pedal-spans", str(pedal_spans_json)])
+    if bar_overrides is not None and Path(bar_overrides).is_file():
+        cmd.extend(["--bar-overrides", str(bar_overrides)])
+    if composer:
+        cmd.extend(["--composer", str(composer)])
+    if tempo_text:
+        cmd.extend(["--tempo-text", str(tempo_text)])
+    if out_pdf is not None:
+        cmd.extend(["--out-pdf", str(out_pdf)])
+    if musescore:
+        cmd.extend(["--musescore", str(musescore)])
+    return cmd
+
+
+def _run_script_inprocess(label: str, cmd: list[str]) -> None:
+    """In-process step runner matching `_run_step` CLI semantics for fast unified pipeline execution."""
+    import importlib.util
+
+    script_path = Path(cmd[1])
+    if str(script_path.parent) not in sys.path:
+        sys.path.insert(0, str(script_path.parent))
+    mod_name = script_path.stem
+    mod = sys.modules.get(mod_name)
+    if mod is None:
+        spec = importlib.util.spec_from_file_location(mod_name, script_path)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[mod_name] = mod
+        spec.loader.exec_module(mod)
+    old_argv = sys.argv
+    try:
+        sys.argv = [script_path.name, *cmd[2:]]
+        mod.main()
+    finally:
+        sys.argv = old_argv
+
+
+def run_post_stage1_engraving_stages(
+    *,
+    py: str,
+    scripts_dir: Path,
+    manifest: dict,
+    manifest_path: Path,
+    best_audio: Path,
+    cal_json: Path,
+    baseline_mid: Path,
+    baseline_xml: str | Path | None,
+    analysis_dir: Path,
+    baseline_dir: Path,
+    score_dir: Path,
+    title: str,
+    style: str = "auto",
+    key_fifths_override: int | None = None,
+    composer: str | None = None,
+    tempo_text: str | None = None,
+    skip_pdf: bool = True,
+    musescore: str | None = None,
+    resume: bool = False,
+    run_stage1_5: bool = True,
+    run_stage2: bool = True,
+    run_stage4_1: bool = True,
+    step_runner=None,
+) -> dict:
+    """Canonical Stage 1.5 -> Stage 2 -> Stage 4.1 -> Stage 3 orchestration shared by
+    `piano_studio.main()` (production CLI) and `run_production_score_pipeline()` (benchmarks/tests).
+    """
+    _step = step_runner or _run_step
+    s1 = manifest["stage1_calibration"]
+    bpm = str(s1["bpm"])
+    bpb = str(s1["beats_per_bar"])
+    btype = str(s1["beat_type"])
+    t0 = str(s1["first_downbeat"])
+    grid = str(s1["grid"])
+
+    style_json = analysis_dir / "style_analysis.json"
+    pitch_audit_json = analysis_dir / "pitch_audit.json"
+    cleaned_mid = baseline_dir / "score_cleaned.mid"
+    dynamics_md = analysis_dir / "dynamics_plan.md"
+    dynamics_csv = analysis_dir / "bar_lh_rh_envelope.csv"
+    study_xml = score_dir / "score_learning.musicxml"
+    study_pdf = score_dir / "score_learning.pdf"
+
+    # Stage 1.5: Key Detection & 6-Dim Musical DNA Style Analysis
+    if run_stage1_5 and not (resume and is_stage_done(manifest, "stage1_5_style_analysis") and style_json.is_file()):
+        _step(
+            "Stage 1.5: Key Detection & 6-Dim Musical DNA Style Analysis",
+            [
+                py,
+                str(scripts_dir / "style_analyzer.py"),
+                "--midi", str(baseline_mid),
+                "--stage1-cal", str(cal_json),
+                "--beats-per-bar", bpb,
+                "--beat-type", btype,
+                "--style", style,
+                "--out", str(style_json),
+            ],
+        )
+        st_data = json.loads(style_json.read_text(encoding="utf-8"))
+        manifest["style_profile"] = st_data["selected_profile"]
+        manifest["style_profile_path"] = st_data["profile_path"]
+        manifest["musical_dna"] = st_data["musical_dna"]
+        manifest["detected_key"] = st_data["detected_key"]
+        manifest["artifacts"]["style_analysis_json"] = str(style_json)
+        set_stage_status(manifest, "stage1_5_style_analysis", "done")
+        save_manifest(manifest_path, manifest)
+
+    style_profile_arg = manifest.get("style_profile_path") or manifest.get("style_profile") or (style if style != "auto" else "pop_ballad")
+    resolved_key_fifths = key_fifths_override if key_fifths_override is not None else int((manifest.get("detected_key") or {}).get("key_fifths", 0))
+    key_fifths = str(resolved_key_fifths)
+
+    # Stage 2: Harmonic Pitch & Ghost Audit (+ automatic --clean-midi)
+    midi_for_stage3 = baseline_mid
+    if run_stage2 and baseline_mid.is_file():
+        if not (resume and is_stage_done(manifest, "stage2_pitch_audit") and pitch_audit_json.is_file()):
+            s2_cmd = [
+                py,
+                str(scripts_dir / "stage2_pitch_audit.py"),
+                "--audio", str(best_audio),
+                "--midi", str(baseline_mid),
+                "--bpm", bpm,
+                "--beats-per-bar", bpb,
+                "--beat-type", btype,
+                "--first-downbeat", t0,
+                "--stage1-cal", str(cal_json),
+                "--clean-midi", str(cleaned_mid),
+                "--style-profile", str(style_profile_arg),
+                "--key-fifths", key_fifths,
+                "--out", str(pitch_audit_json),
+            ]
+            raw_mid_for_s2 = manifest["artifacts"].get("score_raw_mid")
+            if raw_mid_for_s2 and Path(raw_mid_for_s2).is_file():
+                s2_cmd.extend(["--raw-midi", str(raw_mid_for_s2)])
+            if baseline_xml and Path(baseline_xml).is_file():
+                s2_cmd.extend(["--xml", str(baseline_xml)])
+            _step("Stage 2: Harmonic Pitch Audit & Ghost Cleaning", s2_cmd)
+            manifest["artifacts"]["pitch_audit_json"] = str(pitch_audit_json)
+            manifest["artifacts"]["cleaned_mid"] = str(cleaned_mid)
+            set_stage_status(manifest, "stage2_pitch_audit", "done")
+            save_manifest(manifest_path, manifest)
+        if cleaned_mid.is_file():
+            midi_for_stage3 = cleaned_mid
+    else:
+        if not baseline_mid.is_file():
+            print("[SKIPPED] Stage 2 Pitch Audit: baseline score.mid not found")
+        set_stage_status(manifest, "stage2_pitch_audit", "skipped")
+        save_manifest(manifest_path, manifest)
+
+    # Stage 4.1: Two-Band Dynamics Plan (run before Stage 3 so dynamics embed into Study Score)
+    dur_for_est = float(((manifest.get("stage0_triage") or {}).get("duration_sec")) or 60.0)
+    est_bars = max(4, int(round((dur_for_est - float(t0)) / max(1e-6, float(bpb) * 60.0 / float(bpm)))))
+    if run_stage4_1 and not (resume and is_stage_done(manifest, "stage4_1_dynamics_plan") and dynamics_csv.is_file()):
+        _step(
+            "Stage 4.1: Two-Band Dynamics Plan",
+            [
+                py,
+                str(scripts_dir / "stage4_dynamics_plan.py"),
+                "--audio", str(best_audio),
+                "--bpm", bpm,
+                "--beats-per-bar", bpb,
+                "--beat-type", btype,
+                "--first-downbeat", t0,
+                "--stage1-cal", str(cal_json),
+                "--num-bars", str(est_bars),
+                "--out-dir", str(analysis_dir),
+            ],
+        )
+        manifest["artifacts"]["dynamics_plan_md"] = str(dynamics_md)
+        manifest["artifacts"]["dynamics_csv"] = str(dynamics_csv)
+        set_stage_status(manifest, "stage4_1_dynamics_plan", "done")
+        save_manifest(manifest_path, manifest)
+
+    # Stage 3: Study Score Engraving (MusicXML + optional MuseScore 4 PDF)
+    ped_json_str = manifest["artifacts"].get("pedal_spans_json")
+    ped_json_path = Path(ped_json_str) if ped_json_str and Path(ped_json_str).is_file() else None
+    if not (resume and is_stage_done(manifest, "stage3_engrave_score") and study_xml.is_file()):
+        s3_cmd = build_stage3_engrave_cmd(
+            py=py,
+            scripts_dir=scripts_dir,
+            midi_path=midi_for_stage3,
+            audio_path=best_audio,
+            title=title,
+            bpm=bpm,
+            beats_per_bar=bpb,
+            beat_type=btype,
+            grid=grid,
+            first_downbeat=t0,
+            key_fifths=key_fifths,
+            style_profile=str(style_profile_arg),
+            out_xml=study_xml,
+            stage1_cal=cal_json,
+            dynamics_csv=dynamics_csv if dynamics_csv.is_file() else None,
+            pedal_spans_json=ped_json_path,
+            bar_overrides=manifest_path,
+            composer=composer,
+            tempo_text=tempo_text,
+            out_pdf=None if skip_pdf else study_pdf,
+            musescore=musescore,
+        )
+        _step("Stage 3: Study Score Engraving", s3_cmd)
+        manifest["artifacts"]["study_xml"] = str(study_xml)
+        if not skip_pdf and study_pdf.is_file():
+            manifest["artifacts"]["study_pdf"] = str(study_pdf)
+        set_stage_status(manifest, "stage3_engrave_score", "done")
+        save_manifest(manifest_path, manifest)
+
+    return {
+        "style_profile_arg": str(style_profile_arg),
+        "key_fifths": key_fifths,
+        "midi_for_stage3": midi_for_stage3,
+        "cleaned_mid": cleaned_mid if cleaned_mid.is_file() else None,
+        "pitch_audit_json": pitch_audit_json if pitch_audit_json.is_file() else None,
+        "dynamics_md": dynamics_md,
+        "dynamics_csv": dynamics_csv,
+        "study_xml": study_xml,
+        "study_pdf": study_pdf,
+        "est_bars": est_bars,
+    }
+
+
+def run_production_score_pipeline(
+    *,
+    raw_midi_path: Path,
+    raw_beats,
+    duration_sec: float,
+    bpm: float,
+    first_note_sec: float,
+    out_dir: Path,
+    audio_path: Path | None = None,
+    first_downbeat: float | None = None,
+    title: str = "Piano Piece",
+    composer: str | None = None,
+    tempo_text: str | None = None,
+    beats_per_bar: int = 4,
+    beat_type: int = 4,
+    grid: int = 4,
+    key_fifths: int | None = None,
+    style_profile: str = "pop_ballad",
+    preserved_onsets: list[float] | None = None,
+    tempo_mode: str = "tempo-map",
+    run_stage2: bool = True,
+) -> dict:
+    """Unified production Stage 1 -> Stage 1.5 -> Stage 2 -> Stage 3 entrypoint.
+
+    Delegates directly to:
+    1. `stage1_tempo_and_transcribe.calibrate_and_quantize_stage1` (the exact Stage 1 core called by
+       `stage1_tempo_and_transcribe.py::main()`, including `aligned_beats`, `phase_shifts`,
+       `resample_beats_to_quarter_pulse`, `build_bar_map`, `extract_pedal_spans_from_cc64`, and
+       `quantize_performance_midi`).
+    2. `run_post_stage1_engraving_stages` (the exact post-Stage-1 orchestration called by
+       `piano_studio.py::main()`).
+    """
+    import numpy as np
+    import soundfile as sf
+    import stage1_tempo_and_transcribe as s1
+    import tempo_map as tm
+
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    analysis_dir = out_dir / "analysis"
+    baseline_dir = out_dir / "baseline"
+    score_dir = out_dir / "score"
+    analysis_dir.mkdir(parents=True, exist_ok=True)
+    baseline_dir.mkdir(parents=True, exist_ok=True)
+    score_dir.mkdir(parents=True, exist_ok=True)
+    raw_midi_path = Path(raw_midi_path)
+
+    if audio_path is not None and Path(audio_path).is_file():
+        best_audio = Path(audio_path)
+        mono, sr_audio = s1.load_audio_mono(best_audio)
+        feats = s1.extract_onset_features(mono, sr_audio)
+    else:
+        best_audio = out_dir / "silence.wav"
+        sr_audio = 4000
+        sf.write(
+            str(best_audio),
+            np.zeros((int(sr_audio * (float(duration_sec) + 5.0)), 2), dtype=np.float32),
+            sr_audio,
+            subtype="PCM_16",
+        )
+        times = np.arange(0.0, float(duration_sec), 0.01)
+        full_flux = np.full_like(times, 0.15)
+        for t_real in (preserved_onsets or []):
+            full_flux[np.abs(times - float(t_real)) < 0.03] = 0.95
+        feats = {
+            "times": times,
+            "full_flux": full_flux,
+            "bass_flux": full_flux.copy(),
+            "chroma_flux": full_flux.copy(),
+        }
+
+    raw_b_arr = np.asarray(raw_beats, dtype=np.float64)
+    bt_info = {
+        "beats": raw_b_arr,
+        "downbeats": np.asarray([], dtype=np.float64),
+        "raw_beat_count": int(len(raw_b_arr)),
+        "regularized_beat_count": int(len(raw_b_arr)),
+        "downbeat_count": 0,
+        "beat_this_bpm": float(bpm),
+        "beat_residual_ms": 0.0,
+        "beat_this_bpb": int(beats_per_bar),
+    }
+
+    report = s1.calibrate_and_quantize_stage1(
+        feats=feats,
+        dur_s=float(duration_sec),
+        first_note_sec=float(first_note_sec),
+        bt_info=bt_info,
+        out_dir=baseline_dir,
+        audio_path=best_audio,
+        sr=sr_audio,
+        pad_sec=0.0,
+        device="cpu",
+        bpm_override=float(bpm),
+        mode_arg=tempo_mode,
+        bpb_override=beats_per_bar,
+        beat_type_override=beat_type,
+        downbeat_override=first_downbeat,
+        grid_override=grid,
+        analyze_only=False,
+        raw_midi_path=raw_midi_path,
+        engine="transkun",
+    )
+
+    cal_json = baseline_dir / "stage1_calibration.json"
+    cal = report["calibration"]
+    bar_map = report["bar_map"]
+    tmap = tm._tempo_map_from_bar_map(
+        bar_map,
+        float(cal["bpm"]),
+        int(cal["beats_per_bar"]),
+        int(cal["beat_type"]),
+        float(cal["first_downbeat"]),
+    )
+
+    manifest = create_manifest(
+        inputs=[str(best_audio)],
+        out_dir=out_dir,
+        song_name=_slugify(title),
+        title=title,
+        composer=composer,
+        tempo_text=tempo_text,
+    )
+    manifest["stage0_triage"] = {"recommended_source": str(best_audio), "duration_sec": float(duration_sec)}
+    manifest["stage1_calibration"] = dict(cal)
+    manifest["artifacts"].update(report.get("outputs") or {})
+    manifest["artifacts"]["stage1_cal_json"] = str(cal_json)
+    set_stage_status(manifest, "stage1_calibrate_transcribe", "done")
+    manifest_path = out_dir / "project_manifest.json"
+    save_manifest(manifest_path, manifest)
+
+    post = run_post_stage1_engraving_stages(
+        py=sys.executable,
+        scripts_dir=SCRIPTS_DIR,
+        manifest=manifest,
+        manifest_path=manifest_path,
+        best_audio=best_audio,
+        cal_json=cal_json,
+        baseline_mid=Path(report["outputs"]["score_mid"]),
+        baseline_xml=None,
+        analysis_dir=analysis_dir,
+        baseline_dir=baseline_dir,
+        score_dir=score_dir,
+        title=title,
+        style=style_profile,
+        key_fifths_override=key_fifths,
+        composer=composer,
+        tempo_text=tempo_text,
+        skip_pdf=True,
+        run_stage1_5=(key_fifths is None or style_profile == "auto"),
+        run_stage2=run_stage2,
+        run_stage4_1=False,
+        step_runner=_run_script_inprocess,
+    )
+
+    return {
+        "bar_map": bar_map,
+        "tempo_map": tmap,
+        "stage1_report": report,
+        "first_downbeat": float(cal["first_downbeat"]),
+        "score_mid": Path(report["outputs"]["score_mid"]),
+        "cleaned_mid": post["cleaned_mid"],
+        "pitch_audit_json": post["pitch_audit_json"],
+        "pedal_spans_json": Path(report["outputs"]["pedal_spans_json"]),
+        "stage1_cal_json": cal_json,
+        "study_xml": post["study_xml"],
+        "manifest_path": manifest_path,
+        "manifest": manifest,
+    }
+
 def run_stage1_downbeat_autorepair(
     *,
     py: str,
@@ -75,6 +509,8 @@ def run_stage1_downbeat_autorepair(
     sfd_str: str,
     title: str,
     bpm: str,
+    composer: str | None = None,
+    tempo_text: str | None = None,
     bpb: str,
     btype: str,
     grid: str,
@@ -178,18 +614,27 @@ def run_stage1_downbeat_autorepair(
     set_stage_status(manifest, "stage4_1_dynamics_plan", "done")
     _save_mf(manifest_path, manifest)
 
-    s3_retry_fd = [
-        py, str(scripts_dir / "stage3_engrave_study_score.py"),
-        "--midi", str(midi_for_stage3), "--audio", str(best_audio),
-        "--title", title, "--bpm", bpm, "--beats-per-bar", bpb, "--beat-type", btype,
-        "--grid", grid, "--first-downbeat", sfd_str, "--stage1-cal", str(cal_json),
-        "--key-fifths", key_fifths, "--dynamics-csv", str(dynamics_csv),
-        "--style-profile", str(style_profile_arg), "--out-xml", str(study_xml),
-    ]
-    if not skip_pdf:
-        s3_retry_fd.extend(["--out-pdf", str(study_pdf)])
-    if musescore:
-        s3_retry_fd.extend(["--musescore", musescore])
+    s3_retry_fd = build_stage3_engrave_cmd(
+        py=py,
+        scripts_dir=scripts_dir,
+        midi_path=midi_for_stage3,
+        audio_path=best_audio,
+        title=title,
+        bpm=bpm,
+        beats_per_bar=bpb,
+        beat_type=btype,
+        grid=grid,
+        first_downbeat=sfd_str,
+        key_fifths=key_fifths,
+        style_profile=str(style_profile_arg),
+        out_xml=study_xml,
+        stage1_cal=cal_json,
+        dynamics_csv=dynamics_csv,
+        composer=composer,
+        tempo_text=tempo_text,
+        out_pdf=None if skip_pdf else study_pdf,
+        musescore=musescore,
+    )
     _step("Stage 3 (Auto-Repair First Downbeat)", s3_retry_fd)
 
     eval_cmd_retry = [
@@ -213,6 +658,8 @@ def main() -> None:
     ap.add_argument("inputs", nargs="+", help="Input solo piano audio file(s) or directory (WAV/MP3/FLAC)")
     ap.add_argument("-o", "--out-dir", default=None, help="Output project directory (default: output/<song_name>)")
     ap.add_argument("--title", default=None, help="Score title printed on Page 1")
+    ap.add_argument("--composer", default=None, help="Optional composer/artist name for MusicXML metadata & manifest")
+    ap.add_argument("--tempo-text", default=None, help="Optional explicit tempo expression text override (e.g. 'Adagio espressivo')")
     ap.add_argument("--song-name", default=None, help="File stem for deliverables (default: derived from input)")
     ap.add_argument("--engine", default="auto", choices=("auto", "transkun", "muscriptor"), help="Transcription engine (auto prefers MIT TransKun v2)")
     ap.add_argument("--device", default="auto", choices=("auto", "cuda", "mps", "cpu"), help="Inference device")
@@ -252,6 +699,8 @@ def main() -> None:
         "style": args.style,
         "key_fifths": args.key_fifths,
         "title": title,
+        "composer": args.composer,
+        "tempo_text": args.tempo_text,
         "skip_pdf": bool(args.skip_pdf),
         "auto_repair": bool(args.auto_repair),
     }
@@ -273,6 +722,8 @@ def main() -> None:
             title=title,
             engine=args.engine,
             device=args.device,
+            composer=args.composer,
+            tempo_text=args.tempo_text,
         )
         manifest["run_params"] = run_params
         manifest["run_params_hash"] = compute_run_params_hash(run_params)
@@ -385,164 +836,35 @@ def main() -> None:
     baseline_mid = Path(manifest["artifacts"]["score_mid"])
     baseline_xml = manifest["artifacts"].get("score_musicxml")
 
-    # Stage 1.5: Auto Key Detection (Krumhansl-Schmuckler) & 6-Dim Musical DNA Style Analysis
-    style_json = analysis_dir / "style_analysis.json"
-    if not (args.resume and is_stage_done(manifest, "stage1_5_style_analysis") and style_json.is_file()):
-        _run_step(
-            "Stage 1.5: Key Detection & 6-Dim Musical DNA Style Analysis",
-            [
-                py,
-                str(SCRIPTS_DIR / "style_analyzer.py"),
-                "--midi",
-                str(baseline_mid),
-                "--stage1-cal",
-                str(cal_json),
-                "--beats-per-bar",
-                bpb,
-                "--beat-type",
-                btype,
-                "--style",
-                args.style,
-                "--out",
-                str(style_json),
-            ],
-        )
-        st_data = json.loads(style_json.read_text(encoding="utf-8"))
-        manifest["style_profile"] = st_data["selected_profile"]
-        manifest["style_profile_path"] = st_data["profile_path"]
-        manifest["musical_dna"] = st_data["musical_dna"]
-        manifest["detected_key"] = st_data["detected_key"]
-        manifest["artifacts"]["style_analysis_json"] = str(style_json)
-        set_stage_status(manifest, "stage1_5_style_analysis", "done")
-        save_manifest(manifest_path, manifest)
-
-    style_profile_arg = manifest.get("style_profile_path") or manifest.get("style_profile") or "pop_ballad"
-    resolved_key_fifths = args.key_fifths if args.key_fifths is not None else int((manifest.get("detected_key") or {}).get("key_fifths", 0))
-    key_fifths = str(resolved_key_fifths)
-
-    # Stage 2: Harmonic Pitch & Ghost Audit (+ automatic --clean-midi)
-    # P1-5: Reads score.mid + TempoMap directly without MuseScore MIDI->MusicXML round-trip
-    midi_for_stage3 = baseline_mid
-    if baseline_mid.is_file():
-        if not (args.resume and is_stage_done(manifest, "stage2_pitch_audit") and pitch_audit_json.is_file()):
-            s2_cmd = [
-                py,
-                str(SCRIPTS_DIR / "stage2_pitch_audit.py"),
-                "--audio",
-                str(best_audio),
-                "--midi",
-                str(baseline_mid),
-                "--bpm",
-                bpm,
-                "--beats-per-bar",
-                bpb,
-                "--beat-type",
-                btype,
-                "--first-downbeat",
-                t0,
-                "--stage1-cal",
-                str(cal_json),
-                "--clean-midi",
-                str(cleaned_mid),
-                "--style-profile",
-                str(style_profile_arg),
-                "--key-fifths",
-                key_fifths,
-                "--out",
-                str(pitch_audit_json),
-            ]
-            raw_mid_for_s2 = manifest["artifacts"].get("score_raw_mid")
-            if raw_mid_for_s2 and Path(raw_mid_for_s2).is_file():
-                s2_cmd.extend(["--raw-midi", str(raw_mid_for_s2)])
-            if baseline_xml and Path(baseline_xml).is_file():
-                s2_cmd.extend(["--xml", str(baseline_xml)])
-            _run_step("Stage 2: Harmonic Pitch Audit & Ghost Cleaning", s2_cmd)
-            manifest["artifacts"]["pitch_audit_json"] = str(pitch_audit_json)
-            manifest["artifacts"]["cleaned_mid"] = str(cleaned_mid)
-            set_stage_status(manifest, "stage2_pitch_audit", "done")
-            save_manifest(manifest_path, manifest)
-        if cleaned_mid.is_file():
-            midi_for_stage3 = cleaned_mid
-    else:
-        print("[SKIPPED] Stage 2 Pitch Audit: baseline score.mid not found")
-        set_stage_status(manifest, "stage2_pitch_audit", "skipped")
-        save_manifest(manifest_path, manifest)
-
-    # Stage 4.1: Two-Band Dynamics Plan (run before Stage 3 so dynamics embed into Study Score)
-    est_bars = max(4, int(round((manifest["stage0_triage"]["duration_sec"] - float(t0)) / (float(bpb) * 60.0 / float(bpm)))))
-    if not (args.resume and is_stage_done(manifest, "stage4_1_dynamics_plan") and dynamics_csv.is_file()):
-        _run_step(
-            "Stage 4.1: Two-Band Dynamics Plan",
-            [
-                py,
-                str(SCRIPTS_DIR / "stage4_dynamics_plan.py"),
-                "--audio",
-                str(best_audio),
-                "--bpm",
-                bpm,
-                "--beats-per-bar",
-                bpb,
-                "--beat-type",
-                btype,
-                "--first-downbeat",
-                t0,
-                "--stage1-cal",
-                str(cal_json),
-                "--num-bars",
-                str(est_bars),
-                "--out-dir",
-                str(analysis_dir),
-            ],
-        )
-        manifest["artifacts"]["dynamics_plan_md"] = str(dynamics_md)
-        manifest["artifacts"]["dynamics_csv"] = str(dynamics_csv)
-        set_stage_status(manifest, "stage4_1_dynamics_plan", "done")
-        save_manifest(manifest_path, manifest)
-
-    # Stage 3: Study Score Engraving (MusicXML + optional MuseScore 4 PDF)
-    if not (args.resume and is_stage_done(manifest, "stage3_engrave_score") and study_xml.is_file()):
-        s3_cmd = [
-            py,
-            str(SCRIPTS_DIR / "stage3_engrave_study_score.py"),
-            "--midi",
-            str(midi_for_stage3),
-            "--audio",
-            str(best_audio),
-            "--title",
-            title,
-            "--bpm",
-            bpm,
-            "--beats-per-bar",
-            bpb,
-            "--beat-type",
-            btype,
-            "--grid",
-            grid,
-            "--first-downbeat",
-            t0,
-            "--stage1-cal",
-            str(cal_json),
-            "--key-fifths",
-            key_fifths,
-            "--dynamics-csv",
-            str(dynamics_csv),
-            "--style-profile",
-            str(style_profile_arg),
-            "--bar-overrides",
-            str(manifest_path),
-            "--out-xml",
-            str(study_xml),
-        ]
-        if not args.skip_pdf:
-            s3_cmd.extend(["--out-pdf", str(study_pdf)])
-        if args.musescore:
-            s3_cmd.extend(["--musescore", args.musescore])
-        _run_step("Stage 3: Study Score Engraving", s3_cmd)
-        manifest["artifacts"]["study_xml"] = str(study_xml)
-        if not args.skip_pdf and study_pdf.is_file():
-            manifest["artifacts"]["study_pdf"] = str(study_pdf)
-        set_stage_status(manifest, "stage3_engrave_score", "done")
-        save_manifest(manifest_path, manifest)
+    post = run_post_stage1_engraving_stages(
+        py=py,
+        scripts_dir=SCRIPTS_DIR,
+        manifest=manifest,
+        manifest_path=manifest_path,
+        best_audio=best_audio,
+        cal_json=cal_json,
+        baseline_mid=baseline_mid,
+        baseline_xml=baseline_xml,
+        analysis_dir=analysis_dir,
+        baseline_dir=baseline_dir,
+        score_dir=score_dir,
+        title=title,
+        style=args.style,
+        key_fifths_override=args.key_fifths,
+        composer=args.composer,
+        tempo_text=args.tempo_text,
+        skip_pdf=args.skip_pdf,
+        musescore=args.musescore,
+        resume=args.resume,
+        run_stage1_5=True,
+        run_stage2=True,
+        run_stage4_1=True,
+        step_runner=_run_step,
+    )
+    style_profile_arg = post["style_profile_arg"]
+    key_fifths = post["key_fifths"]
+    midi_for_stage3 = post["midi_for_stage3"]
+    est_bars = post["est_bars"]
 
     if args.skip_render:
         set_stage_status(manifest, "stage4_render_audio", "skipped")
@@ -708,6 +1030,8 @@ def main() -> None:
                         sfd_str=sfd_str,
                         title=title,
                         bpm=bpm,
+                        composer=args.composer,
+                        tempo_text=args.tempo_text,
                         bpb=bpb,
                         btype=btype,
                         grid=grid,
@@ -727,19 +1051,28 @@ def main() -> None:
 
                 if proc.returncode != 0 and manifest.get("bar_overrides"):
                     print("Re-engraving Stage 3 & re-evaluating with local bar_overrides...")
-                    s3_retry = [
-                        py, str(SCRIPTS_DIR / "stage3_engrave_study_score.py"),
-                        "--midi", str(midi_for_stage3), "--audio", str(best_audio),
-                        "--title", title, "--bpm", bpm, "--beats-per-bar", bpb, "--beat-type", btype,
-                        "--grid", grid, "--first-downbeat", t0, "--stage1-cal", str(cal_json),
-                        "--key-fifths", key_fifths, "--dynamics-csv", str(dynamics_csv),
-                        "--style-profile", str(style_profile_arg), "--bar-overrides", str(manifest_path),
-                        "--out-xml", str(study_xml),
-                    ]
-                    if not args.skip_pdf:
-                        s3_retry.extend(["--out-pdf", str(study_pdf)])
-                    if args.musescore:
-                        s3_retry.extend(["--musescore", args.musescore])
+                    s3_retry = build_stage3_engrave_cmd(
+                        py=py,
+                        scripts_dir=SCRIPTS_DIR,
+                        midi_path=midi_for_stage3,
+                        audio_path=best_audio,
+                        title=title,
+                        bpm=bpm,
+                        beats_per_bar=bpb,
+                        beat_type=btype,
+                        grid=grid,
+                        first_downbeat=t0,
+                        key_fifths=key_fifths,
+                        style_profile=str(style_profile_arg),
+                        out_xml=study_xml,
+                        stage1_cal=cal_json,
+                        dynamics_csv=dynamics_csv,
+                        bar_overrides=manifest_path,
+                        composer=args.composer,
+                        tempo_text=args.tempo_text,
+                        out_pdf=None if args.skip_pdf else study_pdf,
+                        musescore=args.musescore,
+                    )
                     _run_step("Stage 3 (Local Repair Pass)", s3_retry)
                     proc = subprocess.run(eval_cmd)
                     set_stage_status(manifest, "stage5_ab_and_eval", "done" if proc.returncode == 0 else "failed")

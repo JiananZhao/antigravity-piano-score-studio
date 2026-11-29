@@ -469,8 +469,23 @@ def evaluate_xml_pedal_coverage(
 ) -> dict:
     """PR-E2: Measure <pedal> coverage and sequence validity directly on the output MusicXML."""
     layout, total_end = _measure_bar_layout(root, full_bar_units)
-    xml_events: list[tuple[int, int, str]] = []  # (global_slot, bar_num, ptype)
+    xml_events: list[tuple[int, int, str, int, bool]] = []  # (global_slot, bar_num, ptype, anchored_slot, is_unanchored)
     for b_num, b_start, b_len, m in layout:
+        # First pass: collect real Staff-2 element onsets + barlines (0 and b_len) for renderer anchorability
+        s2_onsets: set[int] = {0, b_len}
+        cur_scan = 0
+        for el in m:
+            if el.tag == "backup":
+                cur_scan -= int(el.findtext("duration", "0"))
+            elif el.tag == "forward":
+                cur_scan += int(el.findtext("duration", "0"))
+            elif el.tag == "note":
+                if el.find("chord") is None:
+                    st_txt = el.findtext("staff", "1")
+                    if st_txt == "2" and el.attrib.get("print-object", "yes") != "no":
+                        s2_onsets.add(max(0, min(b_len, cur_scan)))
+                    cur_scan += int(el.findtext("duration", "0"))
+
         cur = 0
         for el in m:
             if el.tag == "backup":
@@ -484,16 +499,33 @@ def evaluate_xml_pedal_coverage(
                 ped = el.find(".//direction-type/pedal")
                 if ped is not None:
                     ptype = str(ped.attrib.get("type", "")).strip().lower()
-                    g_sl = b_start + max(0, min(b_len, cur))
-                    xml_events.append((g_sl, b_num, ptype))
+                    local_pos = max(0, min(b_len, cur))
+                    off_txt = el.findtext("offset")
+                    off_val = int(off_txt) if off_txt is not None else 0
+                    g_sl = b_start + max(0, min(b_len, local_pos + off_val))
+                    if local_pos in s2_onsets:
+                        anchored_sl = b_start + local_pos + off_val
+                        is_unanchored = False
+                    elif off_val != 0:
+                        anchored_sl = b_start + local_pos + off_val
+                        is_unanchored = False
+                    else:
+                        # Simulate renderer fallback snapping mid-note pedal backward to covering Staff-2 onset
+                        anc_local = max((s for s in s2_onsets if s <= local_pos), default=0)
+                        anchored_sl = b_start + anc_local
+                        is_unanchored = True
+                    xml_events.append((g_sl, b_num, ptype, anchored_sl, is_unanchored))
 
-    # Validate strict start -> change* -> stop state machine and reconstruct XML pedal-down spans
+    # Validate strict start -> change* -> stop state machine (raw AND renderer-anchored) and reconstruct XML spans
     seq_errors: list[str] = []
+    renderer_anchor_errors: list[str] = []
+    unanchored_pedal_count = sum(1 for *_, u in xml_events if u)
     xml_spans: list[tuple[int, int]] = []
     is_down = False
     cur_start = 0
+    cur_anchored_start = -10**9
     change_count = 0
-    for g_sl, b_num, ptype in xml_events:
+    for g_sl, b_num, ptype, anchored_sl, is_unanchored in xml_events:
         if ptype == "start":
             if is_down:
                 seq_errors.append(f"bar {b_num}: nested start while pedal down")
@@ -501,21 +533,32 @@ def evaluate_xml_pedal_coverage(
                     xml_spans.append((cur_start, g_sl))
             is_down = True
             cur_start = g_sl
+            cur_anchored_start = anchored_sl
         elif ptype == "change":
             change_count += 1
             if not is_down:
                 seq_errors.append(f"bar {b_num}: orphan change without prior start")
                 is_down = True
                 cur_start = g_sl
+                cur_anchored_start = anchored_sl
             else:
+                if anchored_sl <= cur_anchored_start:
+                    renderer_anchor_errors.append(
+                        f"bar {b_num}: pedal change anchor ({anchored_sl}) <= prior start/change ({cur_anchored_start})"
+                    )
                 if g_sl > cur_start:
                     xml_spans.append((cur_start, g_sl))
                 cur_start = g_sl
+                cur_anchored_start = anchored_sl
         elif ptype == "stop":
             if not is_down:
                 seq_errors.append(f"bar {b_num}: orphan stop without prior start")
             else:
-                # stop placed at last slot of span covers through g_sl + 1
+                if anchored_sl <= cur_anchored_start:
+                    renderer_anchor_errors.append(
+                        f"bar {b_num}: pedal stop anchor ({anchored_sl}) <= prior start/change ({cur_anchored_start})"
+                    )
+                # stop placed at barline or onset covers through max(cur_start + 1, g_sl)
                 end_sl = min(total_end, max(cur_start + 1, g_sl + 1))
                 xml_spans.append((cur_start, end_sl))
                 is_down = False
@@ -540,7 +583,7 @@ def evaluate_xml_pedal_coverage(
         cov = len(raw_slots & xml_slots) / float(len(raw_slots))
     else:
         cov = 1.0 if not xml_events else 0.0
-    valid_seq = len(seq_errors) == 0
+    valid_seq = (len(seq_errors) == 0) and (len(renderer_anchor_errors) == 0)
 
     if pedal_style == "dry_articulated" or cc64_down_ratio < 0.15:
         verdict = "PASS" if valid_seq else "FAIL"
@@ -562,6 +605,8 @@ def evaluate_xml_pedal_coverage(
         "raw_cc64_span_count": len(pedal_spans_slots),
         "valid_sequence": valid_seq,
         "sequence_errors": seq_errors[:10],
+        "unanchored_pedal_count": unanchored_pedal_count,
+        "renderer_anchor_errors": renderer_anchor_errors[:10],
     }
 
 
