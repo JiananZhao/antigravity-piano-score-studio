@@ -1900,7 +1900,7 @@ def test_prb_lake_fixture_end_to_end_stage1_stage3_and_pedal_coverage(tmp_path: 
     q_res = te.quantize_performance_midi(perf_notes, tmap, grid=4, beats_per_bar=4, beat_type=4, out_mid=q_mid, cc64_events=cc64)
     assert q_res["has_pickup"] is True and q_res["cc64_count"] == len(cc64)
 
-    divisions, bar_slots, beat_slots, beam_group_slots = s3.compute_grid_metrics(4, 4, 4)
+    divisions, bar_slots, beat_slots, _ = s3.compute_grid_metrics(4, 4, 4)
     notes, pickup_start = s3.load_midi_notes(q_mid, divisions, bar_slots, has_pickup=True)
     bar1_slot = bar_slots if pickup_start > 0 else 0
     s3.split_hands(notes)
@@ -1912,7 +1912,7 @@ def test_prb_lake_fixture_end_to_end_stage1_stage3_and_pedal_coverage(tmp_path: 
     # Check bars 2, 5, 6, 10, 12 bass notes sustain >= half note (8 slots)
     slot_rms = np.full(bar_slots * 15, -50.0)
     for b_chk in (2, 5, 6, 10, 12):
-        lh_v1, lh_v2 = s3.simplify_bar_hand(
+        _, lh_v2 = s3.simplify_bar_hand(
             bars_map.get((b_chk, 2), []), b_chk, bar1_slot + (b_chk - 1) * bar_slots, bar_slots,
             slot_rms, divisions, hand=2, pedal_covered_slots=set(range(bar_slots)),
         )

@@ -331,7 +331,7 @@ def load_pedal_spans_slots(
     spans.sort()
     merged: list[list[int]] = [list(spans[0])]
     for s_sl, e_sl in spans[1:]:
-        if s_sl <= merged[-1][1]:
+        if s_sl < merged[-1][1]:
             merged[-1][1] = max(merged[-1][1], e_sl)
         else:
             merged.append([s_sl, e_sl])
@@ -501,7 +501,7 @@ def plan_bar_pedal_directions(
     consolidated: list[list[int]] = [q_spans[0]]
     last_change_bar = -999
     for qs, qe in q_spans[1:]:
-        prev_s, prev_e = consolidated[-1]
+        _prev_s, prev_e = consolidated[-1]
         gap = qs - prev_e
         b_cur = slot_to_bar(qs)
         if gap < 0:
@@ -1163,7 +1163,6 @@ def main() -> None:
 
     for b in range(start_bar, max_bar + 1):
         bar_len = (bar_slots - pickup_start) if b == 0 else bar_slots
-        b_global = pickup_start if b == 0 else (bar1_slot + (b - 1) * bar_slots)
         m_el = ET.SubElement(part, "measure", number=str(b))
         if b == 0:
             m_el.set("implicit", "yes")
