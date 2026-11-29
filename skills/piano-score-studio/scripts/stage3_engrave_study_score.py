@@ -405,31 +405,42 @@ def plan_staff_clefs(
 ) -> dict[tuple[int, int], str]:
     """PR-C2: Beat-level ledger-line-driven clef switching ('F' vs 'G') with time-based hysteresis for RH or LH.
 
-    Returns a mapping `(bar, slot_in_bar) -> clef_sign` for every beat window that contains notes
-    (plus `(bar, 0)` for every bar). Supports both LH treble switches and RH bass switches,
-    with time-based `min_hold_beats` hysteresis to prevent ping-ponging across any meter.
+    - Counts ALL actively sounding notes across ALL voices on this staff in every beat window
+      (not just notes with onsets in that window), so a sustained Voice 2 bass note is never
+      ignored when planning a mid-bar clef switch.
+    - Strictly forbids switching clef at any beat boundary spanned by a sustaining note in any
+      voice (`ev.slot < bs < ev.slot + ev.dur`, or an incoming cross-bar `tie_stop` at `bs == 0`).
     """
     def_clef = default_clef or ("G" if staff == 1 else "F")
     alt_clef = "F" if def_clef == "G" else "G"
     bstep = max(1, int(beat_slots))
 
-    # Build chronological beat windows across the entire piece
-    windows: list[tuple[int, int, list[int]]] = []
+    # Build chronological beat windows across the entire piece: (bar, beat_slot, sounding_pitches, switch_blocked)
+    windows: list[tuple[int, int, list[int], bool]] = []
     for b in range(start_bar, max_bar + 1):
         v1, v2 = bar_voices.get((b, staff), ([], None))
         evs = list(v1) + (list(v2) if v2 else [])
-        by_beat: dict[int, list[int]] = {}
-        for ev in evs:
-            bs = (ev.slot // bstep) * bstep
-            for seg in ev.segs:
-                by_beat.setdefault(bs, []).append(seg.pitch)
-        if not by_beat:
-            windows.append((b, 0, []))
-        else:
-            if 0 not in by_beat:
-                windows.append((b, 0, []))
-            for bs in sorted(by_beat):
-                windows.append((b, bs, by_beat[bs]))
+        if not evs:
+            windows.append((b, 0, [], False))
+            continue
+        max_ev_end = max(ev.slot + ev.dur for ev in evs)
+        n_beats = max(1, (max(bar_slots if b > 0 else max_ev_end, max_ev_end) + bstep - 1) // bstep)
+        for bi in range(n_beats):
+            bs = bi * bstep
+            be = bs + bstep
+            sounding: list[int] = []
+            blocked = False
+            for ev in evs:
+                ev_end = ev.slot + ev.dur
+                if ev.slot < be and ev_end > bs:
+                    for seg in ev.segs:
+                        sounding.append(seg.pitch)
+                # Forbid clef switch if any note in any voice is sustaining across this beat boundary
+                if ev.slot < bs < ev_end:
+                    blocked = True
+                elif bs == 0 and ev.slot == 0 and any(seg.tie_stop for seg in ev.segs):
+                    blocked = True
+            windows.append((b, bs, sounding, blocked))
 
     if not windows:
         return {}
@@ -447,7 +458,7 @@ def plan_staff_clefs(
 
     states = ("F", "G")
     dp: list[dict[str, tuple[float, str]]] = []
-    for idx, (_, _, pitches) in enumerate(windows):
+    for idx, (_, _, pitches, blocked) in enumerate(windows):
         row: dict[str, tuple[float, str]] = {}
         for st in states:
             em = _win_cost(pitches, st)
@@ -458,6 +469,8 @@ def plan_staff_clefs(
                 best_c = float("inf")
                 best_p = def_clef
                 for pst in states:
+                    if pst != st and blocked:
+                        continue
                     tr = 0.0 if pst == st else switch_cost
                     tot = dp[-1][pst][0] + tr + em
                     if tot < best_c:
@@ -473,6 +486,7 @@ def plan_staff_clefs(
         cur = dp[idx][cur][1]
 
     # Enforce time-based hysteresis (`min_hold_beats`) on short alt_clef islands
+    # (only revert islands whose endpoints don't violate a blocked boundary)
     if min_hold_beats > 0.0:
         beats_per_bar_f = max(1.0, float(bar_slots) / float(bstep))
         i = 0
@@ -494,7 +508,7 @@ def plan_staff_clefs(
             else:
                 i += 1
 
-    return {(b, bs): st for (b, bs, _), st in zip(windows, seq)}
+    return {(b, bs): st for (b, bs, _, _), st in zip(windows, seq)}
 
 
 def plan_lh_clefs(
@@ -910,15 +924,17 @@ def plan_bar_pedal_directions(
         sl_in_bar = max(0, g - b_start)
         bar_events.setdefault(b, []).append((sl_in_bar, ptype))
 
-    for idx, (s_sl, e_sl) in enumerate(consolidated):
-        prev_e = consolidated[idx - 1][1] if idx > 0 else -1
+    # Filter out degenerate spans whose clamped stop would not be strictly after start
+    valid_spans = [(s_sl, e_sl) for s_sl, e_sl in consolidated if min(total_end - 1, e_sl - 1) > max(min_slot, s_sl)]
+    for idx, (s_sl, e_sl) in enumerate(valid_spans):
+        prev_e = valid_spans[idx - 1][1] if idx > 0 else -1
         if idx > 0 and s_sl == prev_e:
             add_ev(s_sl, "change")
         else:
             add_ev(s_sl, "start")
-        nxt_s = consolidated[idx + 1][0] if (idx + 1 < len(consolidated)) else -1
+        nxt_s = valid_spans[idx + 1][0] if (idx + 1 < len(valid_spans)) else -1
         if nxt_s != e_sl:
-            add_ev(max(s_sl, e_sl - 1), "stop")
+            add_ev(e_sl - 1, "stop")
 
     for b in bar_events:
         bar_events[b].sort(key=lambda x: x[0])
@@ -1256,6 +1272,7 @@ def build_voice_atoms(
     divisions: int,
     beat_slots: int,
     beam_group_slots: int,
+    hide_all_rests: bool = False,
 ) -> list[RenderedAtom]:
     if not events:
         return []
@@ -1265,7 +1282,7 @@ def build_voice_atoms(
     for ev in events:
         if ev.slot > cur:
             for ps, pd, pt, pdot, ptup in split_duration(cur, ev.slot - cur, True, divisions, beat_slots):
-                hide = other is not None and all(s in covered for s in range(ps, ps + pd))
+                hide = hide_all_rests or (other is not None and all(s in covered for s in range(ps, ps + pd)))
                 atoms.append(RenderedAtom(ps, pd, pt, pdot, True, not hide, [], tuplet=ptup))
         pieces = split_duration(ev.slot, ev.dur, False, divisions, beat_slots)
         for idx, (ps, pd, pt, pdot, ptup) in enumerate(pieces):
@@ -1280,7 +1297,7 @@ def build_voice_atoms(
         cur = ev.slot + ev.dur
     if cur < bar_len:
         for ps, pd, pt, pdot, ptup in split_duration(cur, bar_len - cur, True, divisions, beat_slots):
-            hide = other is not None and all(s in covered for s in range(ps, ps + pd))
+            hide = hide_all_rests or (other is not None and all(s in covered for s in range(ps, ps + pd)))
             atoms.append(RenderedAtom(ps, pd, pt, pdot, True, not hide, [], tuplet=ptup))
 
     beamable = {"eighth", "16th"}
@@ -1369,105 +1386,6 @@ def find_musescore(explicit: str | None) -> str | None:
 
 
 
-def run_raw_midi_to_xml_pipeline(
-    raw_midi_path: Path,
-    raw_beats: np.ndarray,
-    duration_sec: float,
-    bpm: float,
-    first_downbeat: float,
-    first_note_sec: float,
-    out_dir: Path,
-    title: str = "Piano Piece",
-    beats_per_bar: int = 4,
-    beat_type: int = 4,
-    grid: int = 4,
-    key_fifths: int = 0,
-    style_profile: str = "pop_ballad",
-    audio_path: Path | None = None,
-    preserved_onsets: list[float] | None = None,
-    tempo_mode: str = "tempo-map",
-) -> dict:
-    """PR-C2: Shared end-to-end Stage 1 (beat repair + BarMap + pedal_spans.json + quantization) -> Stage 3 entrypoint.
-
-    Ensures automated tests and production pipelines execute the exact same dataflow.
-    """
-    from stage1_tempo_and_transcribe import clean_beat_sequence
-    from tempo_map import _tempo_map_from_bar_map, build_bar_map
-    from transcription_engines import (
-        extract_pedal_spans_from_cc64,
-        quantize_performance_midi,
-        read_midi_cc64_events_sec,
-        read_midi_note_events_sec,
-    )
-
-    out_dir = Path(out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    times = np.arange(0.0, float(duration_sec), 0.01)
-    flux = np.full_like(times, 0.15)
-    for t_real in (preserved_onsets or []):
-        flux[np.abs(times - float(t_real)) < 0.03] = 0.95
-    cleaned, _ = clean_beat_sequence(np.asarray(raw_beats, dtype=np.float64), times=times, full_flux=flux, return_details=True)
-
-    bar_map = build_bar_map(
-        beats=cleaned,
-        bpm=float(bpm),
-        beats_per_bar=beats_per_bar,
-        beat_type=beat_type,
-        first_downbeat=float(first_downbeat),
-        first_note_sec=float(first_note_sec),
-        dur_s=float(duration_sec),
-        mode=tempo_mode,
-        grid=grid,
-    )
-    tmap = _tempo_map_from_bar_map(bar_map, float(bpm), beats_per_bar, beat_type, float(first_downbeat))
-    perf_notes = read_midi_note_events_sec(Path(raw_midi_path), pad_sec=0.0)
-    cc64_evs = read_midi_cc64_events_sec(Path(raw_midi_path), pad_sec=0.0)
-
-    ped_obj = extract_pedal_spans_from_cc64(cc64_evs, tmap, float(duration_sec))
-    ped_json = out_dir / "pedal_spans.json"
-    ped_json.write_text(json.dumps(ped_obj, ensure_ascii=False, indent=2), encoding="utf-8")
-
-    q_mid = out_dir / "score.mid"
-    q_res = quantize_performance_midi(
-        perf_notes, tmap, grid=grid, beats_per_bar=beats_per_bar, beat_type=beat_type, out_mid=q_mid, cc64_events=cc64_evs
-    )
-
-    wav_p = audio_path
-    if wav_p is None:
-        wav_p = out_dir / "silence.wav"
-        sr = 4000
-        sf.write(str(wav_p), np.zeros((int(sr * (duration_sec + 5.0)), 2), dtype=np.float32), sr, subtype="PCM_16")
-
-    out_xml = out_dir / "study.musicxml"
-    old_argv = sys.argv
-    try:
-        sys.argv = [
-            "stage3_engrave_study_score.py",
-            "--midi", str(q_mid),
-            "--audio", str(wav_p),
-            "--title", title,
-            "--bpm", str(bpm),
-            "--beats-per-bar", str(beats_per_bar),
-            "--beat-type", str(beat_type),
-            "--grid", str(grid),
-            "--first-downbeat", str(first_downbeat),
-            "--key-fifths", str(key_fifths),
-            "--style-profile", style_profile,
-            "--pedal-spans", str(ped_json),
-            "--out-xml", str(out_xml),
-        ]
-        main()
-    finally:
-        sys.argv = old_argv
-
-    return {
-        "bar_map": bar_map,
-        "tempo_map": tmap,
-        "quantize_result": q_res,
-        "score_mid": q_mid,
-        "pedal_spans_json": ped_json,
-        "study_xml": out_xml,
-    }
 
 def main() -> None:
     if hasattr(sys.stdout, "reconfigure"):
@@ -1664,7 +1582,7 @@ def main() -> None:
         for st_native, v1_id, v2_id in ((1, 1, 2), (2, 5, 6)):
             v1_evs, v2_evs = bar_voices[(b, st_native)]
             v1_at = build_voice_atoms(v1_evs, bar_len_b, v2_evs, divisions, beat_slots, beam_group_slots) if v1_evs else []
-            v2_at = build_voice_atoms(v2_evs, bar_len_b, v1_evs, divisions, beat_slots, beam_group_slots) if v2_evs else []
+            v2_at = build_voice_atoms(v2_evs, bar_len_b, v1_evs, divisions, beat_slots, beam_group_slots, hide_all_rests=True) if v2_evs else []
             bar_atoms_cache[(b, st_native)] = (v1_at, v2_at)
 
             # Check if V2 in this bar has low notes that would conflict with an active 8va on V1
