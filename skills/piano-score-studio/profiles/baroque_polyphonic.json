@@ -21,7 +21,8 @@
     "enable_gap_bridging": false,
     "bridge_rms_db": -22.0,
     "anchor_min_dur_beats": 1.0,
-    "max_voices_per_hand": 2
+    "max_voices_per_hand": 2,
+    "max_pedal_sustain_beats": 0.0
   },
   "dynamics": {
     "pedal_style": "dry_articulated",

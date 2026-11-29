@@ -21,7 +21,8 @@
     "enable_gap_bridging": false,
     "bridge_rms_db": -28.0,
     "anchor_min_dur_beats": 1.5,
-    "max_voices_per_hand": 2
+    "max_voices_per_hand": 2,
+    "max_pedal_sustain_beats": 2.0
   },
   "dynamics": {
     "pedal_style": "rhythmic_half_pedal",
@@ -29,7 +30,7 @@
     "lh_ceiling_vel": 100
   },
   "eval_rubric": {
-    "s1_min_circular_r_pass": 0.50,
+    "s1_min_circular_r_pass": 0.5,
     "s1_max_drift_ms_pass": 50.0,
     "s1_require_downbeat_peak": false,
     "s1_spurious_16_pass_pct": 15.0,

@@ -21,7 +21,8 @@
     "enable_gap_bridging": true,
     "bridge_rms_db": -38.0,
     "anchor_min_dur_beats": 1.5,
-    "max_voices_per_hand": 2
+    "max_voices_per_hand": 2,
+    "max_pedal_sustain_beats": 4.0
   },
   "dynamics": {
     "pedal_style": "legato_harmonic",
@@ -29,7 +30,7 @@
     "lh_ceiling_vel": 90
   },
   "eval_rubric": {
-    "s1_min_circular_r_pass": 0.70,
+    "s1_min_circular_r_pass": 0.7,
     "s1_max_drift_ms_pass": 30.0,
     "s1_require_downbeat_peak": true,
     "s1_spurious_16_pass_pct": 2.0,
