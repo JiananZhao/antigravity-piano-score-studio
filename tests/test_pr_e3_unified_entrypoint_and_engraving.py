@@ -330,6 +330,7 @@ def test_e3_lake_real_midi_bar43_bar53_54_and_pedal_anchors(tmp_path: Path) -> N
         preserved_onsets=beats_obj["expected"]["preserved_real_onsets"],
         run_stage2=True,
     )
+    assert abs(res["first_downbeat"] - 0.96) <= 0.05, f"Lake first_downbeat misaligned: {res['first_downbeat']}s != 0.96±0.05s"
     assert res["cleaned_mid"] is not None and res["cleaned_mid"].is_file()
     root = ET.parse(res["study_xml"]).getroot()
     assert root.findtext(".//identification/creator[@type='composer']") == "Forestbay"
@@ -433,7 +434,7 @@ def test_e3_pedal_alignment_randomized_property_test() -> None:
             if peds_b:
                 ET.SubElement(ET.SubElement(m, "backup"), "duration").text = str(bar_slots)
                 pcur = 0
-                for p_sl, ptype, p_off in peds_b:
+                for p_sl, ptype, p_off, p_staff in peds_b:
                     if p_sl > pcur:
                         ET.SubElement(ET.SubElement(m, "forward"), "duration").text = str(p_sl - pcur)
                         pcur = p_sl
@@ -441,7 +442,7 @@ def test_e3_pedal_alignment_randomized_property_test() -> None:
                     ET.SubElement(ET.SubElement(dp, "direction-type"), "pedal", type=ptype, line="yes")
                     if p_off:
                         ET.SubElement(dp, "offset").text = str(int(p_off))
-                    ET.SubElement(dp, "staff").text = "2"
+                    ET.SubElement(dp, "staff").text = str(int(p_staff))
                 if pcur < bar_slots:
                     ET.SubElement(ET.SubElement(m, "forward"), "duration").text = str(bar_slots - pcur)
 
