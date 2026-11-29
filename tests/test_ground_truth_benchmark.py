@@ -1,8 +1,8 @@
 """Programmatic Ground-Truth Benchmark Suite for Piano Score Studio (PR-C2).
 
 Generates ground-truth piano scores across diverse meters (3/4, 4/4, 6/8), applies
-humanized rubato + micro-timing jitter + CC64 pedaling, runs the shared Stage 1 -> Stage 3
-production entrypoint (`run_raw_midi_to_xml_pipeline`), and compares outputs directly
+humanized rubato + micro-timing jitter + CC64 pedaling, runs the Stage 1 quantization -> Stage 3
+test harness (`_run_stage1_quantize_to_stage3_test_harness`), and verifies outputs
 against known ground-truth answers (barlines, hands, clefs, cross-staff, cross-bar 8va/8vb,
 and Stage 2 safe outlier verdicts).
 """
@@ -127,6 +127,102 @@ def _collect_xml_chords(root: ET.Element, step_map: dict[str, int]) -> dict[tupl
     return all_chords
 
 
+def _run_stage1_quantize_to_stage3_test_harness(
+    raw_midi_path: Path,
+    raw_beats: np.ndarray,
+    duration_sec: float,
+    bpm: float,
+    first_downbeat: float,
+    first_note_sec: float,
+    out_dir: Path,
+    title: str = "Piano Piece",
+    beats_per_bar: int = 4,
+    beat_type: int = 4,
+    grid: int = 4,
+    key_fifths: int = 0,
+    style_profile: str = "pop_ballad",
+    preserved_onsets: list[float] | None = None,
+    tempo_mode: str = "tempo-map",
+) -> dict:
+    """Test harness: Stage 1 beat repair + BarMap + pedal_spans.json + quantization -> Stage 3 engraving.
+
+    Note: Takes pre-computed beats/first_downbeat and skips beat_this, calibrate_meter_and_downbeat,
+    and Stage 2 audio pitch audit; intended strictly as a deterministic test harness rather than a
+    production entrypoint.
+    """
+    s1 = _load_script("stage1_tempo_and_transcribe.py")
+    tm = _load_script("tempo_map.py")
+    te = _load_script("transcription_engines.py")
+    s3 = _load_script("stage3_engrave_study_score.py")
+
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    times = np.arange(0.0, float(duration_sec), 0.01)
+    flux = np.full_like(times, 0.15)
+    for t_real in (preserved_onsets or []):
+        flux[np.abs(times - float(t_real)) < 0.03] = 0.95
+    cleaned, _ = s1.clean_beat_sequence(np.asarray(raw_beats, dtype=np.float64), times=times, full_flux=flux, return_details=True)
+
+    bar_map = tm.build_bar_map(
+        beats=cleaned,
+        bpm=float(bpm),
+        beats_per_bar=beats_per_bar,
+        beat_type=beat_type,
+        first_downbeat=float(first_downbeat),
+        first_note_sec=float(first_note_sec),
+        dur_s=float(duration_sec),
+        mode=tempo_mode,
+        grid=grid,
+    )
+    tmap = tm._tempo_map_from_bar_map(bar_map, float(bpm), beats_per_bar, beat_type, float(first_downbeat))
+    perf_notes = te.read_midi_note_events_sec(Path(raw_midi_path), pad_sec=0.0)
+    cc64_evs = te.read_midi_cc64_events_sec(Path(raw_midi_path), pad_sec=0.0)
+
+    ped_obj = te.extract_pedal_spans_from_cc64(cc64_evs, tmap, float(duration_sec))
+    ped_json = out_dir / "pedal_spans.json"
+    ped_json.write_text(json.dumps(ped_obj, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    q_mid = out_dir / "score.mid"
+    q_res = te.quantize_performance_midi(
+        perf_notes, tmap, grid=grid, beats_per_bar=beats_per_bar, beat_type=beat_type, out_mid=q_mid, cc64_events=cc64_evs
+    )
+
+    wav_p = out_dir / "silence.wav"
+    sr = 4000
+    sf.write(str(wav_p), np.zeros((int(sr * (duration_sec + 5.0)), 2), dtype=np.float32), sr, subtype="PCM_16")
+
+    out_xml = out_dir / "study.musicxml"
+    old_argv = sys.argv
+    try:
+        sys.argv = [
+            "stage3_engrave_study_score.py",
+            "--midi", str(q_mid),
+            "--audio", str(wav_p),
+            "--title", title,
+            "--bpm", str(bpm),
+            "--beats-per-bar", str(beats_per_bar),
+            "--beat-type", str(beat_type),
+            "--grid", str(grid),
+            "--first-downbeat", str(first_downbeat),
+            "--key-fifths", str(key_fifths),
+            "--style-profile", style_profile,
+            "--pedal-spans", str(ped_json),
+            "--out-xml", str(out_xml),
+        ]
+        s3.main()
+    finally:
+        sys.argv = old_argv
+
+    return {
+        "bar_map": bar_map,
+        "tempo_map": tmap,
+        "quantize_result": q_res,
+        "score_mid": q_mid,
+        "pedal_spans_json": ped_json,
+        "study_xml": out_xml,
+    }
+
+
 def test_gt_humanized_rubato_full_pipeline_3_4_and_4_4_with_pickup(tmp_path: Path) -> None:
     """PR-C2 true ground-truth test: humanized rubato + jitter + CC64 MIDI through full Stage 1 -> Stage 3 pipeline."""
     s3 = _load_script("stage3_engrave_study_score.py")
@@ -173,7 +269,7 @@ def test_gt_humanized_rubato_full_pipeline_3_4_and_4_4_with_pickup(tmp_path: Pat
         _write_humanized_raw_midi(raw_mid, perf_notes, cc64_evs)
         first_note_sec = min(x[0] for x in perf_notes)
 
-        res = s3.run_raw_midi_to_xml_pipeline(
+        res = _run_stage1_quantize_to_stage3_test_harness(
             raw_midi_path=raw_mid,
             raw_beats=beats,
             duration_sec=dur_s,
@@ -447,8 +543,8 @@ def test_gt_stage2_register_outlier_safe_deletion_policy() -> None:
     assert [c["weaker_midi"] for c in confirmed] == [99], f"Only overtone ghost should be deleted, got {confirmed}"
 
 
-def test_gt_lake_real_midi_via_shared_production_pipeline(tmp_path: Path) -> None:
-    """PR-C2 regression on real Lake via shared production entrypoint (with pedal_spans.json)."""
+def test_gt_lake_real_midi_via_stage1_to_stage3_harness(tmp_path: Path) -> None:
+    """PR-C2 regression on real Lake via Stage 1 quantization -> Stage 3 harness (with pedal_spans.json)."""
     s3 = _load_script("stage3_engrave_study_score.py")
     eg = _load_script("eval_gate_runner.py")
 
@@ -457,7 +553,7 @@ def test_gt_lake_real_midi_via_shared_production_pipeline(tmp_path: Path) -> Non
     raw_mid_path = tmp_path / "lake_score_raw.mid"
     raw_mid_path.write_bytes(base64.b64decode((fix_dir / "lake_score_raw.mid.b64").read_text(encoding="utf-8")))
 
-    res = s3.run_raw_midi_to_xml_pipeline(
+    res = _run_stage1_quantize_to_stage3_test_harness(
         raw_midi_path=raw_mid_path,
         raw_beats=np.asarray(beats_data["raw_beats"], dtype=np.float64),
         duration_sec=float(beats_data["duration_sec"]),
@@ -480,7 +576,8 @@ def test_gt_lake_real_midi_via_shared_production_pipeline(tmp_path: Path) -> Non
     assert span_res["unmarked_gt12"] == 0, f"Lake unmarked >12st: {span_res}"
 
     led_res = eg.evaluate_ledger_lines_and_octave_shifts(root)
-    assert led_res["notes_gt3_ledger_lines"] <= 3, f"Lake >3 ledger lines too high: {led_res}"
+    assert led_res["notes_gt3_ledger_lines"] == 0, f"Lake still had >3 ledger lines: {led_res}"
+    assert led_res["verdict"] == "PASS", f"Lake ledger verdict not PASS: {led_res}"
     assert led_res["unclosed_octave_shifts"] == 0, f"Lake unclosed octave shifts: {led_res}"
 
     ped_res = eg.evaluate_xml_pedal_coverage(root, ped_slots, full_bar_units=16, pedal_style="legato_harmonic")
@@ -488,3 +585,63 @@ def test_gt_lake_real_midi_via_shared_production_pipeline(tmp_path: Path) -> Non
 
     sus_res = eg.evaluate_sustain_ratio(root, ped_slots, full_bar_units=16, divisions=4, max_sustain_beats=4.0)
     assert sus_res["sustain_ratio"] >= 0.80 and sus_res["verdict"] == "PASS"
+
+
+def test_gt_no_midbar_clef_switch_across_sustaining_v2_bass_and_eval_details(tmp_path: Path, monkeypatch) -> None:
+    """PR-C2 regression (Lake Bar 53 pattern): sustained V2 bass (Bb2) forbids mid-bar treble switch & Eval reports exact details."""
+    s3 = _load_script("stage3_engrave_study_score.py")
+    eg = _load_script("eval_gate_runner.py")
+
+    # Bar 1: LH holds Bb2(46) for full bar while upper LH voice climbs F3(53) -> Bb3(58) -> F4(65) -> Bb4(70)
+    # Bar 2: LH stays in high treble register F4(65)..D5(74) with NO sustaining bass
+    # Bar 3: LH stays in high treble register G4(67)..F5(77)
+    tuples = [
+        (0, 16, 46, 72),  # Sustained Bb2 across all 4 beats of Bar 1
+        (4, 4, 58, 62), (8, 4, 65, 64), (12, 4, 70, 66),
+        (0, 16, 74, 76),
+        (16, 4, 65, 66), (20, 4, 69, 66), (24, 4, 72, 66), (28, 4, 74, 66),
+        (16, 16, 81, 76),
+        (32, 4, 67, 66), (36, 4, 70, 66), (40, 4, 74, 66), (44, 4, 77, 66),
+        (32, 16, 82, 76),
+    ]
+    mid_p = tmp_path / "sustained_v2.mid"
+    wav_p = tmp_path / "sustained_v2.wav"
+    xml_p = tmp_path / "sustained_v2.musicxml"
+    _write_score_midi(mid_p, tuples, bpm=72.0, divisions=4)
+    sf.write(str(wav_p), np.zeros((4000 * 15, 2), dtype=np.float32), 4000, subtype="PCM_16")
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "stage3_engrave_study_score.py",
+            "--midi", str(mid_p), "--audio", str(wav_p), "--title", "Sustained V2 Clef Test",
+            "--bpm", "72", "--beats-per-bar", "4", "--beat-type", "4", "--grid", "4",
+            "--first-downbeat", "0.0", "--key-fifths", "-2", "--out-xml", str(xml_p),
+        ],
+    )
+    s3.main()
+    root = ET.parse(str(xml_p)).getroot()
+    led = eg.evaluate_ledger_lines_and_octave_shifts(root)
+    assert led["notes_gt3_ledger_lines"] == 0, f"Sustained Bb2 pushed into wrong clef: {led}"
+    assert led["excess_ledger_details"] == []
+    assert led["verdict"] == "PASS"
+
+    # Verify Voice 6 (LH secondary voice) rests are all hidden (print-object="no")
+    for note in root.findall(".//part/measure/note"):
+        if note.find("rest") is not None and note.findtext("voice") in ("2", "6"):
+            assert note.attrib.get("print-object") == "no", "Secondary voice rest should be hidden"
+
+    # Verify Eval reports exact measure/staff/voice/pitch/clef/ledger_lines when an excess ledger note exists
+    bad_xml = ET.fromstring(
+        '<score-partwise><part id="P1"><measure number="53">'
+        '<attributes><divisions>4</divisions><clef number="2"><sign>G</sign><line>2</line></clef></attributes>'
+        '<note><pitch><step>B</step><alter>-1</alter><octave>2</octave></pitch>'
+        '<duration>16</duration><voice>6</voice><staff>2</staff></note>'
+        '</measure></part></score-partwise>'
+    )
+    bad_led = eg.evaluate_ledger_lines_and_octave_shifts(bad_xml)
+    assert bad_led["notes_gt3_ledger_lines"] == 1
+    assert len(bad_led["excess_ledger_details"]) == 1
+    det = bad_led["excess_ledger_details"][0]
+    assert det == {"measure": 53, "staff": "2", "voice": "6", "pitch": "Bb2", "clef": "G", "ledger_lines": 5}
