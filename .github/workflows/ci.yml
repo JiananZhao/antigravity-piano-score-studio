@@ -29,7 +29,7 @@ jobs:
           pip install "numpy>=1.26" "soundfile>=0.12" "mido>=1.3" pytest verovio
 
       - name: Verify Verovio renderer is available
-        run: python -c "import verovio; print('Verovio:', verovio.__version__)"
+        run: python -c "import verovio; print('Verovio:', verovio.toolkit().getVersion())"
 
       - name: Static syntax compilation check (py_compile)
         run: python -m py_compile skills/piano-score-studio/scripts/*.py
