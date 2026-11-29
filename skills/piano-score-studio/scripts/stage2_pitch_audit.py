@@ -169,13 +169,16 @@ def harmonic_evidence(mono: np.ndarray, sr: int, t_on: float, midi: int) -> dict
 
     snrs, ogs = [], []
     f0_db = -80.0
+    max_freq = min(float(sr) * 0.45, 12000.0)
     for h in (1, 2, 3):
         fh = f0 * h
-        if fh > 6000:
+        if fh > max_freq:
             break
         bw = max(fh * 0.025, 4.0)
         m = (fs >= fh - bw) & (fs <= fh + bw)
         bg = (fs >= fh - 5 * bw) & (fs <= fh + 5 * bw) & (~m)
+        if not np.any(m) or not np.any(bg):
+            break
         pk = float(np.max(spec[m])) + 1e-12
         bg_m = float(np.median(spec[bg])) + 1e-12
         pre_pk = float(np.max(spec_pre[m])) + 1e-12
@@ -185,10 +188,108 @@ def harmonic_evidence(mono: np.ndarray, sr: int, t_on: float, midi: int) -> dict
         ogs.append(20.0 * np.log10(pk / pre_pk))
     return {
         "f0_db": round(f0_db, 2),
-        "snr_db": round(float(np.mean(snrs)), 2),
-        "og_db": round(float(np.max(ogs)), 2),
+        "snr_db": round(float(np.mean(snrs)) if snrs else 0.0, 2),
+        "og_db": round(float(np.max(ogs)) if ogs else 0.0, 2),
     }
 
+
+
+def audit_extreme_register_outliers(
+    notes: list[dict],
+    isolation_semitones: int = 12,
+    neighbor_window_sec: float = 0.75,
+    ghost_og_db: float = 3.0,
+    weak_snr_db: float = 10.0,
+    overtone_f0_gap_db: float = 12.0,
+) -> tuple[list[dict], list[dict]]:
+    """PR-C: Acoustic-evidence audit for isolated extreme-register outliers (no hardcoded pitch ceiling).
+
+    Flags a note as a candidate outlier only when it is BOTH:
+      1. Statistically isolated from its local register neighborhood (> `isolation_semitones` above local p90
+         or below local p10, and no neighboring note within `neighbor_window_sec` is within 7 semitones).
+      2. Acoustically unsupported: weak onset gain (`og_db < ghost_og_db`), low harmonic SNR (`snr_db < weak_snr_db`),
+         OR frequency-coincident with an overtone (h=2..6) of a simultaneous stronger lower note.
+    Genuine strong high/low-register notes with independent acoustic onset & SNR are kept (`REAL_EXTREME_NOTE`).
+    """
+    if len(notes) < 8:
+        return [], []
+
+    outliers: list[dict] = []
+    confirmed: list[dict] = []
+    n_tot = len(notes)
+
+    for idx, n in enumerate(notes):
+        lo_i = max(0, idx - 24)
+        hi_i = min(n_tot, idx + 25)
+        local_pitches = [notes[k]["midi"] for k in range(lo_i, hi_i) if k != idx]
+        if len(local_pitches) < 6:
+            continue
+        p90 = float(np.percentile(local_pitches, 90))
+        p10 = float(np.percentile(local_pitches, 10))
+        midi = int(n["midi"])
+        is_high_out = midi > (p90 + isolation_semitones)
+        is_low_out = midi < (p10 - isolation_semitones)
+        if not (is_high_out or is_low_out):
+            continue
+
+        # Must be genuinely isolated in time+pitch (not part of a real high/low melodic phrase or chord)
+        t_on = float(n["t_on"])
+        has_pitch_neighbor = any(
+            k != idx
+            and abs(float(notes[k]["t_on"]) - t_on) <= neighbor_window_sec
+            and abs(int(notes[k]["midi"]) - midi) <= 7
+            for k in range(lo_i, hi_i)
+        )
+        if has_pitch_neighbor:
+            continue
+
+        # Check whether f0 is explained as an overtone (h=2..6) of a simultaneous stronger lower note
+        f0 = 440.0 * (2.0 ** ((midi - 69) / 12.0))
+        overtone_of: dict | None = None
+        if is_high_out:
+            for k in range(lo_i, hi_i):
+                if k == idx:
+                    continue
+                other = notes[k]
+                if int(other["midi"]) >= midi or abs(float(other["t_on"]) - t_on) > 0.08:
+                    continue
+                f_low = 440.0 * (2.0 ** ((int(other["midi"]) - 69) / 12.0))
+                ratio = f0 / max(1e-6, f_low)
+                nearest_h = int(round(ratio))
+                if 2 <= nearest_h <= 6 and abs(ratio - nearest_h) / nearest_h <= 0.025:
+                    if float(other.get("f0_db", -80.0)) >= float(n.get("f0_db", -80.0)) + 6.0:
+                        overtone_of = other
+                        break
+
+        f0_db = float(n.get("f0_db", -80.0))
+        snr_db = float(n.get("snr_db", 0.0))
+        og_db = float(n.get("og_db", 0.0))
+        weak_acoustic = (og_db < ghost_og_db) or (snr_db < weak_snr_db)
+        overtone_ghost = overtone_of is not None and (
+            (float(overtone_of.get("f0_db", -80.0)) - f0_db) >= overtone_f0_gap_db or og_db < (ghost_og_db + 3.0)
+        )
+        is_ghost = weak_acoustic or overtone_ghost
+
+        item = {
+            "measure": n.get("measure", 0),
+            "beat": n.get("beat", 1.0),
+            "t_on": round(t_on, 4),
+            "note": n.get("name", str(midi)),
+            "weaker_midi": midi,
+            "direction": "high" if is_high_out else "low",
+            "local_p90": round(p90, 1),
+            "local_p10": round(p10, 1),
+            "f0_db": f0_db,
+            "snr_db": snr_db,
+            "og_db": og_db,
+            "overtone_of": overtone_of.get("name") if overtone_of else None,
+            "verdict": "CONFIRMED_REGISTER_GHOST" if is_ghost else "REAL_EXTREME_NOTE",
+        }
+        outliers.append(item)
+        if is_ghost:
+            confirmed.append(item)
+
+    return outliers, confirmed
 
 def match_raw_onset_times(
     notes: list[dict],
@@ -453,6 +554,14 @@ def main() -> None:
                     if is_ghost:
                         confirmed_ghosts.append(item)
 
+    register_outliers, confirmed_register_ghosts = audit_extreme_register_outliers(
+        notes,
+        ghost_og_db=ghost_og_db,
+        weak_snr_db=min(weak_oos_snr_db, 10.0),
+        overtone_f0_gap_db=ghost_f0_gap_db,
+    )
+    all_confirmed_ghosts = confirmed_ghosts + confirmed_register_ghosts
+
     oos_notes = [n for n in notes if (n["midi"] % 12) not in scale_pcs]
     weak_oos = [n for n in oos_notes if n["snr_db"] < weak_oos_snr_db or n["og_db"] < ghost_og_db]
     low_og_lh = [n for n in notes if n["staff"] == 2 and n["og_db"] < ghost_og_db]
@@ -466,13 +575,13 @@ def main() -> None:
         removed_ghosts = clean_ghost_notes_from_midi(
             Path(args.midi),
             Path(args.clean_midi),
-            confirmed_ghosts,
+            all_confirmed_ghosts,
             tempo_map=tmap,
             has_pickup=has_pickup,
             bar1_offset_quarters=bar1_offset_quarters,
         )
         cleaned_midi_str = str(Path(args.clean_midi))
-    remaining_ghosts = max(0, len(confirmed_ghosts) - removed_ghosts)
+    remaining_ghosts = max(0, len(all_confirmed_ghosts) - removed_ghosts)
 
     report = {
         "stage": "stage_2_transcription_pitch_audit",
@@ -483,7 +592,9 @@ def main() -> None:
         "total_onsets": len(notes),
         "detected_scale_pcs": sorted(PC_NAMES[c] for c in scale_pcs),
         "minor2nd_clashes": clashes,
-        "confirmed_ghost_count_detected": len(confirmed_ghosts),
+        "register_outliers": register_outliers,
+        "confirmed_register_ghost_count": len(confirmed_register_ghosts),
+        "confirmed_ghost_count_detected": len(all_confirmed_ghosts),
         "removed_ghost_notes_count": removed_ghosts,
         "confirmed_ghost_count": remaining_ghosts,
         "cleaned_midi": cleaned_midi_str,
