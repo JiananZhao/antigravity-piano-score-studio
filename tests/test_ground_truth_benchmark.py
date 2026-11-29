@@ -132,7 +132,7 @@ def _run_stage1_quantize_to_stage3_test_harness(
     raw_beats: np.ndarray,
     duration_sec: float,
     bpm: float,
-    first_downbeat: float,
+    first_downbeat: float | None,
     first_note_sec: float,
     out_dir: Path,
     title: str = "Piano Piece",
@@ -143,85 +143,36 @@ def _run_stage1_quantize_to_stage3_test_harness(
     style_profile: str = "pop_ballad",
     preserved_onsets: list[float] | None = None,
     tempo_mode: str = "tempo-map",
+    composer: str | None = None,
+    tempo_text: str | None = None,
+    run_stage2: bool = False,
 ) -> dict:
-    """Test harness: Stage 1 beat repair + BarMap + pedal_spans.json + quantization -> Stage 3 engraving.
+    """Thin delegation wrapper to the unified production pipeline in `piano_studio.py` (PR-E3)."""
+    repo_root = Path(__file__).resolve().parents[1]
+    if str(repo_root) not in sys.path:
+        sys.path.insert(0, str(repo_root))
+    import piano_studio
 
-    Note: Takes pre-computed beats/first_downbeat and skips beat_this, calibrate_meter_and_downbeat,
-    and Stage 2 audio pitch audit; intended strictly as a deterministic test harness rather than a
-    production entrypoint.
-    """
-    s1 = _load_script("stage1_tempo_and_transcribe.py")
-    tm = _load_script("tempo_map.py")
-    te = _load_script("transcription_engines.py")
-    s3 = _load_script("stage3_engrave_study_score.py")
-
-    out_dir = Path(out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    times = np.arange(0.0, float(duration_sec), 0.01)
-    flux = np.full_like(times, 0.15)
-    for t_real in (preserved_onsets or []):
-        flux[np.abs(times - float(t_real)) < 0.03] = 0.95
-    cleaned, _ = s1.clean_beat_sequence(np.asarray(raw_beats, dtype=np.float64), times=times, full_flux=flux, return_details=True)
-
-    bar_map = tm.build_bar_map(
-        beats=cleaned,
-        bpm=float(bpm),
+    return piano_studio.run_production_score_pipeline(
+        raw_midi_path=raw_midi_path,
+        raw_beats=raw_beats,
+        duration_sec=duration_sec,
+        bpm=bpm,
+        first_downbeat=first_downbeat,
+        first_note_sec=first_note_sec,
+        out_dir=out_dir,
+        title=title,
+        composer=composer,
+        tempo_text=tempo_text,
         beats_per_bar=beats_per_bar,
         beat_type=beat_type,
-        first_downbeat=float(first_downbeat),
-        first_note_sec=float(first_note_sec),
-        dur_s=float(duration_sec),
-        mode=tempo_mode,
         grid=grid,
+        key_fifths=key_fifths,
+        style_profile=style_profile,
+        preserved_onsets=preserved_onsets,
+        tempo_mode=tempo_mode,
+        run_stage2=run_stage2,
     )
-    tmap = tm._tempo_map_from_bar_map(bar_map, float(bpm), beats_per_bar, beat_type, float(first_downbeat))
-    perf_notes = te.read_midi_note_events_sec(Path(raw_midi_path), pad_sec=0.0)
-    cc64_evs = te.read_midi_cc64_events_sec(Path(raw_midi_path), pad_sec=0.0)
-
-    ped_obj = te.extract_pedal_spans_from_cc64(cc64_evs, tmap, float(duration_sec))
-    ped_json = out_dir / "pedal_spans.json"
-    ped_json.write_text(json.dumps(ped_obj, ensure_ascii=False, indent=2), encoding="utf-8")
-
-    q_mid = out_dir / "score.mid"
-    q_res = te.quantize_performance_midi(
-        perf_notes, tmap, grid=grid, beats_per_bar=beats_per_bar, beat_type=beat_type, out_mid=q_mid, cc64_events=cc64_evs
-    )
-
-    wav_p = out_dir / "silence.wav"
-    sr = 4000
-    sf.write(str(wav_p), np.zeros((int(sr * (duration_sec + 5.0)), 2), dtype=np.float32), sr, subtype="PCM_16")
-
-    out_xml = out_dir / "study.musicxml"
-    old_argv = sys.argv
-    try:
-        sys.argv = [
-            "stage3_engrave_study_score.py",
-            "--midi", str(q_mid),
-            "--audio", str(wav_p),
-            "--title", title,
-            "--bpm", str(bpm),
-            "--beats-per-bar", str(beats_per_bar),
-            "--beat-type", str(beat_type),
-            "--grid", str(grid),
-            "--first-downbeat", str(first_downbeat),
-            "--key-fifths", str(key_fifths),
-            "--style-profile", style_profile,
-            "--pedal-spans", str(ped_json),
-            "--out-xml", str(out_xml),
-        ]
-        s3.main()
-    finally:
-        sys.argv = old_argv
-
-    return {
-        "bar_map": bar_map,
-        "tempo_map": tmap,
-        "quantize_result": q_res,
-        "score_mid": q_mid,
-        "pedal_spans_json": ped_json,
-        "study_xml": out_xml,
-    }
-
 
 def test_gt_humanized_rubato_full_pipeline_3_4_and_4_4_with_pickup(tmp_path: Path) -> None:
     """PR-C2 true ground-truth test: humanized rubato + jitter + CC64 MIDI through full Stage 1 -> Stage 3 pipeline."""

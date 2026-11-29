@@ -49,6 +49,8 @@ PARAM_STAGE_ROOTS = {
     "style": "stage1_5_style_analysis",
     "key_fifths": "stage1_5_style_analysis",
     "title": "stage3_engrave_score",
+    "composer": "stage3_engrave_score",
+    "tempo_text": "stage3_engrave_score",
     "skip_pdf": "stage3_engrave_score",
     "soundfont": "stage4_render_audio",
     "render_backend": "stage4_render_audio",
@@ -111,6 +113,8 @@ def create_manifest(
     engine: str = "auto",
     device: str = "auto",
     style_profile: str = "auto",
+    composer: str | None = None,
+    tempo_text: str | None = None,
 ) -> dict[str, Any]:
     """Initialize a fresh v3.0 project manifest dictionary."""
     return {
@@ -118,6 +122,8 @@ def create_manifest(
         "project": {
             "song_name": song_name,
             "title": title,
+            "composer": composer,
+            "tempo_text": tempo_text,
             "inputs": [str(Path(x).resolve()) for x in inputs],
             "out_dir": str(out_dir.resolve()),
             "created_at": _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds"),
