@@ -568,6 +568,129 @@ def resolve_display_staff(
     return native_staff
 
 
+def select_tempo_expression(
+    bpm: float,
+    profile: dict | None = None,
+    explicit_text: str | None = None,
+) -> str:
+    """PR-D: Derive standard tempo expression text from BPM and style profile (no hardcoded 'Moderato')."""
+    if explicit_text and explicit_text.strip():
+        return explicit_text.strip()
+    eng = (profile or {}).get("engraving") or {}
+    if eng.get("tempo_text"):
+        return str(eng["tempo_text"]).strip()
+    pid = str((profile or {}).get("profile_id", "")).lower()
+    if "jazz" in pid:
+        if bpm < 80:
+            return "Slow Jazz Ballad"
+        if bpm < 120:
+            return "Medium Swing"
+        return "Up-Tempo Swing"
+    if bpm < 56.0:
+        return "Largo espressivo"
+    if bpm < 68.0:
+        return "Adagio espressivo"
+    if bpm < 80.0:
+        return "Andante espressivo"
+    if bpm < 100.0:
+        return "Moderato espressivo"
+    if bpm < 120.0:
+        return "Allegretto"
+    if bpm < 144.0:
+        return "Allegro"
+    return "Vivace"
+
+
+def plan_grouped_cross_staff(
+    atoms: list[RenderedAtom],
+    native_staff: int,
+    bar: int,
+    rh_clef_map: dict[tuple[int, int], str],
+    lh_clef_map: dict[tuple[int, int], str],
+    beat_slots: int,
+    beam_group_slots: int,
+    pc_table: dict[int, tuple[str, int]],
+) -> list[int]:
+    """PR-D: Plan cross-staff display per contiguous beamed/arpeggio group rather than per single note.
+
+    Groups consecutive non-rest atoms within the same beam/beat group (or connected beam run) and
+    decides cross-staff placement jointly for the group when crossing strictly reduces worst-case
+    ledger lines without pushing other notes in the group past 2 ledger lines.
+    """
+    n = len(atoms)
+    result = [native_staff] * n
+    if n == 0:
+        return result
+
+    def _clef_at_local(cmap: dict[tuple[int, int], str], sl: int, fallback: str) -> str:
+        bs = (sl // max(1, beat_slots)) * max(1, beat_slots)
+        if (bar, bs) in cmap:
+            return cmap[(bar, bs)]
+        cands = [s for (bb, s) in cmap if bb == bar and s <= sl]
+        return cmap[(bar, max(cands))] if cands else cmap.get((bar, 0), fallback)
+
+    # Partition non-rest atoms into contiguous beam/beat groups
+    groups: list[list[int]] = []
+    cur_grp: list[int] = []
+    for idx, at in enumerate(atoms):
+        if at.is_rest or not at.pitches:
+            if cur_grp:
+                groups.append(cur_grp)
+                cur_grp = []
+            continue
+        if not cur_grp:
+            cur_grp = [idx]
+        else:
+            prev_at = atoms[cur_grp[-1]]
+            same_beam_grp = (at.slot // max(1, beam_group_slots)) == (prev_at.slot // max(1, beam_group_slots))
+            contiguous = at.slot == (prev_at.slot + prev_at.dur)
+            if same_beam_grp and contiguous:
+                cur_grp.append(idx)
+            else:
+                groups.append(cur_grp)
+                cur_grp = [idx]
+    if cur_grp:
+        groups.append(cur_grp)
+
+    for grp in groups:
+        # Evaluate per-atom desired staff and group-level feasibility
+        desired = []
+        grp_pitches: list[int] = []
+        for idx in grp:
+            at = atoms[idx]
+            ps = [p[0] for p in at.pitches]
+            grp_pitches.extend(ps)
+            c_rh = _clef_at_local(rh_clef_map, at.slot, "G")
+            c_lh = _clef_at_local(lh_clef_map, at.slot, "F")
+            nat_c, oth_c = (c_rh, c_lh) if native_staff == 1 else (c_lh, c_rh)
+            desired.append(resolve_display_staff(ps, native_staff, nat_c, oth_c, pc_table))
+
+        other_staff = 1 if native_staff == 2 else 2
+        n_cross = sum(1 for d in desired if d == other_staff)
+        if n_cross == 0:
+            continue
+        # If >= half the group wants cross-staff and the whole group is readable on other_staff,
+        # move the entire group together to avoid flickering; otherwise keep individual decisions
+        # only for atoms that truly exceed 3 ledger lines on native staff.
+        c_rh0 = _clef_at_local(rh_clef_map, atoms[grp[0]].slot, "G")
+        c_lh0 = _clef_at_local(lh_clef_map, atoms[grp[0]].slot, "F")
+        oth_c0 = c_rh0 if other_staff == 1 else c_lh0
+        nat_c0 = c_lh0 if native_staff == 2 else c_rh0
+        whole_readable = (
+            all(count_ledger_lines(p, pc_table, oth_c0)[1] <= 2 for p in grp_pitches)
+            and max(count_ledger_lines(p, pc_table, oth_c0)[1] for p in grp_pitches)
+            < max(count_ledger_lines(p, pc_table, nat_c0)[1] for p in grp_pitches)
+        )
+        if n_cross * 2 >= len(grp) and whole_readable:
+            for idx in grp:
+                result[idx] = other_staff
+        else:
+            for idx, d in zip(grp, desired):
+                result[idx] = d
+
+    return result
+
+
 def plan_score_octave_shifts(
     timeline: list[tuple[int, int, int, list[int], str, bool]],
     pc_table: dict[int, tuple[str, int]],
@@ -598,13 +721,13 @@ def plan_score_octave_shifts(
                 any(count_ledger_lines(p, pc_table, "G")[0] > 3 for p in pitches)
                 and all(count_ledger_lines(p, pc_table, "G", octave_shift_diatonic=-7)[1] <= 3 for p in pitches)
             )
-            can_hold_8va[i] = all(count_ledger_lines(p, pc_table, "G", octave_shift_diatonic=-7)[0] >= -1 for p in pitches)
+            can_hold_8va[i] = all(count_ledger_lines(p, pc_table, "G", octave_shift_diatonic=-7)[0] >= -2 for p in pitches)
         else:
             need_8vb[i] = (
                 any(count_ledger_lines(p, pc_table, "F")[0] < -3 for p in pitches)
                 and all(count_ledger_lines(p, pc_table, "F", octave_shift_diatonic=7)[1] <= 3 for p in pitches)
             )
-            can_hold_8vb[i] = all(count_ledger_lines(p, pc_table, "F", octave_shift_diatonic=7)[0] <= 1 for p in pitches)
+            can_hold_8vb[i] = all(count_ledger_lines(p, pc_table, "F", octave_shift_diatonic=7)[0] <= 2 for p in pitches)
 
     active: str | None = None
     last_key: tuple[int, int, int] | None = None
@@ -1396,6 +1519,8 @@ def main() -> None:
     ap.add_argument("--audio", required=True)
     ap.add_argument("--title", default="Piano Piece")
     ap.add_argument("--subtitle", default="Piano Solo (Study Edition)")
+    ap.add_argument("--composer", default=None, help="Optional composer/artist name for MusicXML metadata")
+    ap.add_argument("--tempo-text", default=None, help="Optional tempo expression text override (auto-derived from BPM/profile if omitted)")
     ap.add_argument("--bpm", type=float, required=True)
     ap.add_argument("--beats-per-bar", type=int, required=True)
     ap.add_argument("--beat-type", type=int, default=4, choices=(4, 8), help="Time signature denominator (4 or 8)")
@@ -1471,7 +1596,12 @@ def main() -> None:
     dyns = derive_dynamics_from_csv(Path(args.dynamics_csv) if args.dynamics_csv else None, max_bar)
 
     root = ET.Element("score-partwise", version="4.0")
+    work_el = ET.SubElement(root, "work")
+    ET.SubElement(work_el, "work-title").text = args.title
+    ET.SubElement(root, "movement-title").text = args.title
     ident = ET.SubElement(root, "identification")
+    if args.composer and args.composer.strip():
+        ET.SubElement(ident, "creator", type="composer").text = args.composer.strip()
     enc = ET.SubElement(ident, "encoding")
     ET.SubElement(enc, "software").text = "Piano Score Studio Engraver v2"
     for el_name in ("accidental", "beam", "stem"):
@@ -1499,6 +1629,10 @@ def main() -> None:
     cr2 = ET.SubElement(root, "credit", page="1")
     ET.SubElement(cr2, "credit-type").text = "subtitle"
     ET.SubElement(cr2, "credit-words", {"default-x": "600", "default-y": "1565", "justify": "center", "valign": "top", "font-size": "13", "font-style": "italic"}).text = args.subtitle
+    if args.composer and args.composer.strip():
+        cr3 = ET.SubElement(root, "credit", page="1")
+        ET.SubElement(cr3, "credit-type").text = "composer"
+        ET.SubElement(cr3, "credit-words", {"default-x": "1120", "default-y": "1525", "justify": "right", "valign": "top", "font-size": "11"}).text = args.composer.strip()
 
     plist = ET.SubElement(root, "part-list")
     sp = ET.SubElement(plist, "score-part", id="P1")
@@ -1588,16 +1722,17 @@ def main() -> None:
             # Check if V2 in this bar has low notes that would conflict with an active 8va on V1
             has_v2_conflict = bool(v2_at)
             for v_id, atoms_list in ((v1_id, v1_at), (v2_id, v2_at)):
+                disp_list = plan_grouped_cross_staff(
+                    atoms_list, st_native, b, rh_clef_map, lh_clef_map, beat_slots, beam_group_slots, pc_table
+                )
                 for a_idx, at in enumerate(atoms_list):
+                    disp_st = disp_list[a_idx]
+                    bar_display_staff[(b, v_id, a_idx)] = disp_st
                     if at.is_rest or not at.pitches:
-                        bar_display_staff[(b, v_id, a_idx)] = st_native
                         continue
                     ps = [p[0] for p in at.pitches]
                     c_rh = _clef_at(rh_clef_map, b, at.slot, "G")
                     c_lh = _clef_at(lh_clef_map, b, at.slot, "F")
-                    nat_c, oth_c = (c_rh, c_lh) if st_native == 1 else (c_lh, c_rh)
-                    disp_st = resolve_display_staff(ps, st_native, nat_c, oth_c, pc_table)
-                    bar_display_staff[(b, v_id, a_idx)] = disp_st
                     disp_clef = c_rh if disp_st == 1 else c_lh
                     if disp_st == 1:
                         staff1_tl.append((b, v_id, a_idx, ps, disp_clef, has_v2_conflict))
@@ -1648,7 +1783,8 @@ def main() -> None:
             prev_lh_clef = init_lh_clef
 
             d_top = ET.SubElement(m_el, "direction", placement="above", system="only-top")
-            ET.SubElement(ET.SubElement(d_top, "direction-type"), "words", {"font-weight": "bold", "font-size": "11", "relative-y": "24"}).text = "Moderato espressivo"
+            tempo_label = select_tempo_expression(args.bpm, profile=profile, explicit_text=args.tempo_text)
+            ET.SubElement(ET.SubElement(d_top, "direction-type"), "words", {"font-weight": "bold", "font-size": "11", "relative-y": "24"}).text = tempo_label
             met = ET.SubElement(ET.SubElement(d_top, "direction-type"), "metronome", {"parentheses": "no", "relative-y": "24", "default-x": "12"})
             ET.SubElement(met, "beat-unit").text = "eighth" if args.beat_type == 8 else "quarter"
             ET.SubElement(met, "per-minute").text = str(int(round(args.bpm)))
