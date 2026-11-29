@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 import xml.etree.ElementTree as ET
 from collections import Counter
@@ -518,11 +519,75 @@ def detect_audio_sustain_evidence(
     }
 
 
+_VEROVIO_SUBPROC_CODE = """
+import json, sys, verovio
+xml_text = sys.stdin.read()
+if hasattr(verovio, "enableLog"):
+    verovio.enableLog(verovio.LOG_WARNING)
+if hasattr(verovio, "enableLogToBuffer"):
+    verovio.enableLogToBuffer(True)
+tk = verovio.toolkit()
+tk.setOptions({"breaks": "auto", "adjustPageHeight": True})
+ok = bool(tk.loadData(xml_text))
+pages = int(tk.getPageCount()) if ok else 0
+for p in range(1, pages + 1):
+    tk.renderToSVG(p)
+raw_log = str(tk.getLog()) if hasattr(tk, "getLog") else ""
+sys.stdout.write(json.dumps({"ok": ok, "pages": pages, "get_log": raw_log}))
+"""
+
+
+def _parse_verovio_subprocess_result(returncode: int, stdout: str, stderr: str) -> dict:
+    """Parse subprocess stdout/stderr from Verovio rendering into a strict PASS/FAIL verdict."""
+    pages = 0
+    get_log = ""
+    parse_err = None
+    if stdout.strip():
+        try:
+            payload = json.loads(stdout.strip().splitlines()[-1])
+            pages = int(payload.get("pages", 0))
+            get_log = str(payload.get("get_log", ""))
+        except Exception as exc:
+            parse_err = f"Failed to parse Verovio runner output: {exc}"
+    else:
+        parse_err = "Verovio runner produced empty stdout"
+
+    seen: set[str] = set()
+    all_warnings: list[str] = []
+    for raw_block in (stderr, get_log):
+        for ln in str(raw_block).splitlines():
+            s = ln.strip()
+            if s and s not in seen:
+                seen.add(s)
+                all_warnings.append(s)
+    if parse_err and parse_err not in seen:
+        all_warnings.append(parse_err)
+    if returncode != 0:
+        all_warnings.append(f"Verovio subprocess exited with code {returncode}")
+    if pages <= 0:
+        all_warnings.append("Verovio loaded 0 pages (failed to parse or render MusicXML)")
+
+    pedal_warnings = [
+        ln for ln in all_warnings
+        if "pedal" in ln.lower() or re.search(r"\bped\b", ln.lower())
+    ]
+    verdict = "PASS" if (returncode == 0 and pages > 0 and len(pedal_warnings) == 0) else "FAIL"
+    return {
+        "available": True,
+        "verdict": verdict,
+        "pedal_warnings": pedal_warnings,
+        "all_warnings": all_warnings,
+        "page_count": pages,
+    }
+
+
 def verify_musicxml_with_verovio(xml_source: str | Path) -> dict:
-    """PR-E4: Verify MusicXML directly with Verovio renderer and capture pedal / engraving warnings."""
-    try:
-        import verovio  # type: ignore
-    except ImportError:
+    """PR-E4: Verify MusicXML directly with Verovio in a subprocess, capturing OS-level stderr & 0-page failures."""
+    import importlib.util
+    import subprocess
+    import sys
+
+    if importlib.util.find_spec("verovio") is None:
         return {
             "available": False,
             "verdict": "SKIPPED",
@@ -531,27 +596,40 @@ def verify_musicxml_with_verovio(xml_source: str | Path) -> dict:
             "page_count": 0,
         }
 
-    xml_text = Path(xml_source).read_text(encoding="utf-8") if isinstance(xml_source, Path) else str(xml_source)
-    tk = verovio.toolkit()
-    if hasattr(verovio, "enableLog"):
-        verovio.enableLog(verovio.LOG_WARNING)
-    if hasattr(verovio, "enableLogToBuffer"):
-        verovio.enableLogToBuffer(True)
-    tk.setOptions({"breaks": "auto", "adjustPageHeight": True})
-    tk.loadData(xml_text)
-    pages = int(tk.getPageCount())
-    for p in range(1, pages + 1):
-        tk.renderToSVG(p)
-    raw_log = tk.getLog() if hasattr(tk, "getLog") else ""
-    all_warnings = [ln.strip() for ln in str(raw_log).splitlines() if ln.strip()]
-    pedal_warnings = [ln for ln in all_warnings if "pedal" in ln.lower() or "ped" in ln.lower()]
-    return {
-        "available": True,
-        "verdict": "PASS" if len(pedal_warnings) == 0 else "FAIL",
-        "pedal_warnings": pedal_warnings,
-        "all_warnings": all_warnings,
-        "page_count": pages,
-    }
+    if isinstance(xml_source, Path):
+        if not xml_source.exists():
+            return {
+                "available": True,
+                "verdict": "FAIL",
+                "pedal_warnings": [],
+                "all_warnings": [f"MusicXML file not found: {xml_source}"],
+                "page_count": 0,
+            }
+        xml_text = xml_source.read_text(encoding="utf-8")
+    else:
+        s_src = str(xml_source)
+        if not s_src.lstrip().startswith("<"):
+            p = Path(s_src)
+            if not p.exists():
+                return {
+                    "available": True,
+                    "verdict": "FAIL",
+                    "pedal_warnings": [],
+                    "all_warnings": [f"MusicXML file not found: {s_src}"],
+                    "page_count": 0,
+                }
+            xml_text = p.read_text(encoding="utf-8")
+        else:
+            xml_text = s_src
+
+    proc = subprocess.run(
+        [sys.executable, "-c", _VEROVIO_SUBPROC_CODE],
+        input=xml_text,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    return _parse_verovio_subprocess_result(proc.returncode, proc.stdout, proc.stderr)
 
 
 def evaluate_xml_pedal_coverage(
@@ -612,18 +690,19 @@ def evaluate_xml_pedal_coverage(
                         anc_local = max((s for s in staff_notes if s <= local_pos), default=0)
                         anchored_sl = b_start + anc_local
                         is_unanchored = True
-                    xml_events.append((g_sl, b_num, ptype, anchored_sl, is_unanchored))
+                    xml_events.append((g_sl, b_num, ptype, anchored_sl, is_unanchored, dir_staff))
 
-    # Validate strict start -> change* -> stop state machine (raw AND renderer-anchored) and reconstruct XML spans
+    # Validate strict start -> change* -> stop state machine (raw, renderer-anchored, AND per-staff consistency)
     seq_errors: list[str] = []
     renderer_anchor_errors: list[str] = []
-    unanchored_pedal_count = sum(1 for *_, u in xml_events if u)
+    unanchored_pedal_count = sum(1 for _, _, _, _, u, _ in xml_events if u)
     xml_spans: list[tuple[int, int]] = []
     is_down = False
     cur_start = 0
     cur_anchored_start = -10**9
+    cur_staff = "2"
     change_count = 0
-    for g_sl, b_num, ptype, anchored_sl, is_unanchored in xml_events:
+    for g_sl, b_num, ptype, anchored_sl, is_unanchored, dir_staff in xml_events:
         if is_unanchored:
             renderer_anchor_errors.append(
                 f"bar {b_num}: pedal '{ptype}' is not anchored on a real pitched note onset on its staff"
@@ -636,6 +715,7 @@ def evaluate_xml_pedal_coverage(
             is_down = True
             cur_start = g_sl
             cur_anchored_start = anchored_sl
+            cur_staff = dir_staff
         elif ptype == "change":
             change_count += 1
             if not is_down:
@@ -643,7 +723,12 @@ def evaluate_xml_pedal_coverage(
                 is_down = True
                 cur_start = g_sl
                 cur_anchored_start = anchored_sl
+                cur_staff = dir_staff
             else:
+                if dir_staff != cur_staff:
+                    renderer_anchor_errors.append(
+                        f"bar {b_num}: pedal 'change' on staff {dir_staff} mismatches open pedal on staff {cur_staff}"
+                    )
                 if anchored_sl <= cur_anchored_start:
                     renderer_anchor_errors.append(
                         f"bar {b_num}: pedal change anchor ({anchored_sl}) <= prior start/change ({cur_anchored_start})"
@@ -656,6 +741,10 @@ def evaluate_xml_pedal_coverage(
             if not is_down:
                 seq_errors.append(f"bar {b_num}: orphan stop without prior start")
             else:
+                if dir_staff != cur_staff:
+                    renderer_anchor_errors.append(
+                        f"bar {b_num}: pedal 'stop' on staff {dir_staff} mismatches open pedal on staff {cur_staff}"
+                    )
                 if anchored_sl <= cur_anchored_start:
                     renderer_anchor_errors.append(
                         f"bar {b_num}: pedal stop anchor ({anchored_sl}) <= prior start/change ({cur_anchored_start})"

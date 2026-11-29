@@ -32,11 +32,11 @@ jobs:
         run: python -c "import verovio; print('Verovio:', verovio.toolkit().getVersion())"
 
       - name: Static syntax compilation check (py_compile)
-        run: python -m py_compile skills/piano-score-studio/scripts/*.py
+        run: python -m py_compile piano_studio.py skills/piano-score-studio/scripts/*.py
 
       - name: CLI --help smoke test on all scripts
         run: |
-          for script in skills/piano-score-studio/scripts/*.py; do
+          for script in piano_studio.py skills/piano-score-studio/scripts/*.py; do
             echo "Checking --help for $script"
             python "$script" --help > /dev/null
           done
