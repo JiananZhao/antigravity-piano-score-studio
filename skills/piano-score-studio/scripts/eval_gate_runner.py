@@ -619,13 +619,8 @@ def evaluate_sustain_ratio(
 
     max_sus_slots = max(divisions, int(round(max_sustain_beats * divisions)))
     by_pitch: dict[int, list[int]] = {}
-    rh_top_at_slot: dict[int, int] = {}
     for n in notes_out:
         by_pitch.setdefault(n["pitch"], []).append(n["start"])
-        if n["staff"] == "1":
-            prev = rh_top_at_slot.get(n["start"])
-            if prev is None or n["pitch"] > prev:
-                rh_top_at_slot[n["start"]] = n["pitch"]
     for plist in by_pitch.values():
         plist.sort()
 
@@ -635,28 +630,35 @@ def evaluate_sustain_ratio(
                 return p_en
         return None
 
-    # Identify LH bass notes (lowest LH pitch at bar/half-bar anchors) and inner RH chord tones under pedal
+    # Identify LH bass anchors (lowest LH pitch at bar start, half-bar, or earliest LH onset in each bar)
     lh_min_at_slot: dict[int, int] = {}
+    lh_earliest_in_bar: dict[int, int] = {}
+    bar_start_map = {b_num: b_start for b_num, b_start, _, _ in layout}
+    bar_end_map = {b_num: (b_start + b_len) for b_num, b_start, b_len, _ in layout}
+    half_bar_units = full_bar_units // 2
+
     for n in notes_out:
         if n["staff"] == "2":
             prev = lh_min_at_slot.get(n["start"])
             if prev is None or n["pitch"] < prev:
                 lh_min_at_slot[n["start"]] = n["pitch"]
-
-    # Map bar_num -> bar_end_slot for bar cap
-    bar_end_map = {b_num: (b_start + b_len) for b_num, b_start, b_len, _ in layout}
+            loc = n["start"] - bar_start_map.get(n["bar"], 0)
+            prev_e = lh_earliest_in_bar.get(n["bar"])
+            if prev_e is None or loc < prev_e:
+                lh_earliest_in_bar[n["bar"]] = loc
 
     num_sum = 0.0
     den_sum = 0.0
     evaluated = 0
     for n in notes_out:
-        # Evaluate LH bass anchors (and non-melody inner voices) under sustain pedal
-        if n["staff"] == "1":
-            if rh_top_at_slot.get(n["start"]) == n["pitch"]:
-                continue
-        else:
-            if lh_min_at_slot.get(n["start"]) != n["pitch"]:
-                continue
+        # Evaluate LH harmonic bass anchors under sustain pedal (not moving upper arpeggio notes in Voice 1)
+        if n["staff"] != "2":
+            continue
+        loc = n["start"] - bar_start_map.get(n["bar"], 0)
+        if loc not in (0, half_bar_units, lh_earliest_in_bar.get(n["bar"], -1)):
+            continue
+        if lh_min_at_slot.get(n["start"]) != n["pitch"]:
+            continue
 
         p_up = find_pedal_up(n["start"])
         if p_up is None or p_up <= n["start"] + divisions:
