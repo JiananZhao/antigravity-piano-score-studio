@@ -99,6 +99,33 @@ def measure_tempo_lock(
     return round(r_val, 3), round(max_drift_ms, 1)
 
 
+def evaluate_s1_downbeat_status(
+    audio_phase_verdict: str,
+    pickup_exceeds_half_bar: bool,
+    pickup_aligned: bool,
+    beat_onsets: list[int],
+    require_downbeat_peak: bool = True,
+) -> str:
+    """Compute s1_downbeat_meter status.
+
+    Odd-beat audio phase misalignment is a blocking FAIL.
+    A pickup exceeding half a bar (or an exact 2-beat half-bar shift) is a non-blocking WARN
+    so genuine long pickups are not stamped with a DRAFT failure watermark.
+    """
+    other_beats = beat_onsets[1:] if len(beat_onsets) > 1 else [0]
+    if audio_phase_verdict == "FAIL":
+        return "FAIL"
+    if pickup_exceeds_half_bar or audio_phase_verdict == "WARN":
+        return "WARN"
+    if not require_downbeat_peak:
+        return "PASS" if pickup_aligned else "WARN"
+    if pickup_aligned and beat_onsets[0] > max(other_beats):
+        return "PASS"
+    if pickup_aligned and beat_onsets[0] >= float(np.mean(other_beats)):
+        return "WARN"
+    return "FAIL"
+
+
 def evaluate_s4_r1_static_dynamics(
     placeholder_only: bool,
     rh_med: float,
@@ -447,6 +474,7 @@ def main() -> None:
     max_voices_per_hand = 1
     dur_errors = 0
     pickup_aligned = True
+    pickup_exceeds_half_bar_xml = False
     unmarked_gt12 = 0
     unclosed_ties = 0
     open_ties: dict[tuple[str, int], int] = {}
@@ -505,9 +533,11 @@ def main() -> None:
         if is_pickup:
             uniq = set(vdur.values())
             max_pickup_units = max(1, full_bar_units // 2)
-            if not uniq or len(uniq) > 1 or not (0 < next(iter(uniq)) <= max_pickup_units):
+            if not uniq or len(uniq) > 1 or not (0 < next(iter(uniq)) <= full_bar_units):
                 dur_errors += 1
                 pickup_aligned = False
+            elif next(iter(uniq)) > max_pickup_units:
+                pickup_exceeds_half_bar_xml = True
         else:
             if any(tot != full_bar_units for tot in vdur.values()):
                 dur_errors += 1
@@ -602,9 +632,7 @@ def main() -> None:
 
     # Check BarMap pickup <= half bar as well as XML Bar 0
     bm_pickup_q = float(((stage1_cal.get("bar_map") or {}).get("pickup_quarters", 0.0)) or 0.0)
-    pickup_exceeds_half_bar = bool(bm_pickup_q > 0.5 * tmap.bar_quarters + 1e-6) or (not pickup_aligned)
-    if pickup_exceeds_half_bar:
-        pickup_aligned = False
+    pickup_exceeds_half_bar = bool(bm_pickup_q > 0.5 * tmap.bar_quarters + 1e-6) or pickup_exceeds_half_bar_xml
 
     audio_phase = evaluate_audio_phase_windows(
         mono=m_o,
@@ -614,19 +642,13 @@ def main() -> None:
         stage1_cal=stage1_cal,
     )
 
-    other_beats = beat_onsets[1:] if len(beat_onsets) > 1 else [0]
-    if pickup_exceeds_half_bar or audio_phase["verdict"] == "FAIL":
-        s1_downbeat_status = "FAIL"
-    elif audio_phase["verdict"] == "WARN":
-        s1_downbeat_status = "WARN"
-    elif not s1_req_db_peak:
-        s1_downbeat_status = "PASS" if pickup_aligned else "WARN"
-    elif pickup_aligned and beat_onsets[0] > max(other_beats):
-        s1_downbeat_status = "PASS"
-    elif pickup_aligned and beat_onsets[0] >= float(np.mean(other_beats)):
-        s1_downbeat_status = "WARN"
-    else:
-        s1_downbeat_status = "FAIL"
+    s1_downbeat_status = evaluate_s1_downbeat_status(
+        audio_phase_verdict=audio_phase["verdict"],
+        pickup_exceeds_half_bar=pickup_exceeds_half_bar,
+        pickup_aligned=pickup_aligned,
+        beat_onsets=beat_onsets,
+        require_downbeat_peak=s1_req_db_peak,
+    )
 
     if unmarked_gt12 > 0 or unclosed_ties > 0:
         s3_play_status = "FAIL"
