@@ -1721,6 +1721,7 @@ def test_pre1_autorepair_reruns_stage2_and_stage3_reads_fresh_midi(tmp_path: Pat
     assert [lbl for lbl, _ in steps_seen] == [
         "Stage 1 (Auto-Repair First Downbeat)",
         "Stage 2 (Auto-Repair First Downbeat)",
+        "Stage 4.1 (Auto-Repair First Downbeat)",
         "Stage 3 (Auto-Repair First Downbeat)",
     ]
     assert used_midi == cleaned_mid
@@ -1752,3 +1753,272 @@ def test_pre1_long_pickup_exceeding_half_bar_is_warn_not_blocking_fail() -> None
         pickup_aligned=True,
         beat_onsets=[20, 10, 12, 8],
     ) == "PASS"
+
+
+def test_prb_cc64_preserved_in_quantized_score_mid_and_pedal_spans_json(tmp_path: Path) -> None:
+    """PR-B: quantize_performance_midi preserves CC64 in score.mid and extract_pedal_spans_from_cc64 aligns to BarMap."""
+    te = _load_script("transcription_engines.py")
+    tm = _load_script("tempo_map.py")
+
+    tmap = tm.TempoMap(bpm=60.0, beats_per_bar=4, beat_type=4, first_downbeat=1.0, mode="fixed-tempo")
+    perf_notes = [
+        {"start_sec": 1.0, "end_sec": 1.45, "pitch": 48, "velocity": 72},
+        {"start_sec": 1.5, "end_sec": 1.95, "pitch": 55, "velocity": 62},
+        {"start_sec": 2.0, "end_sec": 2.45, "pitch": 60, "velocity": 64},
+        {"start_sec": 5.0, "end_sec": 5.45, "pitch": 53, "velocity": 74},
+    ]
+    cc64 = [
+        {"time_sec": 1.0, "value": 127},
+        {"time_sec": 4.9, "value": 0},
+        {"time_sec": 5.0, "value": 127},
+        {"time_sec": 8.9, "value": 0},
+    ]
+    spans_obj = te.extract_pedal_spans_from_cc64(cc64, tmap, dur_s=9.0)
+    assert spans_obj["span_count"] == 2
+    assert spans_obj["cc64_down_ratio"] >= 0.80
+    assert spans_obj["spans"][0]["start_bar"] == 1
+    assert spans_obj["spans"][1]["start_bar"] == 2
+
+    out_mid = tmp_path / "score.mid"
+    q_res = te.quantize_performance_midi(
+        perf_notes, tmap, grid=4, beats_per_bar=4, beat_type=4, out_mid=out_mid, cc64_events=cc64
+    )
+    assert q_res["cc64_count"] == 4
+    mid = mido.MidiFile(str(out_mid))
+    cc_back = [m for tr in mid.tracks for m in tr if m.type == "control_change" and m.control == 64]
+    assert len(cc_back) == 4
+
+
+def test_prb_pedaled_arpeggio_bass_sustains_low_lh_rests_and_pedal_marks() -> None:
+    """PR-B: Pedaled arpeggiated LH chords give bass full sustained duration (half/whole), LH rests/bar <= 1, and >=80% pedal coverage."""
+    s3 = _load_script("stage3_engrave_study_score.py")
+    divisions, bar_slots, beat_slots, beam_group_slots = s3.compute_grid_metrics(4, 4, 4)  # 16 slots/bar
+
+    # 4 bars of pop_ballad arpeggio: LH plays short release (1 eighth = 2 slots) on C3-G3-C4-E4 each bar under CC64 pedal!
+    notes: list = []
+    pedal_spans: list[tuple[int, int]] = []
+    for bar in range(4):
+        b0 = bar * bar_slots
+        bass_p = [48, 45, 41, 43][bar]  # C3, A2, F2, G2
+        notes.append(s3.RawNote(start_slot=b0 + 0, dur=2, pitch=bass_p, hand=2))
+        notes.append(s3.RawNote(start_slot=b0 + 4, dur=2, pitch=bass_p + 7, hand=2))
+        notes.append(s3.RawNote(start_slot=b0 + 8, dur=2, pitch=bass_p + 12, hand=2))
+        notes.append(s3.RawNote(start_slot=b0 + 12, dur=2, pitch=bass_p + 16, hand=2))
+        # RH melody (short quarter on beat 1, half on beat 3)
+        notes.append(s3.RawNote(start_slot=b0 + 0, dur=4, pitch=72, hand=1))
+        notes.append(s3.RawNote(start_slot=b0 + 8, dur=4, pitch=74, hand=1))
+        pedal_spans.append((b0, b0 + bar_slots))
+
+    ext = s3.compute_notated_sustain_durations(
+        notes, pedal_spans_slots=pedal_spans, divisions=divisions, bar_slots=bar_slots, bar1_slot=0, max_sustain_beats=4.0
+    )
+    assert ext >= 4
+    # LH bass notes must be extended to full-bar whole notes (16 slots = 4 beats)!
+    lh_bass = [n for n in notes if n.hand == 2 and n.start_slot % bar_slots == 0]
+    assert all(n.dur >= 8 for n in lh_bass), f"Expected half/whole bass durations, got {[n.dur for n in lh_bass]}"
+    # RH melody must keep its original release duration (4 slots), not smeared to 16!
+    rh_mel = [n for n in notes if n.hand == 1]
+    assert all(n.dur == 4 for n in rh_mel)
+
+    bars_map, max_bar = s3.slice_into_bars(notes, pickup_start=0, bar_slots=bar_slots)
+    slot_rms = np.full(bar_slots * 6, -50.0)
+    lh_visible_rests = 0
+    for b in range(1, max_bar + 1):
+        ped_set = set(range(bar_slots))
+        lh_v1, lh_v2 = s3.simplify_bar_hand(
+            bars_map.get((b, 2), []), b, (b - 1) * bar_slots, bar_slots, slot_rms, divisions,
+            hand=2, pedal_covered_slots=ped_set,
+        )
+        # Bass must be separated into LH Voice 2 with sustained duration >= half note
+        assert lh_v2 is not None and len(lh_v2) >= 1 and lh_v2[0].dur >= 8
+        atoms_v1 = s3.build_voice_atoms(lh_v1, bar_slots, lh_v2, divisions, beat_slots, beam_group_slots)
+        atoms_v2 = s3.build_voice_atoms(lh_v2, bar_slots, lh_v1, divisions, beat_slots, beam_group_slots)
+        lh_visible_rests += sum(1 for a in (atoms_v1 + atoms_v2) if a.is_rest and a.print_object)
+    assert (lh_visible_rests / max_bar) <= 1.0
+
+    # Pedal directions must cover >= 80% of CC64-down time and emit start/change/stop
+    bar_pedals, pstats = s3.plan_bar_pedal_directions(
+        pedal_spans, start_bar=1, max_bar=max_bar, bar_slots=bar_slots, bar1_slot=0, pickup_start=0, beat_slots=beat_slots
+    )
+    assert pstats["cc64_coverage_ratio"] >= 0.80
+    ptypes = {pt for evs in bar_pedals.values() for _, pt in evs}
+    assert "start" in ptypes and ("change" in ptypes or "stop" in ptypes)
+
+
+def test_prb_baroque_dry_profile_disables_pedal_sustain_and_marks() -> None:
+    """PR-B: dry_articulated / max_sustain_beats=0.0 does not extend durations or emit <pedal>."""
+    s3 = _load_script("stage3_engrave_study_score.py")
+    notes = [s3.RawNote(start_slot=0, dur=2, pitch=48, hand=2), s3.RawNote(start_slot=4, dur=2, pitch=55, hand=2)]
+    ext = s3.compute_notated_sustain_durations(notes, [(0, 16)], divisions=4, bar_slots=16, bar1_slot=0, max_sustain_beats=0.0)
+    assert ext == 0 and notes[0].dur == 2
+    bar_pedals, pstats = s3.plan_bar_pedal_directions(
+        [(0, 16)], start_bar=1, max_bar=1, bar_slots=16, bar1_slot=0, pickup_start=0, beat_slots=4, pedal_style="dry_articulated"
+    )
+    assert bar_pedals == {} and pstats["pedal_event_count"] == 0
+
+
+def test_prb_lake_fixture_end_to_end_stage1_stage3_and_pedal_coverage(tmp_path: Path) -> None:
+    """PR-B: End-to-end Lake fixture test (Stage 1 beat repair + BarMap + CC64 quantization -> Stage 3 sustain & <pedal>)."""
+    s1 = _load_script("stage1_tempo_and_transcribe.py")
+    tm = _load_script("tempo_map.py")
+    te = _load_script("transcription_engines.py")
+    s3 = _load_script("stage3_engrave_study_score.py")
+
+    fix_path = Path(__file__).resolve().parent / "fixtures" / "lake_beats.json"
+    data = json.loads(fix_path.read_text(encoding="utf-8"))
+    raw_beats = np.asarray(data["raw_beats"], dtype=np.float64)
+    times = np.arange(0.0, float(data["duration_sec"]), 0.01)
+    flux = np.full_like(times, 0.15)
+    for t_real in data["expected"]["preserved_real_onsets"]:
+        flux[np.abs(times - float(t_real)) < 0.03] = 0.95
+    cleaned, _ = s1.clean_beat_sequence(raw_beats, times=times, full_flux=flux, return_details=True)
+
+    bar_map = tm.build_bar_map(
+        beats=cleaned, bpm=float(data["beat_this_bpm"]), beats_per_bar=4, beat_type=4,
+        first_downbeat=0.96, first_note_sec=float(data["first_note_sec"]),
+        dur_s=float(data["duration_sec"]), mode="tempo-map", grid=4,
+    )
+    tmap = tm._tempo_map_from_bar_map(bar_map, float(data["beat_this_bpm"]), 4, 4, 0.96)
+    assert abs(bar_map["pickup_quarters"] - 0.75) < 1e-6
+
+    # Build 12 bars of Lake-style Bb major rubato arpeggio + 3-sixteenth pickup with CC64 pedal
+    perf_notes = [{"start_sec": tmap.q_to_sec(-0.75), "end_sec": tmap.q_to_sec(-0.25), "pitch": 70, "velocity": 58}]
+    cc64 = []
+    for b in range(1, 13):
+        b_q = (b - 1) * 4.0
+        t_start = tmap.q_to_sec(b_q)
+        t_end = tmap.q_to_sec(b_q + 3.9)
+        cc64.append({"time_sec": t_start, "value": 127})
+        cc64.append({"time_sec": t_end, "value": 0})
+        bass_p = 46 if (b % 2 == 1) else 43  # Bb2 / G2
+        perf_notes.append({"start_sec": t_start, "end_sec": tmap.q_to_sec(b_q + 0.5), "pitch": bass_p, "velocity": 68})
+        perf_notes.append({"start_sec": tmap.q_to_sec(b_q + 1.0), "end_sec": tmap.q_to_sec(b_q + 1.5), "pitch": bass_p + 7, "velocity": 56})
+        perf_notes.append({"start_sec": tmap.q_to_sec(b_q + 2.0), "end_sec": tmap.q_to_sec(b_q + 2.5), "pitch": bass_p + 12, "velocity": 58})
+        perf_notes.append({"start_sec": t_start, "end_sec": tmap.q_to_sec(b_q + 1.0), "pitch": 74, "velocity": 76})
+
+    q_mid = tmp_path / "lake_score.mid"
+    q_res = te.quantize_performance_midi(perf_notes, tmap, grid=4, beats_per_bar=4, beat_type=4, out_mid=q_mid, cc64_events=cc64)
+    assert q_res["has_pickup"] is True and q_res["cc64_count"] == len(cc64)
+
+    divisions, bar_slots, beat_slots, _ = s3.compute_grid_metrics(4, 4, 4)
+    notes, pickup_start = s3.load_midi_notes(q_mid, divisions, bar_slots, has_pickup=True)
+    bar1_slot = bar_slots if pickup_start > 0 else 0
+    s3.split_hands(notes)
+    ped_slots = s3.load_pedal_spans_slots(q_mid, divisions=divisions, bar1_slot=bar1_slot)
+    assert len(ped_slots) == 12
+    s3.compute_notated_sustain_durations(notes, ped_slots, divisions, bar_slots, bar1_slot, max_sustain_beats=4.0)
+    bars_map, max_bar = s3.slice_into_bars(notes, pickup_start, bar_slots)
+    assert max_bar >= 12
+    # Check bars 2, 5, 6, 10, 12 bass notes sustain >= half note (8 slots)
+    slot_rms = np.full(bar_slots * 15, -50.0)
+    for b_chk in (2, 5, 6, 10, 12):
+        _, lh_v2 = s3.simplify_bar_hand(
+            bars_map.get((b_chk, 2), []), b_chk, bar1_slot + (b_chk - 1) * bar_slots, bar_slots,
+            slot_rms, divisions, hand=2, pedal_covered_slots=set(range(bar_slots)),
+        )
+        assert lh_v2 is not None and lh_v2[0].dur >= 8, f"Bar {b_chk} bass did not sustain >= half note"
+    _, pstats = s3.plan_bar_pedal_directions(
+        ped_slots, start_bar=0, max_bar=max_bar, bar_slots=bar_slots, bar1_slot=bar1_slot,
+        pickup_start=pickup_start, beat_slots=beat_slots,
+    )
+    assert pstats["cc64_coverage_ratio"] >= 0.80
+
+
+def test_prb_pedal_marks_preserved_in_empty_lh_bars_and_valid_xml_sequence(tmp_path: Path, monkeypatch) -> None:
+    """PR-B fix: <pedal> marks must not be dropped when LH has whole-measure rests (including Bar 0 and final bar),
+    and the full MusicXML pedal sequence must strictly follow start -> change* -> stop."""
+    import xml.etree.ElementTree as ET
+    s3 = _load_script("stage3_engrave_study_score.py")
+
+    # 4/4 @ 60 BPM, grid=4 (tpb=480, 1 beat=480 ticks, 1 bar=1920 ticks).
+    # Bar 0 (pickup, Beat 4): RH-only C5 (72), LH empty, CC64 starts at Beat 4 (tick 1440)
+    # Bar 1 (ticks 1920..3840): RH E5 + LH C3, CC64 changes at Bar 1 beat 1 (tick 1920)
+    # Bar 2 (ticks 3840..5760): RH-only G5 (LH empty!), CC64 changes at Bar 2 beat 1 (tick 3840)
+    # Bar 3 (ticks 5760..7680): RH-only C6 (LH empty!), CC64 stops at end of Bar 3 (tick 7560)
+    mid = mido.MidiFile(ticks_per_beat=480)
+    tr = mido.MidiTrack()
+    tr.append(mido.MetaMessage("set_tempo", tempo=1_000_000, time=0))
+    evs = [
+        (1440, 1, 64, 127),   # Bar 0 Beat 4: pedal start (LH is empty!)
+        (1440, 2, 72, 75),    # Bar 0 Beat 4: RH C5
+        (1920, 0, 72, 0),
+        (1920, 1, 64, 0),     # Bar 1 Beat 1: pedal change
+        (1920, 1, 64, 127),
+        (1920, 2, 48, 70),    # Bar 1 Beat 1: LH C3
+        (1920, 2, 76, 80),    # Bar 1 Beat 1: RH E5
+        (2880, 0, 48, 0),
+        (2880, 0, 76, 0),
+        (3840, 1, 64, 0),     # Bar 2 Beat 1: pedal change (LH is empty!)
+        (3840, 1, 64, 127),
+        (3840, 2, 79, 78),    # Bar 2 Beat 1: RH G5
+        (4800, 0, 79, 0),
+        (5760, 2, 84, 80),    # Bar 3 Beat 1: RH C6 (LH is empty!)
+        (6720, 0, 84, 0),
+        (7560, 1, 64, 0),     # Bar 3 end: pedal stop (LH is empty!)
+    ]
+    cur_tk = 0
+    for tk, kind, p1, p2 in evs:
+        dt = max(0, tk - cur_tk)
+        cur_tk = tk
+        if kind == 1:
+            tr.append(mido.Message("control_change", channel=0, control=p1, value=p2, time=dt))
+        elif kind == 2:
+            tr.append(mido.Message("note_on", channel=0, note=p1, velocity=p2, time=dt))
+        else:
+            tr.append(mido.Message("note_off", channel=0, note=p1, velocity=0, time=dt))
+    tr.append(mido.MetaMessage("end_of_track", time=0))
+    mid.tracks.append(tr)
+    mid_path = tmp_path / "empty_lh_pedals.mid"
+    mid.save(str(mid_path))
+
+    # Minimal silent WAV for Stage 3 RMS loader
+    sr = 8000
+    wav_path = tmp_path / "silence.wav"
+    sf.write(str(wav_path), np.zeros((sr * 18, 2), dtype=np.float32), sr, subtype="PCM_16")
+    out_xml = tmp_path / "out.musicxml"
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "stage3_engrave_study_score.py",
+            "--midi", str(mid_path),
+            "--audio", str(wav_path),
+            "--bpm", "60",
+            "--beats-per-bar", "4",
+            "--beat-type", "4",
+            "--grid", "4",
+            "--first-downbeat", "4.0",
+            "--out-xml", str(out_xml),
+        ],
+    )
+    s3.main()
+
+    root = ET.parse(str(out_xml)).getroot()
+    pedals_by_bar: dict[int, list[str]] = {}
+    seq: list[str] = []
+    for m_el in root.findall(".//measure"):
+        b_num = int(m_el.attrib["number"])
+        for ped in m_el.findall(".//direction/direction-type/pedal"):
+            ptype = ped.attrib["type"]
+            pedals_by_bar.setdefault(b_num, []).append(ptype)
+            seq.append(ptype)
+
+    # Empty LH bars (Bar 0, Bar 2, Bar 3) must NOT drop their pedal marks!
+    assert "start" in pedals_by_bar.get(0, []), f"Bar 0 start dropped: {pedals_by_bar}"
+    assert "change" in pedals_by_bar.get(2, []), f"Bar 2 change dropped: {pedals_by_bar}"
+    assert "stop" in pedals_by_bar.get(3, []), f"Bar 3 stop dropped: {pedals_by_bar}"
+    assert seq == ["start", "change", "change", "stop"], f"Unexpected pedal sequence: {seq}"
+
+    # Verify strict start -> change* -> stop state machine across the entire piece
+    is_down = False
+    for ptype in seq:
+        if ptype == "start":
+            assert not is_down, f"Nested start while pedal already down: {seq}"
+            is_down = True
+        elif ptype == "change":
+            assert is_down, f"Orphan change without prior start: {seq}"
+        elif ptype == "stop":
+            assert is_down, f"Orphan stop without prior start: {seq}"
+            is_down = False
+    assert not is_down, f"Unclosed pedal at end of piece: {seq}"

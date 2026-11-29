@@ -270,6 +270,300 @@ def split_hands(
             prev_rh_c = 0.65 * prev_rh_c + 0.35 * (sum(x.pitch for x in rh_n) / len(rh_n))
 
 
+def load_pedal_spans_slots(
+    midi_path: Path | None,
+    divisions: int,
+    bar1_slot: int,
+    pedal_spans_json: Path | None = None,
+    stage1_cal: dict | None = None,
+    threshold: int = 64,
+) -> list[tuple[int, int]]:
+    """Load sustain pedal (CC64) down intervals in global slot coordinates (PR-B).
+
+    Prefers BarMap-aligned `pedal_spans.json` (explicit or referenced by `stage1_cal`),
+    and falls back to reading CC64 control changes directly from `midi_path`.
+    """
+    spans: list[tuple[int, int]] = []
+    p_json = pedal_spans_json
+    if p_json is None and isinstance(stage1_cal, dict):
+        cand = (stage1_cal.get("outputs") or {}).get("pedal_spans_json")
+        if cand and Path(cand).is_file():
+            p_json = Path(cand)
+    if p_json is not None and p_json.is_file():
+        data = json.loads(p_json.read_text(encoding="utf-8"))
+        for sp in data.get("spans") or []:
+            s_sl = max(0, bar1_slot + int(round(float(sp["start_q"]) * divisions)))
+            e_sl = max(s_sl, bar1_slot + int(round(float(sp["end_q"]) * divisions)))
+            if e_sl > s_sl:
+                spans.append((s_sl, e_sl))
+    elif midi_path is not None and midi_path.is_file():
+        mid = mido.MidiFile(str(midi_path))
+        ticks_per_slot = mid.ticks_per_beat / float(divisions)
+        raw_cc: list[tuple[int, int]] = []
+        max_tick = 0
+        for tr in mid.tracks:
+            tk = 0
+            for msg in tr:
+                tk += msg.time
+                if tk > max_tick:
+                    max_tick = tk
+                if msg.type == "control_change" and msg.control == 64:
+                    raw_cc.append((tk, int(msg.value)))
+        raw_cc.sort(key=lambda x: x[0])
+        cur_start: int | None = None
+        for tk, val in raw_cc:
+            sl = max(0, int(round(tk / ticks_per_slot)))
+            if val >= threshold:
+                if cur_start is None:
+                    cur_start = sl
+            else:
+                if cur_start is not None:
+                    if sl > cur_start:
+                        spans.append((cur_start, sl))
+                    cur_start = None
+        if cur_start is not None:
+            end_sl = max(cur_start, int(round(max_tick / ticks_per_slot)))
+            if end_sl > cur_start:
+                spans.append((cur_start, end_sl))
+
+    if not spans:
+        return []
+    spans.sort()
+    merged: list[list[int]] = [list(spans[0])]
+    for s_sl, e_sl in spans[1:]:
+        if s_sl < merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], e_sl)
+        else:
+            merged.append([s_sl, e_sl])
+    return [(a, b) for a, b in merged if b > a]
+
+
+def compute_notated_sustain_durations(
+    notes: list[RawNote],
+    pedal_spans_slots: list[tuple[int, int]],
+    divisions: int,
+    bar_slots: int,
+    bar1_slot: int,
+    max_sustain_beats: float = 4.0,
+) -> int:
+    """Extend bass and inner sustained voices under CC64 pedal without smearing RH melody (PR-B).
+
+    Notated end = min(pedal_up, next_same_pitch_onset, harmony_segment_end, cap_end).
+    Melody (top RH voice) retains its original release duration.
+    Returns count of notes whose notated duration was extended.
+    """
+    if max_sustain_beats <= 0.0 or not pedal_spans_slots or not notes:
+        return 0
+
+    max_sustain_slots = max(divisions, int(round(max_sustain_beats * divisions)))
+
+    # 1. Index next same-pitch onset for every pitch
+    by_pitch: dict[int, list[int]] = {}
+    for n in notes:
+        by_pitch.setdefault(n.pitch, []).append(n.start_slot)
+    for plist in by_pitch.values():
+        plist.sort()
+
+    # 2. Identify RH melody notes (top pitch at each RH onset slot)
+    rh_top_at_slot: dict[int, int] = {}
+    for n in notes:
+        if n.hand == 1:
+            prev = rh_top_at_slot.get(n.start_slot)
+            if prev is None or n.pitch > prev:
+                rh_top_at_slot[n.start_slot] = n.pitch
+
+    # 3. Identify harmony segment boundaries: pedal lifts + LH bass-root changes
+    lh_by_slot: dict[int, list[int]] = {}
+    for n in notes:
+        if n.hand == 2:
+            lh_by_slot.setdefault(n.start_slot, []).append(n.pitch)
+    lh_slots = sorted(lh_by_slot)
+    harmony_bounds: set[int] = set()
+    for _, p_end in pedal_spans_slots:
+        harmony_bounds.add(p_end)
+
+    prev_bass_pc: int | None = None
+    prev_bass_pitch: int | None = None
+    prev_bass_slot = -999
+    for sl in lh_slots:
+        low_p = min(lh_by_slot[sl])
+        pc = low_p % 12
+        is_barline = (sl >= bar1_slot) and ((sl - bar1_slot) % bar_slots == 0)
+        is_beat = (sl >= bar1_slot) and ((sl - bar1_slot) % divisions == 0)
+        # Upper arpeggio notes (> 12 semitones above the current bass root) belong to the same harmony
+        is_bass_register = (prev_bass_pitch is None) or (low_p <= prev_bass_pitch + 12) or (low_p <= 52)
+        new_root = (
+            prev_bass_pc is not None
+            and is_bass_register
+            and is_beat
+            and pc != prev_bass_pc
+            and (sl - prev_bass_slot) >= (2 * divisions)
+        )
+        if prev_bass_pc is not None and (is_barline or new_root):
+            harmony_bounds.add(sl)
+        if is_barline or prev_bass_pc is None or new_root:
+            prev_bass_pc = pc
+            prev_bass_pitch = low_p
+            prev_bass_slot = sl
+    sorted_hbounds = sorted(harmony_bounds)
+
+    def find_pedal_up(start_sl: int) -> int | None:
+        for p_st, p_end in pedal_spans_slots:
+            if (p_st - 1) <= start_sl < p_end:
+                return p_end
+        return None
+
+    extended = 0
+    for n in notes:
+        # Keep top RH melody at its original release duration
+        if n.hand == 1 and rh_top_at_slot.get(n.start_slot) == n.pitch:
+            continue
+
+        p_up = find_pedal_up(n.start_slot)
+        if p_up is None or p_up <= n.start_slot + n.dur:
+            continue
+
+        # Next same-pitch onset
+        same_p = by_pitch[n.pitch]
+        nxt_same = p_up
+        for s2 in same_p:
+            if s2 > n.start_slot:
+                nxt_same = s2
+                break
+
+        # Next harmony boundary strictly after start_slot
+        harm_end = p_up
+        for hb in sorted_hbounds:
+            if hb > n.start_slot:
+                harm_end = hb
+                break
+
+        # Cap at bar end if note starts inside a full bar and didn't already cross the barline
+        if n.start_slot >= bar1_slot:
+            bar_idx = (n.start_slot - bar1_slot) // bar_slots
+            cur_bar_end = bar1_slot + (bar_idx + 1) * bar_slots
+        else:
+            cur_bar_end = bar1_slot
+        orig_end = n.start_slot + n.dur
+        bar_cap = cur_bar_end if orig_end <= cur_bar_end else (cur_bar_end + bar_slots)
+
+        cap_end = n.start_slot + max(n.dur, max_sustain_slots)
+        notated_end = min(p_up, nxt_same, harm_end, cap_end, bar_cap)
+        if notated_end > orig_end:
+            n.dur = notated_end - n.start_slot
+            extended += 1
+
+    return extended
+
+
+def plan_bar_pedal_directions(
+    pedal_spans_slots: list[tuple[int, int]],
+    start_bar: int,
+    max_bar: int,
+    bar_slots: int,
+    bar1_slot: int,
+    pickup_start: int,
+    beat_slots: int,
+    pedal_style: str = "legato_harmonic",
+) -> tuple[dict[int, list[tuple[int, str]]], dict]:
+    """Quantize CC64 pedal spans to beat-aligned MusicXML `<pedal type="start/change/stop">` events (PR-B).
+
+    Limits pedal changes to at most 1 per bar while preserving >= 80% coverage of CC64-down time.
+    Returns `(bar_pedal_events, stats)` where `bar_pedal_events[bar] = [(slot_in_bar, ptype), ...]`.
+    """
+    if pedal_style == "dry_articulated" or not pedal_spans_slots:
+        return {}, {"cc64_coverage_ratio": 0.0, "pedal_event_count": 0}
+
+    min_slot = pickup_start if start_bar == 0 else bar1_slot
+    total_end = bar1_slot + max_bar * bar_slots
+    beat_step = max(1, int(beat_slots))
+
+    def snap_beat(sl: int) -> int:
+        return max(min_slot, min(total_end, int(round(sl / float(beat_step))) * beat_step))
+
+    # 1. Quantize spans to beat boundaries and discard sub-beat flickers
+    q_spans: list[list[int]] = []
+    for s_sl, e_sl in pedal_spans_slots:
+        if e_sl <= min_slot:
+            continue
+        qs = snap_beat(max(min_slot, s_sl))
+        qe = snap_beat(e_sl)
+        if qe <= qs:
+            qe = min(total_end, qs + beat_step)
+        if qe > qs:
+            q_spans.append([qs, qe])
+    if not q_spans:
+        return {}, {"cc64_coverage_ratio": 0.0, "pedal_event_count": 0}
+
+    # 2. Enforce at most 1 pedal lift/change per bar by merging multiple splits inside the same bar
+    def slot_to_bar(sl: int) -> int:
+        if pickup_start > 0 and sl < bar1_slot:
+            return 0
+        return ((sl - bar1_slot) // bar_slots) + 1
+
+    consolidated: list[list[int]] = [q_spans[0]]
+    last_change_bar = -999
+    for qs, qe in q_spans[1:]:
+        _prev_s, prev_e = consolidated[-1]
+        gap = qs - prev_e
+        b_cur = slot_to_bar(qs)
+        if gap < 0:
+            consolidated[-1][1] = max(prev_e, qe)
+        elif gap == 0:
+            # Touching boundary -> pedal change (allow at most 1 change per bar)
+            if b_cur == last_change_bar:
+                consolidated[-1][1] = max(prev_e, qe)
+            else:
+                consolidated.append([qs, qe])
+                last_change_bar = b_cur
+        elif gap < beat_step:
+            # Sub-beat gap -> coalesce into continuous or single change
+            if b_cur == last_change_bar:
+                consolidated[-1][1] = max(prev_e, qe)
+            else:
+                consolidated.append([prev_e, qe])
+                last_change_bar = b_cur
+        else:
+            consolidated.append([qs, qe])
+            last_change_bar = b_cur
+
+    # 3. Emit start / change / stop events placed in bars
+    bar_events: dict[int, list[tuple[int, str]]] = {}
+
+    def add_ev(global_sl: int, ptype: str) -> None:
+        g = max(pickup_start if start_bar == 0 else bar1_slot, min(total_end - 1, global_sl))
+        b = slot_to_bar(g)
+        if b < start_bar or b > max_bar:
+            return
+        b_start = pickup_start if b == 0 else (bar1_slot + (b - 1) * bar_slots)
+        sl_in_bar = max(0, g - b_start)
+        bar_events.setdefault(b, []).append((sl_in_bar, ptype))
+
+    for idx, (s_sl, e_sl) in enumerate(consolidated):
+        prev_e = consolidated[idx - 1][1] if idx > 0 else -1
+        if idx > 0 and s_sl == prev_e:
+            add_ev(s_sl, "change")
+        else:
+            add_ev(s_sl, "start")
+        nxt_s = consolidated[idx + 1][0] if (idx + 1 < len(consolidated)) else -1
+        if nxt_s != e_sl:
+            add_ev(max(s_sl, e_sl - 1), "stop")
+
+    for b in bar_events:
+        bar_events[b].sort(key=lambda x: x[0])
+
+    # 4. Measure exact coverage of raw CC64-down slots by notated pedal spans
+    raw_slots: set[int] = set()
+    for a, b in pedal_spans_slots:
+        raw_slots.update(range(a, min(total_end, b)))
+    notated_slots: set[int] = set()
+    for a, b in consolidated:
+        notated_slots.update(range(a, min(total_end, b)))
+    cov = len(raw_slots & notated_slots) / float(len(raw_slots)) if raw_slots else 0.0
+    ev_cnt = sum(len(v) for v in bar_events.values())
+    return bar_events, {"cc64_coverage_ratio": round(cov, 4), "pedal_event_count": ev_cnt}
+
+
 def slice_into_bars(
     notes: list[RawNote], pickup_start: int, bar_slots: int
 ) -> tuple[dict[tuple[int, int], list[BarSegment]], int]:
@@ -310,29 +604,36 @@ def bridge_gaps(
     divisions: int,
     enable_gap_bridging: bool = True,
     bridge_rms_db: float = -38.0,
+    pedal_covered_slots: set[int] | None = None,
 ) -> None:
     if not enable_gap_bridging:
         return
     eighth_slots = max(1, divisions // 2)
     quarter_slots = divisions
+    ped = pedal_covered_slots or set()
     for i, ev in enumerate(events):
         end_sl = ev.slot + ev.dur
         if i + 1 < len(events):
             nxt = events[i + 1].slot
-            if 0 < (nxt - end_sl) <= eighth_slots:
-                if all(
+            if nxt > end_sl:
+                if ped and all(s in ped for s in range(end_sl, nxt)):
+                    ev.dur = nxt - ev.slot
+                elif (nxt - end_sl) <= eighth_slots and all(
                     (bar_global_start + s) < len(slot_rms) and slot_rms[bar_global_start + s] > bridge_rms_db
                     for s in range(end_sl, nxt)
                 ):
                     ev.dur = nxt - ev.slot
         else:
             gap = bar_len - end_sl
-            if 0 < gap <= quarter_slots and all(
-                slot_rms[bar_global_start + s] > bridge_rms_db
-                for s in range(end_sl, bar_len)
-                if bar_global_start + s < len(slot_rms)
-            ):
-                ev.dur = bar_len - ev.slot
+            if gap > 0:
+                if ped and all(s in ped for s in range(end_sl, bar_len)):
+                    ev.dur = bar_len - ev.slot
+                elif gap <= quarter_slots and all(
+                    slot_rms[bar_global_start + s] > bridge_rms_db
+                    for s in range(end_sl, bar_len)
+                    if bar_global_start + s < len(slot_rms)
+                ):
+                    ev.dur = bar_len - ev.slot
 
 
 def simplify_bar_hand(
@@ -345,7 +646,18 @@ def simplify_bar_hand(
     enable_gap_bridging: bool = True,
     bridge_rms_db: float = -38.0,
     anchor_min_dur_beats: float = 1.5,
+    hand: int = 1,
+    pedal_covered_slots: set[int] | None = None,
 ) -> tuple[list[ChordEvent], list[ChordEvent] | None]:
+    """Pack per-bar segments into up to 2 clean voices without truncating sustained bass/inner voices (PR-B).
+
+    - LH (`hand == 2`): sustained bass notes on harmony/beat anchors move to Voice 2 (stems down) while
+      upper arpeggio/accompaniment notes ride in Voice 1 (stems up).
+    - RH (`hand == 1`): melody stays in Voice 1 (stems up); sustained inner chord tones (or cross-bar held
+      notes) move to Voice 2 (stems down).
+    - Chord durations use `max(dur)` bounded by next onset (never `min(dur)`), and pedal-covered gaps are
+      bridged so visible rests only appear where the piano is genuinely silent.
+    """
     if not segs:
         return [], None
     by_s: dict[int, list[BarSegment]] = {}
@@ -356,23 +668,47 @@ def simplify_bar_hand(
     anchor_min_dur = int(round(anchor_min_dur_beats * divisions))
     anchor_segs: list[BarSegment] = []
     anchor_is_lower = True
-    for sl in slots:
-        for seg in by_s[sl]:
-            if seg.dur >= anchor_min_dur or seg.tie_start:
+
+    if hand == 2:
+        # LH: promote sustained bass notes (lowest note at slot, dur >= 1 beat, overlapping >= 1 later onset)
+        # without letting higher arpeggio notes truncate an already-sustaining Voice 2 bass anchor.
+        v2_busy_until = -1
+        for sl in slots:
+            if sl < v2_busy_until:
+                continue
+            grp_sl = sorted(by_s[sl], key=lambda x: x.pitch)
+            bass = grp_sl[0]
+            later = [s2 for s2 in slots if sl < s2 < sl + bass.dur]
+            if later and (bass.dur >= divisions or bass.tie_start):
+                later_pitches = [x.pitch for s2 in later for x in by_s[s2]]
+                if bass.pitch <= min(later_pitches):
+                    anchor_segs.append(bass)
+                    anchor_is_lower = True
+                    v2_busy_until = sl + bass.dur
+    else:
+        for sl in slots:
+            grp_sl = sorted(by_s[sl], key=lambda x: x.pitch)
+            top_p = grp_sl[-1].pitch
+            for seg in grp_sl:
                 later = [s2 for s2 in slots if sl < s2 < sl + seg.dur]
-                if seg.dur >= anchor_min_dur and len(later) >= 2:
-                    lp = [x.pitch for s2 in later for x in by_s[s2]]
-                    if seg.pitch < min(lp):
-                        anchor_segs.append(seg)
-                        anchor_is_lower = True
-                    elif seg.pitch > max(lp):
-                        anchor_segs.append(seg)
-                        anchor_is_lower = False
-                elif seg.tie_start and len(later) >= 1:
+                if not later:
+                    continue
+                lp = [x.pitch for s2 in later for x in by_s[s2]]
+                if seg.tie_start:
                     # P1-1: promote cross-bar held notes to second voice so they are not truncated
-                    lp = [x.pitch for s2 in later for x in by_s[s2]]
                     anchor_segs.append(seg)
                     anchor_is_lower = seg.pitch < (sum(lp) / len(lp))
+                elif seg.dur >= anchor_min_dur:
+                    if seg.pitch < top_p and seg.pitch <= min(lp):
+                        # Sustained inner RH voice beneath moving melody
+                        anchor_segs.append(seg)
+                        anchor_is_lower = True
+                    elif len(later) >= 2 and seg.pitch < min(lp):
+                        anchor_segs.append(seg)
+                        anchor_is_lower = True
+                    elif len(later) >= 2 and seg.pitch > max(lp):
+                        anchor_segs.append(seg)
+                        anchor_is_lower = False
 
     if anchor_segs:
         a_ids = {id(s) for s in anchor_segs}
@@ -388,19 +724,33 @@ def simplify_bar_hand(
                 for idx, sl in enumerate(vslots):
                     g = sorted(vb[sl], key=lambda x: x.pitch)
                     nxt = vslots[idx + 1] if idx + 1 < len(vslots) else bar_len
-                    out.append(ChordEvent(sl, max(1, min(max(x.dur for x in g), nxt - sl)), g))
+                    d = (bar_len - sl) if (nxt == bar_len and any(x.tie_start for x in g)) else min(max(x.dur for x in g), nxt - sl)
+                    out.append(ChordEvent(sl, max(1, d), g))
                 return out
             eva, evm = pack(v_a), pack(v_m)
-            bridge_gaps(evm, bar_global_start, bar_len, slot_rms, divisions, enable_gap_bridging=enable_gap_bridging, bridge_rms_db=bridge_rms_db)
+            bridge_gaps(
+                evm, bar_global_start, bar_len, slot_rms, divisions,
+                enable_gap_bridging=enable_gap_bridging, bridge_rms_db=bridge_rms_db,
+                pedal_covered_slots=pedal_covered_slots,
+            )
+            bridge_gaps(
+                eva, bar_global_start, bar_len, slot_rms, divisions,
+                enable_gap_bridging=enable_gap_bridging, bridge_rms_db=bridge_rms_db,
+                pedal_covered_slots=pedal_covered_slots,
+            )
             return (evm, eva) if anchor_is_lower else (eva, evm)
 
     v1 = []
     for i, sl in enumerate(slots):
         grp = sorted(by_s[sl], key=lambda x: x.pitch)
         nxt = slots[i + 1] if i + 1 < len(slots) else bar_len
-        d = (bar_len - sl) if (nxt == bar_len and any(x.tie_start for x in grp)) else min(min(x.dur for x in grp), nxt - sl)
+        d = (bar_len - sl) if (nxt == bar_len and any(x.tie_start for x in grp)) else min(max(x.dur for x in grp), nxt - sl)
         v1.append(ChordEvent(sl, max(1, d), grp))
-    bridge_gaps(v1, bar_global_start, bar_len, slot_rms, divisions, enable_gap_bridging=enable_gap_bridging, bridge_rms_db=bridge_rms_db)
+    bridge_gaps(
+        v1, bar_global_start, bar_len, slot_rms, divisions,
+        enable_gap_bridging=enable_gap_bridging, bridge_rms_db=bridge_rms_db,
+        pedal_covered_slots=pedal_covered_slots,
+    )
     return v1, None
 
 
@@ -665,6 +1015,7 @@ def main() -> None:
     ap.add_argument("--dynamics-csv", default=None)
     ap.add_argument("--style-profile", default=None, help="Optional v3.0 style profile JSON or ID")
     ap.add_argument("--bar-overrides", default=None, help="Optional project_manifest.json or bar_overrides JSON for local per-bar fixes")
+    ap.add_argument("--pedal-spans", default=None, help="Optional BarMap-aligned pedal_spans.json from Stage 1")
     ap.add_argument("--musescore", default=None)
     ap.add_argument("--out-xml", required=True)
     ap.add_argument("--out-pdf", default=None)
@@ -672,6 +1023,7 @@ def main() -> None:
 
     divisions, bar_slots, beat_slots, beam_group_slots = compute_grid_metrics(args.beats_per_bar, args.beat_type, args.grid)
     cal_has_pickup = None
+    cal_obj: dict = {}
     if args.stage1_cal and Path(args.stage1_cal).is_file():
         cal_obj = json.loads(Path(args.stage1_cal).read_text(encoding="utf-8"))
         hp = (cal_obj.get("calibration") or {}).get("has_pickup")
@@ -701,6 +1053,26 @@ def main() -> None:
         ov_stats = apply_bar_overrides_to_notes(notes, bar_slots, pickup_start, bar_overrides)
         if ov_stats["dropped"] or ov_stats["rehanded"]:
             print(f"Stage 3 applied bar_overrides: dropped={ov_stats['dropped']}, rehanded={ov_stats['rehanded']}")
+    pedal_style = str(((profile or {}).get("dynamics") or {}).get("pedal_style", "legato_harmonic"))
+    default_sustain_cap = 0.0 if pedal_style == "dry_articulated" else (2.0 if pedal_style == "rhythmic_half_pedal" else 4.0)
+    max_pedal_sustain_beats = float(eng_cfg.get("max_pedal_sustain_beats", default_sustain_cap))
+    pedal_spans_slots = load_pedal_spans_slots(
+        Path(args.midi),
+        divisions=divisions,
+        bar1_slot=bar1_slot,
+        pedal_spans_json=Path(args.pedal_spans) if args.pedal_spans else None,
+        stage1_cal=cal_obj,
+    )
+    n_ext = compute_notated_sustain_durations(
+        notes,
+        pedal_spans_slots=pedal_spans_slots,
+        divisions=divisions,
+        bar_slots=bar_slots,
+        bar1_slot=bar1_slot,
+        max_sustain_beats=max_pedal_sustain_beats,
+    )
+    if n_ext:
+        print(f"Stage 3 sustain notation: extended {n_ext} bass/inner notes (cap={max_pedal_sustain_beats:.1f} beats, spans={len(pedal_spans_slots)})")
     bars_map, max_bar = slice_into_bars(notes, pickup_start, bar_slots)
 
     pc_table = FLAT_PC_SPELLING if args.key_fifths <= 0 else SHARP_PC_SPELLING
@@ -745,7 +1117,33 @@ def main() -> None:
     part = ET.SubElement(root, "part", id="P1")
     start_bar = 0 if pickup_start > 0 else 1
     sys_count = 0
-    pedal_style = str(((profile or {}).get("dynamics") or {}).get("pedal_style", "legato_harmonic"))
+    bar_pedal_events, pedal_stats = plan_bar_pedal_directions(
+        pedal_spans_slots=pedal_spans_slots,
+        start_bar=start_bar,
+        max_bar=max_bar,
+        bar_slots=bar_slots,
+        bar1_slot=bar1_slot,
+        pickup_start=pickup_start,
+        beat_slots=beat_slots,
+        pedal_style=pedal_style,
+    )
+    if pedal_stats["pedal_event_count"] > 0:
+        print(
+            f"Stage 3 pedal notation: {pedal_stats['pedal_event_count']} <pedal> marks "
+            f"(CC64 coverage={pedal_stats['cc64_coverage_ratio'] * 100:.1f}%)"
+        )
+
+    def _bar_pedal_slots(b_global: int, b_len: int) -> set[int]:
+        if max_pedal_sustain_beats <= 0.0 or not pedal_spans_slots:
+            return set()
+        covered: set[int] = set()
+        b_end = b_global + b_len
+        for p_st, p_en in pedal_spans_slots:
+            lo = max(b_global, p_st)
+            hi = min(b_end, p_en)
+            if hi > lo:
+                covered.update(range(lo - b_global, hi - b_global))
+        return covered
 
     bar_voices: dict[tuple[int, int], tuple[list[ChordEvent], list[ChordEvent] | None]] = {}
     for b in range(start_bar, max_bar + 1):
@@ -753,19 +1151,21 @@ def main() -> None:
         b_global_pre = pickup_start if b == 0 else (bar1_slot + (b - 1) * bar_slots)
         bar_ov = bar_overrides.get(b, {})
         bar_bridge = bool(bar_ov.get("enable_gap_bridging", enable_gap_bridging))
+        b_ped_slots = _bar_pedal_slots(b_global_pre, bar_len_pre)
         bar_voices[(b, 1)] = simplify_bar_hand(
             bars_map.get((b, 1), []), b, b_global_pre, bar_len_pre, slot_rms, divisions,
-            enable_gap_bridging=bar_bridge, bridge_rms_db=bridge_rms_db, anchor_min_dur_beats=anchor_min_dur_beats,
+            enable_gap_bridging=bar_bridge, bridge_rms_db=bridge_rms_db,
+            anchor_min_dur_beats=anchor_min_dur_beats, hand=1, pedal_covered_slots=b_ped_slots,
         )
         bar_voices[(b, 2)] = simplify_bar_hand(
             bars_map.get((b, 2), []), b, b_global_pre, bar_len_pre, slot_rms, divisions,
-            enable_gap_bridging=bar_bridge, bridge_rms_db=bridge_rms_db, anchor_min_dur_beats=anchor_min_dur_beats,
+            enable_gap_bridging=bar_bridge, bridge_rms_db=bridge_rms_db,
+            anchor_min_dur_beats=anchor_min_dur_beats, hand=2, pedal_covered_slots=b_ped_slots,
         )
     reconcile_cross_bar_ties(bar_voices, start_bar, max_bar, bar_slots, pickup_start)
 
     for b in range(start_bar, max_bar + 1):
         bar_len = (bar_slots - pickup_start) if b == 0 else bar_slots
-        b_global = pickup_start if b == 0 else (bar1_slot + (b - 1) * bar_slots)
         m_el = ET.SubElement(part, "measure", number=str(b))
         if b == 0:
             m_el.set("implicit", "yes")
@@ -805,7 +1205,7 @@ def main() -> None:
             quarter_bpm = args.bpm * (4.0 / args.beat_type)
             ET.SubElement(d_top, "sound", tempo=str(round(quarter_bpm, 2)))
 
-        if b == 1 and pedal_style != "dry_articulated":
+        if b == 1 and pedal_style != "dry_articulated" and not bar_pedal_events:
             dp = ET.SubElement(m_el, "direction", placement="below")
             ET.SubElement(ET.SubElement(dp, "direction-type"), "words", {"font-style": "italic", "font-size": "10", "relative-y": "-14"}).text = "con pedale"
             ET.SubElement(dp, "staff").text = "2"
@@ -843,7 +1243,11 @@ def main() -> None:
                     ET.SubElement(n, "staff").text = str(staff)
                 return
 
-            def write_atoms(atoms: list[RenderedAtom], voice: int, stem: str | None) -> None:
+            def write_atoms(
+                atoms: list[RenderedAtom],
+                voice: int,
+                stem: str | None,
+            ) -> None:
                 for at in atoms:
                     if at.is_rest:
                         n = ET.SubElement(m_el, "note")
@@ -913,7 +1317,8 @@ def main() -> None:
                                 if tup_stop:
                                     ET.SubElement(nts, "tuplet", type="stop")
 
-            write_atoms(build_voice_atoms(v1, bar_len, v2, divisions, beat_slots, beam_group_slots), v_id1, "up" if v2 else None)
+            v1_atoms = build_voice_atoms(v1, bar_len, v2, divisions, beat_slots, beam_group_slots)
+            write_atoms(v1_atoms, v_id1, "up" if v2 else None)
             if v2:
                 ET.SubElement(ET.SubElement(m_el, "backup"), "duration").text = str(bar_len)
                 write_atoms(build_voice_atoms(v2, bar_len, v1, divisions, beat_slots, beam_group_slots), v_id2, "down")
@@ -921,6 +1326,23 @@ def main() -> None:
         emit_staff(rh_v1, rh_v2, 1, 1, 2)
         ET.SubElement(ET.SubElement(m_el, "backup"), "duration").text = str(bar_len)
         emit_staff(lh_v1, lh_v2, 2, 5, 6)
+
+        # Emit beat-aligned <pedal> directions independently via <backup>/<forward> so empty LH bars never drop marks
+        bar_peds = bar_pedal_events.get(b, [])
+        if bar_peds:
+            ET.SubElement(ET.SubElement(m_el, "backup"), "duration").text = str(bar_len)
+            ped_cursor = 0
+            for p_sl, ptype in sorted(bar_peds, key=lambda x: x[0]):
+                target = max(0, min(bar_len, int(p_sl)))
+                if target > ped_cursor:
+                    ET.SubElement(ET.SubElement(m_el, "forward"), "duration").text = str(target - ped_cursor)
+                    ped_cursor = target
+                dp = ET.SubElement(m_el, "direction", placement="below")
+                dt = ET.SubElement(dp, "direction-type")
+                ET.SubElement(dt, "pedal", type=ptype, line="yes")
+                ET.SubElement(dp, "staff").text = "2"
+            if ped_cursor < bar_len:
+                ET.SubElement(ET.SubElement(m_el, "forward"), "duration").text = str(bar_len - ped_cursor)
 
         if b == max_bar:
             ET.SubElement(ET.SubElement(m_el, "barline", location="right"), "bar-style").text = "light-heavy"

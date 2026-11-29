@@ -98,6 +98,79 @@ def read_midi_note_events_sec(midi_path: Path, pad_sec: float = 0.0) -> list[dic
     return notes
 
 
+def extract_pedal_spans_from_cc64(
+    cc64_events: list[dict],
+    tempo_map: TempoMap,
+    dur_s: float = 0.0,
+    threshold: int = 64,
+) -> dict:
+    """Convert raw CC64 sustain pedal events into BarMap-aligned pedal spans (PR-B).
+
+    Returns a JSON-serializable dict with `cc64_down_ratio` and `spans` in both seconds
+    and TempoMap/BarMap quarter-beat coordinates (`start_q`, `end_q`, `start_bar`, `end_bar`).
+    """
+    ordered = sorted(
+        (
+            (max(0.0, float(ev["time_sec"])), max(0, min(127, int(ev["value"]))))
+            for ev in (cc64_events or [])
+        ),
+        key=lambda x: x[0],
+    )
+    end_bound = max(float(dur_s), ordered[-1][0] if ordered else 0.0)
+    spans_sec: list[tuple[float, float, int]] = []
+    cur_start: float | None = None
+    cur_depth = 0
+    for t_sec, val in ordered:
+        if val >= threshold:
+            if cur_start is None:
+                cur_start = t_sec
+                cur_depth = val
+            else:
+                cur_depth = max(cur_depth, val)
+        else:
+            if cur_start is not None:
+                if t_sec > cur_start + 1e-4:
+                    spans_sec.append((cur_start, t_sec, cur_depth))
+                cur_start = None
+                cur_depth = 0
+    if cur_start is not None and end_bound > cur_start + 1e-4:
+        spans_sec.append((cur_start, end_bound, cur_depth))
+
+    bar_q = max(1e-6, float(getattr(tempo_map, "bar_quarters", 4.0)))
+    spans_out: list[dict] = []
+    total_down = 0.0
+    for s_t, e_t, depth in spans_sec:
+        total_down += max(0.0, e_t - s_t)
+        sq = float(tempo_map.sec_to_q(s_t))
+        eq = float(tempo_map.sec_to_q(e_t))
+        if eq <= sq + 1e-4:
+            continue
+        s_bar = 0 if sq < 0.0 else (int(sq // bar_q) + 1)
+        e_bar = 0 if eq < 0.0 else (int(max(0.0, eq - 1e-6) // bar_q) + 1)
+        s_beat = (sq % bar_q) + 1.0 if sq >= 0.0 else (sq + bar_q + 1.0)
+        e_beat = (eq % bar_q) + 1.0 if eq >= 0.0 else (eq + bar_q + 1.0)
+        spans_out.append(
+            {
+                "start_sec": round(s_t, 4),
+                "end_sec": round(e_t, 4),
+                "start_q": round(sq, 4),
+                "end_q": round(eq, 4),
+                "start_bar": int(s_bar),
+                "start_beat": round(s_beat, 3),
+                "end_bar": int(e_bar),
+                "end_beat": round(e_beat, 3),
+                "depth": int(depth),
+            }
+        )
+    down_ratio = round(min(1.0, total_down / end_bound), 4) if end_bound > 1e-6 else 0.0
+    return {
+        "schema_version": "1.0",
+        "cc64_down_ratio": down_ratio,
+        "span_count": len(spans_out),
+        "spans": spans_out,
+    }
+
+
 def quantize_performance_midi(
     note_events: list[dict],
     tempo_map: TempoMap,
@@ -106,6 +179,7 @@ def quantize_performance_midi(
     beat_type: int,
     out_mid: Path,
     trim_leading_bars: bool = True,
+    cc64_events: list[dict] | None = None,
 ) -> dict:
     """Quantize wall-clock performance notes onto `tempo_map` + `grid`, preserving real velocities.
 
@@ -178,22 +252,34 @@ def quantize_performance_midi(
     tr.name = "Acoustic Grand Piano"
     tr.append(mido.Message("program_change", channel=0, program=0, time=0))
 
-    raw_evs: list[tuple[int, int, int, int]] = []  # (tick, order, pitch, vel)
+    # kind: 0=note_off, 1=cc64, 2=note_on
+    raw_evs: list[tuple[int, int, int, int]] = []
     for s_on, dur, pitch, vel in quantized:
         tk_on = max(0, int(round((s_on + slot_offset) * ticks_per_slot)))
         tk_off = max(tk_on + 1, int(round((s_on + dur + slot_offset) * ticks_per_slot)))
-        raw_evs.append((tk_on, 1, pitch, vel))
+        raw_evs.append((tk_on, 2, pitch, vel))
         raw_evs.append((tk_off, 0, pitch, 0))
+
+    cc64_written = 0
+    for cc in (cc64_events or []):
+        q_cc = tempo_map.sec_to_q(float(cc["time_sec"]))
+        s_cc = int(round(q_cc * grid))
+        tk_cc = max(0, int(round((s_cc + slot_offset) * ticks_per_slot)))
+        val_cc = max(0, min(127, int(cc["value"])))
+        raw_evs.append((tk_cc, 1, 64, val_cc))
+        cc64_written += 1
 
     raw_evs.sort(key=lambda x: (x[0], x[1], x[2]))
     cur_tk = 0
-    for tk, kind, pitch, vel in raw_evs:
+    for tk, kind, p1, p2 in raw_evs:
         dt = max(0, tk - cur_tk)
         cur_tk = tk
-        if kind == 1:
-            tr.append(mido.Message("note_on", channel=0, note=pitch, velocity=vel, time=dt))
+        if kind == 2:
+            tr.append(mido.Message("note_on", channel=0, note=p1, velocity=p2, time=dt))
+        elif kind == 1:
+            tr.append(mido.Message("control_change", channel=0, control=p1, value=p2, time=dt))
         else:
-            tr.append(mido.Message("note_off", channel=0, note=pitch, velocity=0, time=dt))
+            tr.append(mido.Message("note_off", channel=0, note=p1, velocity=0, time=dt))
     tr.append(mido.MetaMessage("end_of_track", time=tpb))
     mid.tracks.append(tr)
 
@@ -203,6 +289,7 @@ def quantize_performance_midi(
     bars_before_out = int(round(slot_offset / float(bar_slots))) if (slot_offset > 0 and bar_slots > 0) else 0
     return {
         "note_count": len(quantized),
+        "cc64_count": cc64_written,
         "slot_offset": slot_offset,
         "bars_before": bars_before_out,
         "bar1_offset_quarters": bar1_offset_quarters,

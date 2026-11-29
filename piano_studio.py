@@ -89,6 +89,7 @@ def run_stage1_downbeat_autorepair(
     skip_pdf: bool = False,
     musescore: str | None = None,
     baseline_xml: Path | None = None,
+    est_bars: int | None = None,
     run_step_fn=None,
     subprocess_run_fn=None,
     save_manifest_fn=None,
@@ -150,6 +151,32 @@ def run_stage1_downbeat_autorepair(
         manifest.setdefault("artifacts", {})["pitch_audit_json"] = str(pitch_audit_json)
         set_stage_status(manifest, "stage2_pitch_audit", "done")
         _save_mf(manifest_path, manifest)
+
+    # Re-run Stage 4.1 Dynamics Plan on the new barlines so dynamic markings match new bar numbers
+    dyn_out_dir = dynamics_csv.parent
+    bars_for_dyn = est_bars if est_bars is not None else max(
+        4,
+        int(
+            round(
+                (float(((manifest.get("stage0_triage") or {}).get("duration_sec", 60.0)) or 60.0) - float(sfd_str))
+                / max(1e-6, float(bpb) * 60.0 / float(bpm))
+            )
+        ),
+    )
+    s41_retry = [
+        py, str(scripts_dir / "stage4_dynamics_plan.py"),
+        "--audio", str(best_audio),
+        "--bpm", bpm,
+        "--beats-per-bar", bpb,
+        "--beat-type", btype,
+        "--first-downbeat", sfd_str,
+        "--stage1-cal", str(cal_json),
+        "--num-bars", str(bars_for_dyn),
+        "--out-dir", str(dyn_out_dir),
+    ]
+    _step("Stage 4.1 (Auto-Repair First Downbeat)", s41_retry)
+    set_stage_status(manifest, "stage4_1_dynamics_plan", "done")
+    _save_mf(manifest_path, manifest)
 
     s3_retry_fd = [
         py, str(scripts_dir / "stage3_engrave_study_score.py"),
@@ -695,6 +722,7 @@ def main() -> None:
                         skip_pdf=args.skip_pdf,
                         musescore=args.musescore,
                         baseline_xml=baseline_xml,
+                        est_bars=est_bars,
                     )
 
                 if proc.returncode != 0 and manifest.get("bar_overrides"):
