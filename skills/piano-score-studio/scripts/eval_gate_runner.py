@@ -397,6 +397,500 @@ def apply_draft_watermark_to_pdf(pdf_path: Path, label: str = "DRAFT — EVAL FA
         return {"watermarked": False, "method": "sidecar_warning", "warning_file": str(warn_file)}
 
 
+
+DIATONIC_STEP_IDX = {"C": 0, "D": 1, "E": 2, "F": 3, "G": 4, "A": 5, "B": 6}
+PLACEHOLDER_TITLES = {"", "score learning", "piano piece", "untitled", "score"}
+
+
+def _measure_bar_layout(root: ET.Element, full_bar_units: int) -> tuple[list[tuple[int, int, int, ET.Element]], int]:
+    """Return ([(bar_num, bar_global_start, bar_len, m_el), ...], total_end)."""
+    measures = root.findall(".//part/measure")
+    out: list[tuple[int, int, int, ET.Element]] = []
+    if not measures:
+        return out, 0
+    first_m = measures[0]
+    first_is_pickup = (int(first_m.attrib.get("number", "1")) == 0) or (first_m.attrib.get("implicit") == "yes")
+    bar1_slot = full_bar_units if first_is_pickup else 0
+    for idx, m in enumerate(measures):
+        b_num = int(m.attrib.get("number", str(idx + 1)))
+        is_pu = (b_num == 0) or (m.attrib.get("implicit") == "yes")
+        if is_pu:
+            # Determine pickup duration from first voice in Bar 0
+            cur = 0
+            max_dur = 0
+            for el in m:
+                if el.tag == "backup":
+                    cur -= int(el.findtext("duration", "0"))
+                elif el.tag == "forward":
+                    cur += int(el.findtext("duration", "0"))
+                elif el.tag == "note" and el.find("chord") is None:
+                    cur += int(el.findtext("duration", "0"))
+                    if cur > max_dur:
+                        max_dur = cur
+            b_len = max(1, min(full_bar_units, max_dur))
+            b_start = max(0, bar1_slot - b_len)
+        else:
+            b_len = full_bar_units
+            b_start = bar1_slot + max(0, b_num - 1) * full_bar_units
+        out.append((b_num, b_start, b_len, m))
+    total_end = max((bs + bl for _, bs, bl, _ in out), default=0)
+    return out, total_end
+
+
+def evaluate_per_hand_rests(root: ET.Element) -> dict:
+    """PR-E2: Count visible rests per bar separately for RH (staff 1) and LH (staff 2)."""
+    measures = root.findall(".//part/measure")
+    n_bars = max(1, len(measures))
+    rh_rests = 0
+    lh_rests = 0
+    for n in root.findall(".//note"):
+        if n.find("rest") is not None and n.attrib.get("print-object") != "no":
+            st = n.findtext("staff", "1")
+            if st == "2":
+                lh_rests += 1
+            else:
+                rh_rests += 1
+    tot = rh_rests + lh_rests
+    return {
+        "visible_rests": tot,
+        "rh_visible_rests": rh_rests,
+        "lh_visible_rests": lh_rests,
+        "rests_per_bar": round(tot / n_bars, 2),
+        "rh_rests_per_bar": round(rh_rests / n_bars, 2),
+        "lh_rests_per_bar": round(lh_rests / n_bars, 2),
+    }
+
+
+def evaluate_xml_pedal_coverage(
+    root: ET.Element,
+    pedal_spans_slots: list[tuple[int, int]],
+    full_bar_units: int,
+    pedal_style: str = "legato_harmonic",
+) -> dict:
+    """PR-E2: Measure <pedal> coverage and sequence validity directly on the output MusicXML."""
+    layout, total_end = _measure_bar_layout(root, full_bar_units)
+    xml_events: list[tuple[int, int, str]] = []  # (global_slot, bar_num, ptype)
+    for b_num, b_start, b_len, m in layout:
+        cur = 0
+        for el in m:
+            if el.tag == "backup":
+                cur -= int(el.findtext("duration", "0"))
+            elif el.tag == "forward":
+                cur += int(el.findtext("duration", "0"))
+            elif el.tag == "note":
+                if el.find("chord") is None:
+                    cur += int(el.findtext("duration", "0"))
+            elif el.tag == "direction":
+                ped = el.find(".//direction-type/pedal")
+                if ped is not None:
+                    ptype = str(ped.attrib.get("type", "")).strip().lower()
+                    g_sl = b_start + max(0, min(b_len, cur))
+                    xml_events.append((g_sl, b_num, ptype))
+
+    # Validate strict start -> change* -> stop state machine and reconstruct XML pedal-down spans
+    seq_errors: list[str] = []
+    xml_spans: list[tuple[int, int]] = []
+    is_down = False
+    cur_start = 0
+    change_count = 0
+    for g_sl, b_num, ptype in xml_events:
+        if ptype == "start":
+            if is_down:
+                seq_errors.append(f"bar {b_num}: nested start while pedal down")
+                if g_sl > cur_start:
+                    xml_spans.append((cur_start, g_sl))
+            is_down = True
+            cur_start = g_sl
+        elif ptype == "change":
+            change_count += 1
+            if not is_down:
+                seq_errors.append(f"bar {b_num}: orphan change without prior start")
+                is_down = True
+                cur_start = g_sl
+            else:
+                if g_sl > cur_start:
+                    xml_spans.append((cur_start, g_sl))
+                cur_start = g_sl
+        elif ptype == "stop":
+            if not is_down:
+                seq_errors.append(f"bar {b_num}: orphan stop without prior start")
+            else:
+                # stop placed at last slot of span covers through g_sl + 1
+                end_sl = min(total_end, max(cur_start + 1, g_sl + 1))
+                xml_spans.append((cur_start, end_sl))
+                is_down = False
+    if is_down:
+        seq_errors.append("end of score: unclosed pedal (missing stop)")
+        if total_end > cur_start:
+            xml_spans.append((cur_start, total_end))
+
+    raw_slots: set[int] = set()
+    for a, b in pedal_spans_slots:
+        lo = max(0, int(a))
+        hi = min(total_end, int(b)) if total_end > 0 else int(b)
+        if hi > lo:
+            raw_slots.update(range(lo, hi))
+    xml_slots: set[int] = set()
+    for a, b in xml_spans:
+        if b > a:
+            xml_slots.update(range(a, b))
+
+    cc64_down_ratio = round(len(raw_slots) / float(max(1, total_end)), 4) if raw_slots else 0.0
+    if raw_slots:
+        cov = len(raw_slots & xml_slots) / float(len(raw_slots))
+    else:
+        cov = 1.0 if not xml_events else 0.0
+    valid_seq = len(seq_errors) == 0
+
+    if pedal_style == "dry_articulated" or cc64_down_ratio < 0.15:
+        verdict = "PASS" if valid_seq else "FAIL"
+    elif not valid_seq:
+        verdict = "FAIL"
+    elif cov >= 0.80:
+        verdict = "PASS"
+    elif cov >= 0.50:
+        verdict = "WARN"
+    else:
+        verdict = "FAIL"
+
+    return {
+        "verdict": verdict,
+        "xml_cc64_coverage_ratio": round(cov, 4),
+        "cc64_down_ratio": cc64_down_ratio,
+        "xml_pedal_count": len(xml_events),
+        "xml_pedal_change_count": change_count,
+        "raw_cc64_span_count": len(pedal_spans_slots),
+        "valid_sequence": valid_seq,
+        "sequence_errors": seq_errors[:10],
+    }
+
+
+def evaluate_sustain_ratio(
+    root: ET.Element,
+    pedal_spans_slots: list[tuple[int, int]],
+    full_bar_units: int,
+    divisions: int,
+    max_sustain_beats: float = 4.0,
+    pedal_style: str = "legato_harmonic",
+) -> dict:
+    """PR-E2: Ratio of XML notated duration to sounding duration (including sustain pedal) on pedaled bass/inner notes."""
+    if pedal_style == "dry_articulated" or max_sustain_beats <= 0.0 or not pedal_spans_slots:
+        return {"verdict": "PASS", "sustain_ratio": 1.0, "evaluated_notes": 0, "applicable": False}
+
+    layout, _ = _measure_bar_layout(root, full_bar_units)
+    # Reconstruct tied notes in global slot coordinates: list of dict(start, dur, pitch, staff)
+    active_ties: dict[tuple[str, int], dict] = {}
+    notes_out: list[dict] = []
+    for b_num, b_start, _, m in layout:
+        cur, last_on = 0, 0
+        for el in m:
+            if el.tag == "backup":
+                cur -= int(el.findtext("duration", "0"))
+            elif el.tag == "forward":
+                cur += int(el.findtext("duration", "0"))
+            elif el.tag == "note":
+                is_ch = el.find("chord") is not None
+                dur = int(el.findtext("duration", "0"))
+                on = last_on if is_ch else cur
+                if not is_ch:
+                    last_on = cur
+                    cur += dur
+                p = el.find("pitch")
+                if p is None or dur <= 0:
+                    continue
+                st = el.findtext("staff", "1")
+                midi_p = (int(p.findtext("octave")) + 1) * 12 + STEP_MAP[p.findtext("step")] + int(p.findtext("alter", "0"))
+                ts = any(t.attrib.get("type") == "stop" for t in el.findall("tie"))
+                te = any(t.attrib.get("type") == "start" for t in el.findall("tie"))
+                tkey = (st, midi_p)
+                if ts and tkey in active_ties:
+                    rec = active_ties[tkey]
+                    rec["dur"] += dur
+                    if not te:
+                        active_ties.pop(tkey, None)
+                else:
+                    rec = {"start": b_start + on, "dur": dur, "pitch": midi_p, "staff": st, "bar": b_num}
+                    notes_out.append(rec)
+                    if te:
+                        active_ties[tkey] = rec
+
+    if not notes_out:
+        return {"verdict": "PASS", "sustain_ratio": 1.0, "evaluated_notes": 0, "applicable": False}
+
+    max_sus_slots = max(divisions, int(round(max_sustain_beats * divisions)))
+    by_pitch: dict[int, list[int]] = {}
+    for n in notes_out:
+        by_pitch.setdefault(n["pitch"], []).append(n["start"])
+    for plist in by_pitch.values():
+        plist.sort()
+
+    def find_pedal_up(sl: int) -> int | None:
+        for p_st, p_en in pedal_spans_slots:
+            if (p_st - 1) <= sl < p_en:
+                return p_en
+        return None
+
+    # Identify LH bass anchors (lowest LH pitch at bar start, half-bar, or earliest LH onset in each bar)
+    lh_min_at_slot: dict[int, int] = {}
+    lh_earliest_in_bar: dict[int, int] = {}
+    bar_start_map = {b_num: b_start for b_num, b_start, _, _ in layout}
+    bar_end_map = {b_num: (b_start + b_len) for b_num, b_start, b_len, _ in layout}
+    half_bar_units = full_bar_units // 2
+
+    for n in notes_out:
+        if n["staff"] == "2":
+            prev = lh_min_at_slot.get(n["start"])
+            if prev is None or n["pitch"] < prev:
+                lh_min_at_slot[n["start"]] = n["pitch"]
+            loc = n["start"] - bar_start_map.get(n["bar"], 0)
+            prev_e = lh_earliest_in_bar.get(n["bar"])
+            if prev_e is None or loc < prev_e:
+                lh_earliest_in_bar[n["bar"]] = loc
+
+    num_sum = 0.0
+    den_sum = 0.0
+    evaluated = 0
+    for n in notes_out:
+        # Evaluate LH harmonic bass anchors under sustain pedal (not moving upper arpeggio notes in Voice 1)
+        if n["staff"] != "2":
+            continue
+        loc = n["start"] - bar_start_map.get(n["bar"], 0)
+        if loc not in (0, half_bar_units, lh_earliest_in_bar.get(n["bar"], -1)):
+            continue
+        if lh_min_at_slot.get(n["start"]) != n["pitch"]:
+            continue
+
+        p_up = find_pedal_up(n["start"])
+        if p_up is None or p_up <= n["start"] + divisions:
+            continue
+
+        nxt_same = p_up
+        for s2 in by_pitch[n["pitch"]]:
+            if s2 > n["start"]:
+                nxt_same = s2
+                break
+        b_end = bar_end_map.get(n["bar"], n["start"] + full_bar_units)
+        expected_end = min(p_up, nxt_same, b_end, n["start"] + max_sus_slots)
+        expected_dur = expected_end - n["start"]
+        if expected_dur <= 0:
+            continue
+        evaluated += 1
+        num_sum += float(min(n["dur"], expected_dur))
+        den_sum += float(expected_dur)
+
+    if evaluated == 0 or den_sum <= 0.0:
+        return {"verdict": "PASS", "sustain_ratio": 1.0, "evaluated_notes": 0, "applicable": False}
+
+    ratio = num_sum / den_sum
+    verdict = "PASS" if ratio >= 0.80 else ("WARN" if ratio >= 0.60 else "FAIL")
+    return {
+        "verdict": verdict,
+        "sustain_ratio": round(ratio, 4),
+        "evaluated_notes": evaluated,
+        "applicable": True,
+    }
+
+
+def evaluate_hand_spans(chords_by_key: dict[tuple[str, str, int], list[tuple[int, bool]]]) -> dict:
+    """PR-E2: Evaluate single-hand chord spans INCLUDING arpeggiated chords (>12st and impossible >16st)."""
+    unmarked_gt12 = 0
+    total_gt12 = 0
+    arpeggiated_count = 0
+    impossible_gt16 = 0
+    max_span = 0
+    for grp in chords_by_key.values():
+        if len(grp) < 2:
+            continue
+        pitches = [x[0] for x in grp]
+        has_arp = any(x[1] for x in grp)
+        span = max(pitches) - min(pitches)
+        if span > max_span:
+            max_span = span
+        if has_arp:
+            arpeggiated_count += 1
+        if span > 12:
+            total_gt12 += 1
+            if not has_arp:
+                unmarked_gt12 += 1
+        if span > 16:
+            impossible_gt16 += 1
+
+    if unmarked_gt12 > 0 or impossible_gt16 > 0:
+        verdict = "FAIL"
+    elif arpeggiated_count > 3:
+        verdict = "WARN"
+    else:
+        verdict = "PASS"
+    return {
+        "verdict": verdict,
+        "unmarked_gt12": unmarked_gt12,
+        "total_gt12": total_gt12,
+        "arpeggiated_chord_count": arpeggiated_count,
+        "impossible_span_gt16": impossible_gt16,
+        "max_span_semitones": max_span,
+    }
+
+
+def evaluate_ledger_lines_and_octave_shifts(root: ET.Element) -> dict:
+    """PR-E2: Count notes exceeding 3 ledger lines (accounting for active clefs & 8va/8vb octave-shifts)."""
+    # Active clef per staff: ("G", 2) -> Treble [E4=30 .. F5=38]; ("F", 4) -> Bass [G2=18 .. A3=26]
+    active_clef: dict[str, tuple[str, int]] = {"1": ("G", 2), "2": ("F", 4)}
+    # Active diatonic octave shift per staff: 8va (type="down") shifts written pitch -7; 8vb (type="up") shifts +7
+    active_shift: dict[str, int] = {"1": 0, "2": 0}
+    octave_shift_count = 0
+    unclosed_shifts = 0
+    notes_gt3_ledger = 0
+    max_ledger = 0
+
+    for m in root.findall(".//part/measure"):
+        for el in m:
+            if el.tag == "attributes":
+                for clef in el.findall("clef"):
+                    st = str(clef.attrib.get("number", "1"))
+                    sign = (clef.findtext("sign") or "G").strip().upper()
+                    line = int(clef.findtext("line") or ("2" if sign == "G" else "4"))
+                    active_clef[st] = (sign, line)
+            elif el.tag == "direction":
+                osh = el.find(".//direction-type/octave-shift")
+                if osh is not None:
+                    st = (el.findtext("staff") or "1").strip()
+                    otype = str(osh.attrib.get("type", "")).strip().lower()
+                    size = int(osh.attrib.get("size", "8") or "8")
+                    octs = max(1, (size - 1) // 7)
+                    if otype == "down":
+                        active_shift[st] = -7 * octs
+                        octave_shift_count += 1
+                    elif otype == "up":
+                        active_shift[st] = 7 * octs
+                        octave_shift_count += 1
+                    elif otype == "stop":
+                        active_shift[st] = 0
+            elif el.tag == "note":
+                p = el.find("pitch")
+                if p is None:
+                    continue
+                st = (el.findtext("staff") or "1").strip()
+                step = (p.findtext("step") or "C").strip().upper()
+                octv = int(p.findtext("octave") or "4")
+                pos = octv * 7 + DIATONIC_STEP_IDX.get(step, 0) + active_shift.get(st, 0)
+                sign, _ = active_clef.get(st, ("G", 2))
+                lo_line, hi_line = (18, 26) if sign == "F" else (30, 38)
+                if pos > hi_line:
+                    ledgers = (pos - hi_line) // 2
+                elif pos < lo_line:
+                    ledgers = (lo_line - pos) // 2
+                else:
+                    ledgers = 0
+                if ledgers > max_ledger:
+                    max_ledger = ledgers
+                if ledgers > 3:
+                    notes_gt3_ledger += 1
+
+    unclosed_shifts = sum(1 for v in active_shift.values() if v != 0)
+    if unclosed_shifts > 0 or notes_gt3_ledger > 5:
+        verdict = "FAIL"
+    elif notes_gt3_ledger > 0:
+        verdict = "WARN"
+    else:
+        verdict = "PASS"
+    return {
+        "verdict": verdict,
+        "notes_gt3_ledger_lines": notes_gt3_ledger,
+        "max_ledger_lines": max_ledger,
+        "octave_shift_count": octave_shift_count,
+        "unclosed_octave_shifts": unclosed_shifts,
+    }
+
+
+def evaluate_xml_title_metadata(root: ET.Element) -> dict:
+    """PR-E2: Check that MusicXML has a real non-placeholder <work-title>/<movement-title> (or credit title)."""
+    work_t = (root.findtext("work/work-title") or "").strip()
+    move_t = (root.findtext("movement-title") or "").strip()
+    credit_t = ""
+    for cr in root.findall("credit"):
+        ctype = (cr.findtext("credit-type") or "").strip().lower()
+        if ctype == "title":
+            credit_t = (cr.findtext("credit-words") or "").strip()
+            if credit_t:
+                break
+    title_text = work_t or move_t or credit_t
+    has_wm = bool(work_t or move_t)
+    has_credit = bool(credit_t)
+    is_placeholder = title_text.strip().lower() in PLACEHOLDER_TITLES
+
+    if has_wm and not is_placeholder:
+        verdict = "PASS"
+    elif has_credit and not is_placeholder:
+        verdict = "WARN"
+    else:
+        verdict = "FAIL"
+    return {
+        "verdict": verdict,
+        "has_work_or_movement_title": has_wm,
+        "has_credit_title": has_credit,
+        "title_text": title_text,
+        "is_placeholder_title": is_placeholder,
+    }
+
+
+def _load_pedal_spans_for_eval(
+    stage1_cal: dict,
+    midi_path: Path | None,
+    divisions: int,
+    bar1_slot: int,
+    threshold: int = 64,
+) -> list[tuple[int, int]]:
+    """Load raw CC64 sustain pedal intervals in global slot coordinates for PR-E2 Eval checks."""
+    spans: list[tuple[int, int]] = []
+    p_json_str = (stage1_cal.get("outputs") or {}).get("pedal_spans_json")
+    if p_json_str and Path(p_json_str).is_file():
+        data = json.loads(Path(p_json_str).read_text(encoding="utf-8"))
+        for sp in data.get("spans") or []:
+            s_sl = max(0, bar1_slot + int(round(float(sp["start_q"]) * divisions)))
+            e_sl = max(s_sl, bar1_slot + int(round(float(sp["end_q"]) * divisions)))
+            if e_sl > s_sl:
+                spans.append((s_sl, e_sl))
+        return spans
+
+    cand_mid = None
+    score_mid_str = (stage1_cal.get("outputs") or {}).get("score_mid")
+    if score_mid_str and Path(score_mid_str).is_file():
+        cand_mid = Path(score_mid_str)
+    elif midi_path is not None and midi_path.is_file():
+        cand_mid = midi_path
+    if cand_mid is None:
+        return []
+    mid = mido.MidiFile(str(cand_mid))
+    ticks_per_slot = mid.ticks_per_beat / float(divisions)
+    raw_cc: list[tuple[int, int]] = []
+    max_tick = 0
+    for tr in mid.tracks:
+        tk = 0
+        for msg in tr:
+            tk += msg.time
+            if tk > max_tick:
+                max_tick = tk
+            if msg.type == "control_change" and msg.control == 64:
+                raw_cc.append((tk, int(msg.value)))
+    raw_cc.sort(key=lambda x: x[0])
+    cur_start: int | None = None
+    for tk, val in raw_cc:
+        sl = max(0, int(round(tk / ticks_per_slot)))
+        if val >= threshold:
+            if cur_start is None:
+                cur_start = sl
+        else:
+            if cur_start is not None:
+                if sl > cur_start:
+                    spans.append((cur_start, sl))
+                cur_start = None
+    if cur_start is not None:
+        end_sl = max(cur_start, int(round(max_tick / ticks_per_slot)))
+        if end_sl > cur_start:
+            spans.append((cur_start, end_sl))
+    return spans
+
+
 def main() -> None:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -475,7 +969,7 @@ def main() -> None:
     dur_errors = 0
     pickup_aligned = True
     pickup_exceeds_half_bar_xml = False
-    unmarked_gt12 = 0
+    all_chords: dict[tuple[int, str, str, int], list[tuple[int, bool]]] = {}
     unclosed_ties = 0
     open_ties: dict[tuple[str, int], int] = {}
     beat_onsets = [0] * args.beats_per_bar
@@ -523,11 +1017,8 @@ def main() -> None:
                     if te:
                         open_ties[tkey] = open_ties.get(tkey, 0) + 1
 
-        for grp in chords.values():
-            if len(grp) >= 2:
-                pitches = [x[0] for x in grp]
-                if (max(pitches) - min(pitches)) > 12 and not any(x[1] for x in grp):
-                    unmarked_gt12 += 1
+        for (st_k, v_k, on_k), grp in chords.items():
+            all_chords[(m_num, st_k, v_k, on_k)] = grp
 
         max_voices_per_hand = max(max_voices_per_hand, len(vh1), len(vh2))
         if is_pickup:
@@ -611,14 +1102,36 @@ def main() -> None:
     s3_sp16_pass = int((dyn_rubric or {}).get("s3_max_spurious_16_pass", 0))
     s3_sp16_warn = int((dyn_rubric or {}).get("s3_max_spurious_16_warn", 5))
     s3_clef_pass = int((dyn_rubric or {}).get("s3_max_mid_clef_changes_pass", 0))
-    n_measures_total = max(1, len(measures))
-    rests_per_bar = visible_rests / n_measures_total
+    rest_metrics = evaluate_per_hand_rests(root)
+    rests_per_bar = rest_metrics["rests_per_bar"]
+    first_is_pickup = bool(measures and (int(measures[0].attrib.get("number", "1")) == 0 or measures[0].attrib.get("implicit") == "yes"))
+    bar1_slot_eval = full_bar_units if first_is_pickup else 0
+    pedal_style_eval = str(((profile or {}).get("dynamics") or {}).get("pedal_style", "legato_harmonic"))
+    eng_cfg_eval = (profile or {}).get("engraving") or {}
+    default_sus_cap = 0.0 if pedal_style_eval == "dry_articulated" else (2.0 if pedal_style_eval == "rhythmic_half_pedal" else 4.0)
+    max_sus_beats_eval = float(eng_cfg_eval.get("max_pedal_sustain_beats", default_sus_cap))
+    eval_pedal_spans = _load_pedal_spans_for_eval(stage1_cal, Path(args.midi), divisions, bar1_slot_eval)
+    sustain_eval = evaluate_sustain_ratio(
+        root, eval_pedal_spans, full_bar_units, divisions, max_sustain_beats=max_sus_beats_eval, pedal_style=pedal_style_eval
+    )
+    pedal_eval = evaluate_xml_pedal_coverage(root, eval_pedal_spans, full_bar_units, pedal_style=pedal_style_eval)
+    span_eval = evaluate_hand_spans(all_chords)
+    unmarked_gt12 = span_eval["unmarked_gt12"]
+    ledger_eval = evaluate_ledger_lines_and_octave_shifts(root)
+    title_eval = evaluate_xml_title_metadata(root)
+
     if dyn_rubric:
         rpb_pass = float(dyn_rubric.get("s3_max_rests_per_bar_pass", 2.5))
         rpb_warn = float(dyn_rubric.get("s3_max_rests_per_bar_warn", 4.0))
-        s3_rests_status = "PASS" if (dur_errors == 0 and rests_per_bar <= rpb_pass) else ("WARN" if dur_errors == 0 and rests_per_bar <= rpb_warn else "FAIL")
+        base_rests_status = "PASS" if (dur_errors == 0 and rests_per_bar <= rpb_pass) else ("WARN" if dur_errors == 0 and rests_per_bar <= rpb_warn else "FAIL")
     else:
-        s3_rests_status = "PASS" if (dur_errors == 0 and visible_rests <= 100) else ("WARN" if dur_errors == 0 and visible_rests <= 160 else "FAIL")
+        base_rests_status = "PASS" if (dur_errors == 0 and visible_rests <= 100) else ("WARN" if dur_errors == 0 and visible_rests <= 160 else "FAIL")
+    if "FAIL" in (base_rests_status, sustain_eval["verdict"], pedal_eval["verdict"]):
+        s3_rests_status = "FAIL"
+    elif "WARN" in (base_rests_status, sustain_eval["verdict"], pedal_eval["verdict"]):
+        s3_rests_status = "WARN"
+    else:
+        s3_rests_status = "PASS"
 
     # Real Stage 1 tempo & downbeat checks (profile-aware)
     r_val, max_drift_ms = measure_tempo_lock(m_o, sr_o, args.bpm, args.first_downbeat, tempo_map=tmap)
@@ -650,14 +1163,14 @@ def main() -> None:
         require_downbeat_peak=s1_req_db_peak,
     )
 
-    if unmarked_gt12 > 0 or unclosed_ties > 0:
+    if unmarked_gt12 > 0 or span_eval["impossible_span_gt16"] > 0 or unclosed_ties > 0 or ledger_eval["verdict"] == "FAIL":
         s3_play_status = "FAIL"
-    elif spurious_16_32 <= s3_sp16_pass:
-        s3_play_status = "PASS"
-    elif spurious_16_32 <= s3_sp16_warn:
+    elif spurious_16_32 > s3_sp16_warn:
+        s3_play_status = "FAIL"
+    elif spurious_16_32 > s3_sp16_pass or span_eval["verdict"] == "WARN" or ledger_eval["verdict"] == "WARN":
         s3_play_status = "WARN"
     else:
-        s3_play_status = "FAIL"
+        s3_play_status = "PASS"
 
     pdf_ok = bool(args.pdf) and Path(args.pdf).is_file() and Path(args.pdf).stat().st_size > 1000
     xml_ok = Path(args.xml).is_file() and Path(args.xml).stat().st_size > 200
@@ -689,9 +1202,53 @@ def main() -> None:
         "s2_clash_ghost_audit": ("PASS" if pitch_audit["confirmed_ghost_count"] == 0 else "FAIL", {"confirmed_ghosts": pitch_audit["confirmed_ghost_count"]}),
         "s2_out_of_scale_verify": ("PASS" if pitch_audit["out_of_scale_checked_pct"] == 100.0 else "FAIL", {"oos_count": pitch_audit["out_of_scale_count"], "weak_oos": pitch_audit["weak_out_of_scale_count"]}),
         "s3_r1_clefs_voices": ("PASS" if (mid_clef_changes <= s3_clef_pass and max_voices_per_hand <= 2) else ("WARN" if mid_clef_changes <= max(4, s3_clef_pass + 2) and max_voices_per_hand <= 2 else "FAIL"), {"mid_clef_changes": mid_clef_changes, "max_voices_per_hand": max_voices_per_hand}),
-        "s3_r1_rests_durations": (s3_rests_status, {"dur_errors": dur_errors, "visible_rests": visible_rests, "rests_per_bar": round(rests_per_bar, 2)}),
-        "s3_r1_playability_notation": (s3_play_status, {"unmarked_gt12": unmarked_gt12, "unclosed_ties": unclosed_ties, "spurious_16_32": spurious_16_32}),
-        "s3_r2_pdf_visual": ("PASS" if (pdf_ok and args.pdf_visually_inspected) else ("WARN" if (pdf_ok or args.skip_pdf) else "FAIL"), {"pdf_exists": pdf_ok, "pdf_skipped": bool(args.skip_pdf), "visually_inspected": args.pdf_visually_inspected}),
+        "s3_r1_rests_durations": (
+            s3_rests_status,
+            {
+                "dur_errors": dur_errors,
+                "visible_rests": rest_metrics["visible_rests"],
+                "rh_visible_rests": rest_metrics["rh_visible_rests"],
+                "lh_visible_rests": rest_metrics["lh_visible_rests"],
+                "rests_per_bar": rest_metrics["rests_per_bar"],
+                "rh_rests_per_bar": rest_metrics["rh_rests_per_bar"],
+                "lh_rests_per_bar": rest_metrics["lh_rests_per_bar"],
+                "sustain_ratio": sustain_eval["sustain_ratio"],
+                "sustain_status": sustain_eval["verdict"],
+                "xml_cc64_coverage_ratio": pedal_eval["xml_cc64_coverage_ratio"],
+                "xml_pedal_count": pedal_eval["xml_pedal_count"],
+                "xml_pedal_valid_sequence": pedal_eval["valid_sequence"],
+                "raw_cc64_span_count": pedal_eval["raw_cc64_span_count"],
+                "pedal_status": pedal_eval["verdict"],
+            },
+        ),
+        "s3_r1_playability_notation": (
+            s3_play_status,
+            {
+                "unmarked_gt12": unmarked_gt12,
+                "total_gt12": span_eval["total_gt12"],
+                "arpeggiated_chord_count": span_eval["arpeggiated_chord_count"],
+                "impossible_span_gt16": span_eval["impossible_span_gt16"],
+                "max_span_semitones": span_eval["max_span_semitones"],
+                "unclosed_ties": unclosed_ties,
+                "spurious_16_32": spurious_16_32,
+                "notes_gt3_ledger_lines": ledger_eval["notes_gt3_ledger_lines"],
+                "max_ledger_lines": ledger_eval["max_ledger_lines"],
+                "octave_shift_count": ledger_eval["octave_shift_count"],
+                "unclosed_octave_shifts": ledger_eval["unclosed_octave_shifts"],
+                "ledger_status": ledger_eval["verdict"],
+            },
+        ),
+        "s3_r2_pdf_visual": (
+            "FAIL" if (not (pdf_ok or args.skip_pdf) or title_eval["verdict"] == "FAIL") else ("PASS" if (pdf_ok and args.pdf_visually_inspected and title_eval["verdict"] == "PASS") else "WARN"),
+            {
+                "pdf_exists": pdf_ok,
+                "pdf_skipped": bool(args.skip_pdf),
+                "visually_inspected": args.pdf_visually_inspected,
+                "title_status": title_eval["verdict"],
+                "title_text": title_eval["title_text"],
+                "has_work_or_movement_title": title_eval["has_work_or_movement_title"],
+            },
+        ),
         "s4_plan_before_exec": ("PASS" if plan_ok else "FAIL", {"plan_md": Path(args.dynamics_plan).is_file(), "envelope_csv": Path(args.dynamics_csv).is_file()}),
         "s4_r1_static_dynamics": (evaluate_s4_r1_static_dynamics(placeholder_only, rh_med, lh_med, lh_max, unclosed_wedges, eval_rubric=dyn_rubric), {"rh_med": rh_med, "lh_med": lh_med, "lh_max": lh_max, "unclosed_wedges": unclosed_wedges}),
         "s4_r2_acoustic_match": (evaluate_s4_r2_acoustic_match(nan_inf, pk_db, tail_snr, env_corr), {"nan_inf": nan_inf, "peak_dBFS": round(pk_db, 2), "tail_snr_dB": round(tail_snr, 1), "envelope_corr_r": round(env_corr, 3), "median_lh_err_dB": round(med_lh_err, 2), "median_rh_err_dB": round(med_rh_err, 2), "band_20_150_pct_diff": round(band_150_diff, 2)}),
