@@ -287,12 +287,39 @@ def test_e4_2_verovio_checker_catches_known_bad_xml_and_zero_pages(tmp_path: Pat
     bad_eval = egr.evaluate_xml_pedal_coverage(ET.fromstring(bad_xml), [(0, 31)], 16, pedal_style="legato_harmonic")
     assert bad_eval["valid_sequence"] is False and bad_eval["verdict"] == "FAIL", bad_eval
 
-    # 2. Real Verovio (in CI) MUST catch the ignored pedal on BOTH Path and str path, and FAIL on invalid XML
-    v_path = egr.verify_musicxml_with_verovio(bad_path)
+    # 2. Known-bad MusicXML for Verovio: <pedal start> and <pedal stop> anchored on the same whole note (non-advancing)
+    bad_verovio_xml = """<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE score-partwise PUBLIC "-//Recordare//DTD MusicXML 4.0 Partwise//EN" "http://www.musicxml.org/dtds/partwise.dtd">
+<score-partwise version="4.0">
+  <part-list><score-part id="P1"><part-name>Piano</part-name></score-part></part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes>
+        <divisions>4</divisions>
+        <key><fifths>0</fifths></key>
+        <time><beats>4</beats><beat-type>4</beat-type></time>
+        <staves>2</staves>
+        <clef number="1"><sign>G</sign><line>2</line></clef>
+        <clef number="2"><sign>F</sign><line>4</line></clef>
+      </attributes>
+      <direction placement="below"><direction-type><pedal type="start" line="yes"/></direction-type><staff>1</staff></direction>
+      <direction placement="below"><direction-type><pedal type="stop" line="yes"/></direction-type><staff>1</staff></direction>
+      <note><pitch><step>C</step><octave>5</octave></pitch><duration>16</duration><voice>1</voice><type>whole</type><staff>1</staff></note>
+      <backup><duration>16</duration></backup>
+      <note><pitch><step>C</step><octave>3</octave></pitch><duration>16</duration><voice>5</voice><type>whole</type><staff>2</staff></note>
+    </measure>
+  </part>
+</score-partwise>
+"""
+    bad_v_path = tmp_path / "bad_same_note_pedal.musicxml"
+    bad_v_path.write_text(bad_verovio_xml, encoding="utf-8")
+
+    # Real Verovio (in CI) MUST catch the ignored pedal on BOTH Path and str path, and FAIL on invalid XML
+    v_path = egr.verify_musicxml_with_verovio(bad_v_path)
     if v_path["available"]:
         assert v_path["page_count"] > 0
         assert v_path["verdict"] == "FAIL" and len(v_path["pedal_warnings"]) > 0, f"Verovio checker failed to catch bad pedal XML: {v_path}"
-        v_str = egr.verify_musicxml_with_verovio(str(bad_path))
+        v_str = egr.verify_musicxml_with_verovio(str(bad_v_path))
         assert v_str["page_count"] > 0 and v_str["verdict"] == "FAIL" and len(v_str["pedal_warnings"]) > 0, v_str
         v_inv = egr.verify_musicxml_with_verovio("<not-valid-musicxml/>")
         assert v_inv["page_count"] == 0 and v_inv["verdict"] == "FAIL", v_inv
