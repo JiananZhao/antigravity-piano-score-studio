@@ -287,12 +287,23 @@ def test_e3_pedal_renderer_anchor_alignment_and_eval_validation(tmp_path: Path, 
     m2 = root.find(".//part/measure[@number='2']")
     assert m2 is not None
     mutated = False
-    for el in m2:
-        if el.tag == "forward" and el.findtext("duration") == "8":
-            el.find("duration").text = "7"
-            mutated = True
-            break
-    assert mutated, "Expected <forward>8</forward> before pedal stop in Bar 2"
+    # Find the final inline <pedal type="stop"/> in Bar 2 and shift it back 1 slot (to slot 7, mid-half-note)
+    stop_indices = [
+        idx for idx, el in enumerate(list(m2))
+        if el.tag == "direction"
+        and el.find(".//direction-type/pedal") is not None
+        and el.find(".//direction-type/pedal").attrib.get("type") == "stop"
+    ]
+    if stop_indices:
+        s_idx = stop_indices[-1]
+        bk = ET.Element("backup")
+        ET.SubElement(bk, "duration").text = "1"
+        fw = ET.Element("forward")
+        ET.SubElement(fw, "duration").text = "1"
+        m2.insert(s_idx + 1, fw)
+        m2.insert(s_idx, bk)
+        mutated = True
+    assert mutated, "Expected <pedal type='stop'/> in Bar 2 to corrupt to slot 7"
     bad_eval = egr.evaluate_xml_pedal_coverage(root, [(0, 16), (16, 24)], 16, pedal_style="legato_harmonic")
     assert bad_eval["unanchored_pedal_count"] >= 1
     assert len(bad_eval["renderer_anchor_errors"]) >= 1
@@ -330,6 +341,7 @@ def test_e3_lake_real_midi_bar43_bar53_54_and_pedal_anchors(tmp_path: Path) -> N
         preserved_onsets=beats_obj["expected"]["preserved_real_onsets"],
         run_stage2=True,
     )
+    assert abs(res["first_downbeat"] - 0.96) <= 0.05, f"Lake first_downbeat misaligned: {res['first_downbeat']}s != 0.96±0.05s"
     assert res["cleaned_mid"] is not None and res["cleaned_mid"].is_file()
     root = ET.parse(res["study_xml"]).getroot()
     assert root.findtext(".//identification/creator[@type='composer']") == "Forestbay"
@@ -433,7 +445,7 @@ def test_e3_pedal_alignment_randomized_property_test() -> None:
             if peds_b:
                 ET.SubElement(ET.SubElement(m, "backup"), "duration").text = str(bar_slots)
                 pcur = 0
-                for p_sl, ptype, p_off in peds_b:
+                for p_sl, ptype, p_off, p_staff in peds_b:
                     if p_sl > pcur:
                         ET.SubElement(ET.SubElement(m, "forward"), "duration").text = str(p_sl - pcur)
                         pcur = p_sl
@@ -441,7 +453,7 @@ def test_e3_pedal_alignment_randomized_property_test() -> None:
                     ET.SubElement(ET.SubElement(dp, "direction-type"), "pedal", type=ptype, line="yes")
                     if p_off:
                         ET.SubElement(dp, "offset").text = str(int(p_off))
-                    ET.SubElement(dp, "staff").text = "2"
+                    ET.SubElement(dp, "staff").text = str(int(p_staff))
                 if pcur < bar_slots:
                     ET.SubElement(ET.SubElement(m, "forward"), "duration").text = str(bar_slots - pcur)
 

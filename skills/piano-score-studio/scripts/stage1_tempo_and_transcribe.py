@@ -193,6 +193,59 @@ def extract_onset_features(mono: np.ndarray, sr: int) -> dict[str, np.ndarray | 
     }
 
 
+def synthesize_onset_features_from_midi(
+    raw_midi_path: Path,
+    duration_sec: float,
+    hop_sec: float = 0.01,
+) -> dict[str, np.ndarray | float]:
+    """PR-E4: Derive realistic 10 ms full/bass/chroma onset flux directly from performance MIDI notes.
+
+    Used when running the unified production pipeline on raw performance MIDI without original audio,
+    so meter/downbeat calibration and phase-shift detection operate on real musical onsets rather than
+    a flat dummy curve.
+    """
+    notes = read_midi_note_events_sec(Path(raw_midi_path), pad_sec=0.0)
+    n_frames = max(4, int(math.ceil(max(1.0, float(duration_sec)) / float(hop_sec))))
+    times = np.arange(n_frames, dtype=np.float64) * float(hop_sec)
+    full_flux = np.full(n_frames, 1e-4, dtype=np.float64)
+    bass_flux = np.full(n_frames, 1e-4, dtype=np.float64)
+    chroma = np.full((n_frames, 12), 1e-6, dtype=np.float64)
+
+    sigma_f = 1.5  # 15 ms Gaussian onset kernel
+    offsets = np.arange(-3, 4)
+    kernel = np.exp(-0.5 * (offsets / sigma_f) ** 2)
+
+    for n in notes:
+        t0 = float(n["start_sec"])
+        t1 = float(n["end_sec"])
+        p = int(n["pitch"])
+        vel_w = max(0.15, float(n.get("velocity", 72)) / 127.0)
+        idx = int(round(t0 / float(hop_sec)))
+        for off, kw in zip(offsets, kernel):
+            j = idx + int(off)
+            if 0 <= j < n_frames:
+                full_flux[j] += vel_w * kw
+                if p <= 60:
+                    bw = vel_w * (1.5 if p <= 52 else 0.7)
+                    bass_flux[j] += bw * kw
+        i0 = max(0, idx)
+        i1 = min(n_frames, max(i0 + 1, int(round(t1 / float(hop_sec)))))
+        chroma[i0:i1, p % 12] += vel_w
+
+    norms = np.linalg.norm(chroma, axis=1, keepdims=True) + 1e-12
+    chroma_n = chroma / norms
+    chroma_flux = np.zeros(n_frames, dtype=np.float64)
+    chroma_flux[1:] = np.maximum(0.0, 1.0 - np.sum(chroma_n[1:] * chroma_n[:-1], axis=1))
+    first_note_s = float(min(n["start_sec"] for n in notes)) if notes else 0.0
+    return {
+        "times": times,
+        "full_flux": full_flux,
+        "bass_flux": bass_flux,
+        "chroma_flux": chroma_flux,
+        "first_note_sec": round(first_note_s, 3),
+    }
+
+
 def clean_beat_sequence(
     beats: np.ndarray,
     lo_ratio: float = 0.7,
@@ -478,6 +531,50 @@ def _phase_contrast(vals: np.ndarray, cycle_len: int, phase: int) -> float:
     return float(np.mean(beat1) - np.mean(other))
 
 
+def score_beat1_vs_beat3_phase(
+    f_bass: np.ndarray,
+    f_harm: np.ndarray,
+    f_full: np.ndarray,
+    cycle_len: int = 4,
+    phase: int = 0,
+) -> dict:
+    """PR-E4: Multi-signal Beat 1 vs Beat 3 phase discriminator for 4/4 (resolves half-bar 2-beat shifts).
+
+    Combines normalized Beat-1-minus-Beat-3 contrast across bass onset flux (0.40), harmonic/chroma
+    change (0.35), and full-spectrum phrase accent (0.25), plus lag-4 vs lag-2 recurrence ratio.
+    """
+    if cycle_len != 4 or len(f_bass) < 8:
+        return {"score": 0.0, "bass_z": 0.0, "harm_z": 0.0, "full_z": 0.0, "lag4_vs_lag2": 0.0}
+
+    def _b13_z(arr: np.ndarray) -> float:
+        b1 = arr[phase::4]
+        b3 = arr[(phase + 2) % 4 :: 4]
+        if not len(b1) or not len(b3):
+            return 0.0
+        s = float(np.std(arr)) + 1e-12
+        return float((np.mean(b1) - np.mean(b3)) / s)
+
+    bz = _b13_z(f_bass)
+    hz = _b13_z(f_harm)
+    fz = _b13_z(f_full)
+
+    # Lag-4 vs lag-2 bass-chroma autocorrelation (strong bar-level periodicity favors lag 4)
+    sig = f_bass - float(np.mean(f_bass))
+    denom = float(np.dot(sig, sig)) + 1e-12
+    ac2 = float(np.dot(sig[:-2], sig[2:]) / denom) if len(sig) > 4 else 0.0
+    ac4 = float(np.dot(sig[:-4], sig[4:]) / denom) if len(sig) > 8 else 0.0
+    lag_diff = float(ac4 - ac2)
+
+    score = 0.40 * bz + 0.35 * hz + 0.25 * fz
+    return {
+        "score": round(score, 4),
+        "bass_z": round(bz, 4),
+        "harm_z": round(hz, 4),
+        "full_z": round(fz, 4),
+        "lag4_vs_lag2": round(lag_diff, 4),
+    }
+
+
 def _evaluate_windowed_phases(
     combined: np.ndarray,
     bass_flux_at_beats: np.ndarray,
@@ -620,6 +717,8 @@ def check_8bar_bass_parity(
     bass_flux: np.ndarray,
     bars_per_window: int = 8,
     half_bar_ratio: float = 1.15,
+    chroma_flux: np.ndarray | None = None,
+    full_flux: np.ndarray | None = None,
 ) -> dict:
     """Verify per 8-bar window both 1&3 vs 2&4 parity and Beat 1 vs Beat 3 (2-beat half-bar shift)."""
     bars = bar_map.get("bars") or []
@@ -639,7 +738,16 @@ def check_8bar_bass_parity(
                 b_vals[k].append(float(fv[k]))
         means = [float(np.mean(v)) for v in b_vals]
         strong_13 = (means[0] + means[2]) >= (means[1] + means[3])
-        half_bar_suspected = bool(strong_13 and (means[2] > means[0] * half_bar_ratio))
+        multi_b13 = None
+        if chroma_flux is not None and full_flux is not None:
+            w_beats = np.concatenate([np.asarray(b["beats"], dtype=np.float64) for b in chunk])
+            wb = _sample_feature_at_beats(times, bass_flux, w_beats)
+            wh = _sample_feature_at_beats(times, chroma_flux, w_beats, half_win_s=0.08)
+            wf = _sample_feature_at_beats(times, full_flux, w_beats)
+            multi_b13 = score_beat1_vs_beat3_phase(wb, wh, wf, cycle_len=4, phase=0)
+            half_bar_suspected = bool(strong_13 and ((means[2] > means[0] * half_bar_ratio and multi_b13["score"] < -0.15) or multi_b13["score"] < -0.45))
+        else:
+            half_bar_suspected = bool(strong_13 and (means[2] > means[0] * half_bar_ratio))
         label = f"bars {int(chunk[0]['bar'])}-{int(chunk[-1]['bar'])}"
         if not strong_13:
             odd_shift_windows.append(label)
@@ -653,6 +761,7 @@ def check_8bar_bass_parity(
                 "bass_on_1_and_3": bool(strong_13),
                 "beat1_ge_beat3": bool(means[0] >= means[2]),
                 "half_bar_shift_suspected": half_bar_suspected,
+                "beat1_vs_beat3_multimodal": multi_b13,
             }
         )
     all_pass = all(w["bass_on_1_and_3"] for w in windows) if windows else True
@@ -811,7 +920,11 @@ def calibrate_meter_and_downbeat(
             else:
                 compound_bonus = 0.0
 
-            total = eff_contrast + 1.50 * eff_db_agree + pickup_pref + bt_bonus + meter_prior + compound_bonus
+            b13_bonus = 0.0
+            if cycle_len == 4:
+                b13_sig = score_beat1_vs_beat3_phase(f_bass, f_harm, f_full, cycle_len=4, phase=p)
+                b13_bonus = 0.20 * float(b13_sig["score"])
+            total = eff_contrast + 1.50 * eff_db_agree + pickup_pref + bt_bonus + meter_prior + compound_bonus + b13_bonus
             phase_scores.append((total, p, contrast, open_contrast, db_agree))
 
         if not phase_scores:
@@ -1364,7 +1477,7 @@ def calibrate_and_quantize_stage1(
         grid=int(grid_override or 4),
         phase_shifts=meter_info.get("phase_shifts", []),
     )
-    bass_parity_check = check_8bar_bass_parity(bar_map, feats["times"], feats["bass_flux"])
+    bass_parity_check = check_8bar_bass_parity(bar_map, feats["times"], feats["bass_flux"], chroma_flux=feats["chroma_flux"], full_flux=feats["full_flux"])
 
     flux_peaks = detect_onset_peak_times(feats["times"], feats["full_flux"])
     pre_tmap = _tempo_map_from_bar_map(bar_map, sel_bpm, sel_bpb, sel_btype, first_downbeat) or TempoMap(
@@ -1510,7 +1623,7 @@ def calibrate_and_quantize_stage1(
             report["bar_map"] = bar_map
             report["calibration"]["pickup_sec"] = bar_map["pickup_sec"]
             report["calibration"]["pickup_quarters"] = bar_map["pickup_quarters"]
-            report["calibration"]["bass_parity_8bar_check"] = check_8bar_bass_parity(bar_map, feats["times"], feats["bass_flux"])
+            report["calibration"]["bass_parity_8bar_check"] = check_8bar_bass_parity(bar_map, feats["times"], feats["bass_flux"], chroma_flux=feats["chroma_flux"], full_flux=feats["full_flux"])
             tmap_s1 = _tempo_map_from_bar_map(bar_map, sel_bpm, sel_bpb, sel_btype, first_downbeat) or TempoMap(
                 bpm=sel_bpm,
                 beats_per_bar=sel_bpb,
