@@ -311,6 +311,16 @@ def split_hands(
         cands.sort(key=lambda item: item[1])
         return cands[:beam_k]
 
+    def _reposition_dist(dp: float) -> float:
+        """Sublinear piano arm-reposition cost: linear within-hand reach (<=7st), moderate stretch (7-12st),
+        saturating full-arm reposition (>12st) so LH arpeggio tops are not stolen by RH to avoid bar-reset jumps."""
+        d = abs(dp)
+        if d <= 7.0:
+            return d
+        if d <= 12.0:
+            return 7.0 + 0.65 * (d - 7.0)
+        return 10.25 + 0.15 * (d - 12.0)
+
     # Viterbi state: (lh_centroid, rh_centroid, cum_cost, back_idx, hands_tuple)
     init_lh_c = 50.0
     init_rh_c = 72.0
@@ -344,12 +354,12 @@ def split_hands(
                     prev_had_lh = 2 in p_hands
                     prev_had_rh = 1 in p_hands
                     if cur_lh_c is not None:
-                        tr_cost += w_cont * abs(cur_lh_c - p_lh)
+                        tr_cost += w_cont * _reposition_dist(cur_lh_c - p_lh)
                     elif prev_had_lh and dt <= 6 and len(rh_p) >= 2 and abs(min(rh_p) - p_lh) <= 4:
                         # Avoid dropping an active LH voice mid-phrase into RH when pitch is continuous with LH
                         tr_cost += 24.0 * (w_cont / 1.8)
                     if cur_rh_c is not None:
-                        tr_cost += w_cont * abs(cur_rh_c - p_rh)
+                        tr_cost += w_cont * _reposition_dist(cur_rh_c - p_rh)
                     elif prev_had_rh and dt <= 6 and len(lh_p) >= 2 and abs(max(lh_p) - p_rh) <= 4:
                         tr_cost += 24.0 * (w_cont / 1.8)
                     tot = p_cost + e_cost + tr_cost
@@ -1611,6 +1621,152 @@ def simplify_bar_hand(
     return v1, None
 
 
+
+def resolve_cross_hand_same_pitch_overlaps_notes(notes: list[RawNote]) -> int:
+    """Prevent physically unplayable cross-hand same-pitch key overlaps on RawNotes.
+
+    When one hand strikes pitch p at slot t while the opposite hand is still holding
+    the same pitch p (start < t < end), truncate the earlier held note so end <= t.
+    If both hands strike the exact same pitch at the exact same slot, keep RH and drop
+    the LH duplicate.
+    """
+    from bisect import bisect_right
+
+    fixed = 0
+    # 1. Deduplicate exact same (start_slot, pitch) across opposite hands (keep RH)
+    seen_rh: set[tuple[int, int]] = {(n.start_slot, n.pitch) for n in notes if n.hand == 1}
+    deduped: list[RawNote] = []
+    for n in notes:
+        if n.hand == 2 and (n.start_slot, n.pitch) in seen_rh:
+            fixed += 1
+            continue
+        deduped.append(n)
+    if len(deduped) != len(notes):
+        notes[:] = deduped
+
+    # 2. Truncate held notes that extend past an opposite-hand strike of the same pitch
+    onsets_by_hp: dict[tuple[int, int], list[int]] = {}
+    for n in notes:
+        onsets_by_hp.setdefault((n.hand, n.pitch), []).append(n.start_slot)
+    for lst in onsets_by_hp.values():
+        lst.sort()
+
+    for n in notes:
+        opp = 2 if n.hand == 1 else 1
+        opp_onsets = onsets_by_hp.get((opp, n.pitch))
+        if not opp_onsets:
+            continue
+        idx = bisect_right(opp_onsets, n.start_slot)
+        if idx < len(opp_onsets):
+            t_opp = opp_onsets[idx]
+            if n.start_slot < t_opp < n.start_slot + n.dur:
+                n.dur = max(1, t_opp - n.start_slot)
+                fixed += 1
+    return fixed
+
+
+def resolve_cross_hand_same_pitch_overlaps_bars(
+    bar_voices: dict[tuple[int, int], tuple[list[ChordEvent], list[ChordEvent] | None]],
+    start_bar: int,
+    max_bar: int,
+    bar_slots: int,
+    pickup_start: int,
+) -> int:
+    """Eliminate cross-hand same-pitch overlaps introduced by chord max-duration packing or gap bridging.
+
+    Must run right before reconcile_cross_bar_ties() so any broken incoming tie_stop
+    automatically clears its matching outgoing tie_start in the preceding bar.
+    """
+    fixed = 0
+    for b in range(start_bar, max_bar + 1):
+        for _ in range(4):
+            changed = False
+            v1_rh, v2_rh = bar_voices.get((b, 1), ([], None))
+            v1_lh, v2_lh = bar_voices.get((b, 2), ([], None))
+            rh_lists = [v1_rh] + ([v2_rh] if v2_rh else [])
+            lh_lists = [v1_lh] + ([v2_lh] if v2_lh else [])
+
+            # Step A: Exact same-slot same-pitch collisions across hands
+            rh_at_slot: dict[tuple[int, int], list[tuple[ChordEvent, BarSegment]]] = {}
+            for ev_list in rh_lists:
+                for ev in ev_list:
+                    for seg in ev.segs:
+                        rh_at_slot.setdefault((ev.slot, seg.pitch), []).append((ev, seg))
+            lh_at_slot: dict[tuple[int, int], list[tuple[ChordEvent, BarSegment]]] = {}
+            for ev_list in lh_lists:
+                for ev in ev_list:
+                    for seg in ev.segs:
+                        lh_at_slot.setdefault((ev.slot, seg.pitch), []).append((ev, seg))
+
+            drop_segs: set[int] = set()
+            for key in set(rh_at_slot).intersection(lh_at_slot):
+                rh_pairs = rh_at_slot[key]
+                lh_pairs = lh_at_slot[key]
+                rh_all_tied = all(seg.tie_stop for _, seg in rh_pairs)
+                lh_all_tied = all(seg.tie_stop for _, seg in lh_pairs)
+                if rh_all_tied and not lh_all_tied:
+                    # Break incoming RH tie at this slot so LH can strike cleanly
+                    for _, seg in rh_pairs:
+                        drop_segs.add(id(seg))
+                elif lh_all_tied and not rh_all_tied:
+                    # Break incoming LH tie at this slot so RH can strike cleanly
+                    for _, seg in lh_pairs:
+                        drop_segs.add(id(seg))
+                else:
+                    # Both new attacks or both tied: keep RH, drop LH duplicate
+                    for _, seg in lh_pairs:
+                        drop_segs.add(id(seg))
+
+            if drop_segs:
+                for h_idx in (1, 2):
+                    hv1, hv2 = bar_voices.get((b, h_idx), ([], None))
+                    def _filter_evs(evs: list[ChordEvent]) -> list[ChordEvent]:
+                        out: list[ChordEvent] = []
+                        for ev in evs:
+                            kept = [s for s in ev.segs if id(s) not in drop_segs]
+                            if kept:
+                                ev.segs = kept
+                                out.append(ev)
+                        return out
+                    nhv1 = _filter_evs(list(hv1))
+                    nhv2 = _filter_evs(list(hv2)) if hv2 else None
+                    if nhv2 is not None and not nhv2:
+                        nhv2 = None
+                    bar_voices[(b, h_idx)] = (nhv1, nhv2)
+                fixed += len(drop_segs)
+                changed = True
+                continue
+
+            # Step B: Staggered overlaps (one hand holds pitch p across opposite hand's onset)
+            opp_slots: dict[int, dict[int, list[int]]] = {1: {}, 2: {}}
+            for h_idx, ev_lists in ((1, rh_lists), (2, lh_lists)):
+                for ev_list in ev_lists:
+                    for ev in ev_list:
+                        for seg in ev.segs:
+                            opp_slots[h_idx].setdefault(seg.pitch, []).append(ev.slot)
+
+            for h_idx, ev_lists in ((1, rh_lists), (2, lh_lists)):
+                opp = 2 if h_idx == 1 else 1
+                opp_map = opp_slots[opp]
+                for ev_list in ev_lists:
+                    for ev in ev_list:
+                        cur_end = ev.slot + ev.dur
+                        min_cut = cur_end
+                        for seg in ev.segs:
+                            for t_opp in opp_map.get(seg.pitch, ()):
+                                if ev.slot < t_opp < min_cut:
+                                    min_cut = t_opp
+                        if min_cut < cur_end:
+                            ev.dur = max(1, min_cut - ev.slot)
+                            for seg in ev.segs:
+                                seg.tie_start = False
+                            fixed += 1
+                            changed = True
+
+            if not changed:
+                break
+    return fixed
+
 def reconcile_cross_bar_ties(
     bar_voices: dict[tuple[int, int], tuple[list[ChordEvent], list[ChordEvent] | None]],
     start_bar: int,
@@ -1937,6 +2093,7 @@ def main() -> None:
     )
     if n_ext:
         print(f"Stage 3 sustain notation: extended {n_ext} bass/inner notes (cap={max_pedal_sustain_beats:.1f} beats, spans={len(pedal_spans_slots)})")
+    n_ch_notes = resolve_cross_hand_same_pitch_overlaps_notes(notes)
     bars_map, max_bar = slice_into_bars(notes, pickup_start, bar_slots)
 
     pc_table = FLAT_PC_SPELLING if args.key_fifths <= 0 else SHARP_PC_SPELLING
@@ -2045,6 +2202,9 @@ def main() -> None:
             enable_gap_bridging=bar_bridge, bridge_rms_db=bridge_rms_db,
             anchor_min_dur_beats=anchor_min_dur_beats, hand=2, pedal_covered_slots=b_ped_slots,
         )
+    n_ch_bars = resolve_cross_hand_same_pitch_overlaps_bars(bar_voices, start_bar, max_bar, bar_slots, pickup_start)
+    if n_ch_notes or n_ch_bars:
+        print(f"Stage 3 cross-hand playability: resolved {n_ch_notes} note-level and {n_ch_bars} bar-level same-pitch overlaps")
     reconcile_cross_bar_ties(bar_voices, start_bar, max_bar, bar_slots, pickup_start)
     min_hold_beats = float(eng_cfg.get("min_clef_hold_beats", int(eng_cfg.get("min_clef_hold_bars", 2)) * args.beats_per_bar))
     rh_clef_map = plan_staff_clefs(

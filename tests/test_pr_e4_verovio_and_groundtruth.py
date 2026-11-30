@@ -17,6 +17,7 @@ from pathlib import Path
 
 import mido
 import numpy as np
+import pytest
 import soundfile as sf
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -156,6 +157,11 @@ def test_e4_1_and_e4_2_lake_downbeat_first_bar49_and_verovio_zero_warnings(tmp_p
     led_eval = egr.evaluate_ledger_lines_and_octave_shifts(root)
     assert led_eval["notes_gt3_ledger_lines"] == 0 and led_eval["unclosed_octave_shifts"] == 0
 
+    ch_ov = egr.evaluate_cross_hand_same_pitch_overlaps(root)
+    assert ch_ov["overlap_count"] == 0 and ch_ov["verdict"] == "PASS", (
+        f"Lake must have 0 cross-hand same-pitch overlaps, got {ch_ov}"
+    )
+
     bar1_sl = 16 if res["stage1_report"]["calibration"].get("has_pickup") else 0
     ped_spans = s3.load_pedal_spans_slots(None, 4, bar1_sl, pedal_spans_json=res["pedal_spans_json"])
     ped_eval = egr.evaluate_xml_pedal_coverage(root, ped_spans, 16, pedal_style="legato_harmonic")
@@ -180,9 +186,10 @@ def test_e4_1_and_e4_2_lake_downbeat_first_bar49_and_verovio_zero_warnings(tmp_p
 
     # E4-2: Real Verovio verification via BOTH Path and str path (runs unconditionally in CI where verovio is installed)
     v_res = egr.verify_musicxml_with_verovio(str(res["study_xml"]))
-    if v_res["available"]:
-        assert v_res["page_count"] > 0, f"Verovio failed to load Lake MusicXML: {v_res}"
-        assert v_res["verdict"] == "PASS" and len(v_res["pedal_warnings"]) == 0, f"Verovio reported pedal warnings on Lake: {v_res['pedal_warnings']}"
+    if not v_res["available"]:
+        pytest.skip("verovio is not installed in this environment")
+    assert v_res["page_count"] > 0, f"Verovio failed to load Lake MusicXML: {v_res}"
+    assert v_res["verdict"] == "PASS" and len(v_res["pedal_warnings"]) == 0, f"Verovio reported pedal warnings on Lake: {v_res['pedal_warnings']}"
 
 
 def test_e4_2_whole_rest_lh_bar_pedal_anchors_to_rh_and_verovio_clean(tmp_path: Path, monkeypatch) -> None:
@@ -227,9 +234,10 @@ def test_e4_2_whole_rest_lh_bar_pedal_anchors_to_rh_and_verovio_clean(tmp_path: 
     assert ped_staves_m3 and all(st == "1" for st in ped_staves_m3), f"Expected Bar 3 chain-closing stop on Staff 1, got {ped_staves_m3}"
 
     v_res = egr.verify_musicxml_with_verovio(str(xml_p))
-    if v_res["available"]:
-        assert v_res["page_count"] > 0
-        assert v_res["verdict"] == "PASS" and len(v_res["pedal_warnings"]) == 0, f"Verovio pedal warnings: {v_res['pedal_warnings']}"
+    if not v_res["available"]:
+        pytest.skip("verovio is not installed in this environment")
+    assert v_res["page_count"] > 0
+    assert v_res["verdict"] == "PASS" and len(v_res["pedal_warnings"]) == 0, f"Verovio pedal warnings: {v_res['pedal_warnings']}"
 
 
 def test_e4_2_verovio_checker_catches_known_bad_xml_and_zero_pages(tmp_path: Path) -> None:
@@ -316,13 +324,14 @@ def test_e4_2_verovio_checker_catches_known_bad_xml_and_zero_pages(tmp_path: Pat
 
     # Real Verovio (in CI) MUST catch the ignored pedal on BOTH Path and str path, and FAIL on invalid XML
     v_path = egr.verify_musicxml_with_verovio(bad_v_path)
-    if v_path["available"]:
-        assert v_path["page_count"] > 0
-        assert v_path["verdict"] == "FAIL" and len(v_path["pedal_warnings"]) > 0, f"Verovio checker failed to catch bad pedal XML: {v_path}"
-        v_str = egr.verify_musicxml_with_verovio(str(bad_v_path))
-        assert v_str["page_count"] > 0 and v_str["verdict"] == "FAIL" and len(v_str["pedal_warnings"]) > 0, v_str
-        v_inv = egr.verify_musicxml_with_verovio("<not-valid-musicxml/>")
-        assert v_inv["page_count"] == 0 and v_inv["verdict"] == "FAIL", v_inv
+    if not v_path["available"]:
+        pytest.skip("verovio is not installed in this environment")
+    assert v_path["page_count"] > 0
+    assert v_path["verdict"] == "FAIL" and len(v_path["pedal_warnings"]) > 0, f"Verovio checker failed to catch bad pedal XML: {v_path}"
+    v_str = egr.verify_musicxml_with_verovio(str(bad_v_path))
+    assert v_str["page_count"] > 0 and v_str["verdict"] == "FAIL" and len(v_str["pedal_warnings"]) > 0, v_str
+    v_inv = egr.verify_musicxml_with_verovio("<not-valid-musicxml/>")
+    assert v_inv["page_count"] == 0 and v_inv["verdict"] == "FAIL", v_inv
 
 
 
@@ -386,14 +395,15 @@ def test_e4_2_verovio_minimal_repro_change_vs_stop_start(tmp_path: Path) -> None
 
     # Both pass our own structural Eval, but Verovio 6.4.1 specifically fails on type="change" and passes on stop+start
     v_chg = egr.verify_musicxml_with_verovio(p_chg)
+    if not v_chg["available"]:
+        pytest.skip("verovio is not installed in this environment")
     v_ss = egr.verify_musicxml_with_verovio(p_ss)
-    if v_chg["available"]:
-        assert v_chg["page_count"] > 0 and v_chg["verdict"] == "FAIL" and len(v_chg["pedal_warnings"]) >= 1, (
-            f"Expected Verovio 6.4.1 to drop Chain 2 start after type='change': {v_chg}"
-        )
-        assert v_ss["page_count"] > 0 and v_ss["verdict"] == "PASS" and len(v_ss["pedal_warnings"]) == 0, (
-            f"Expected Verovio 6.4.1 to render stop+start with 0 warnings: {v_ss}"
-        )
+    assert v_chg["page_count"] > 0 and v_chg["verdict"] == "FAIL" and len(v_chg["pedal_warnings"]) >= 1, (
+        f"Expected Verovio 6.4.1 to drop Chain 2 start after type='change': {v_chg}"
+    )
+    assert v_ss["page_count"] > 0 and v_ss["verdict"] == "PASS" and len(v_ss["pedal_warnings"]) == 0, (
+        f"Expected Verovio 6.4.1 to render stop+start with 0 warnings: {v_ss}"
+    )
 
 def test_e4_3_tied_deep_bass_never_splits_8vb_mid_tie(tmp_path: Path, monkeypatch) -> None:
     """E4-3 general-case regression: LH tied deep E1 bass with moving upper LH voice must emit ONE 8vb bracket, never split mid-tie."""
@@ -601,3 +611,352 @@ def test_e4_5_audio_sustain_evidence_harmony_pedal_and_multimodal_beat1_vs_beat3
     s_p0 = s1.score_beat1_vs_beat3_phase(f_bass, f_harm, f_full, cycle_len=4, phase=0)
     s_p2 = s1.score_beat1_vs_beat3_phase(f_bass, f_harm, f_full, cycle_len=4, phase=2)
     assert s_p0["score"] > 0.5 and s_p0["score"] > s_p2["score"] + 1.0, (s_p0, s_p2)
+
+
+
+def _synth_piano_wav_from_notes(
+    note_sec_tuples: list[tuple[float, float, int, int]],
+    dur_s: float,
+    sr: int = 22050,
+    decay_tau: float = 0.35,
+    rng: np.random.Generator | None = None,
+) -> np.ndarray:
+    """Synthesize an independent harmonic piano-like WAV with natural decay and realistic room noise floor."""
+    n = int(round(dur_s * sr))
+    gen = rng if rng is not None else np.random.default_rng(0)
+    sig = gen.normal(0.0, 8e-4, size=n)
+    for t0, t1, pitch, vel in note_sec_tuples:
+        i0 = max(0, int(round(t0 * sr)))
+        dur_n = min(n - i0, int(round(max(1.2, t1 - t0 + 0.6) * sr)))
+        if i0 >= n or dur_n <= 0:
+            continue
+        f0 = 440.0 * (2.0 ** ((pitch - 69) / 12.0))
+        tt = np.arange(dur_n, dtype=np.float64) / sr
+        amp = 0.28 * (max(20, min(127, vel)) / 100.0)
+        env = np.minimum(1.0, tt / 0.005) * np.exp(-tt / decay_tau)
+        wave = (
+            1.0 * np.sin(2.0 * np.pi * f0 * tt)
+            + 0.50 * np.sin(2.0 * np.pi * 2.0 * f0 * tt)
+            + 0.25 * np.sin(2.0 * np.pi * 3.0 * f0 * tt)
+            + 0.12 * np.sin(2.0 * np.pi * 4.0 * f0 * tt)
+        )
+        sig[i0 : i0 + dur_n] += amp * env * wave
+    peak = float(np.max(np.abs(sig))) if len(sig) else 0.0
+    if peak > 0.85:
+        sig = sig * (0.85 / peak)
+    return sig
+
+
+def test_e5_production_eval_gate_wires_audio_sustain_evidence_for_missing_cc64(tmp_path: Path, monkeypatch) -> None:
+    """Follow-up #1: Production eval_gate_runner.main() passes audio_sustain_evidence into evaluate_xml_pedal_coverage,
+    emitting WARN + missing_cc64_warning when sustained audio lacks CC64, and PASS on dry audio."""
+    egr = _load_script("eval_gate_runner.py")
+    rubric_path = REPO_ROOT / "skills" / "piano-score-studio" / "references" / "eval_rubric_v2.json"
+
+    sr = 16000
+    t = np.arange(int(sr * 5.0), dtype=np.float64) / sr
+    sus_sig = np.zeros_like(t)
+    dry_sig = np.zeros_like(t)
+    for t0 in (0.4, 1.4, 2.4, 3.4):
+        m = (t >= t0) & (t < t0 + 0.9)
+        tt = t[m] - t0
+        tone = np.sin(2.0 * np.pi * 220.0 * tt) + 0.5 * np.sin(2.0 * np.pi * 330.0 * tt)
+        sus_sig[m] += 0.35 * np.exp(-tt / 0.65) * tone
+        dry_sig[m] += 0.35 * np.exp(-tt / 0.05) * tone
+
+    xml_text = """<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE score-partwise PUBLIC "-//Recordare//DTD MusicXML 4.0 Partwise//EN" "http://www.musicxml.org/dtds/partwise.dtd">
+<score-partwise version="4.0">
+  <work><work-title>Sustain Evidence Production Test</work-title></work>
+  <part-list><score-part id="P1"><part-name>Piano</part-name></score-part></part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes>
+        <divisions>4</divisions>
+        <key><fifths>0</fifths></key>
+        <time><beats>4</beats><beat-type>4</beat-type></time>
+        <staves>2</staves>
+        <clef number="1"><sign>G</sign><line>2</line></clef>
+        <clef number="2"><sign>F</sign><line>4</line></clef>
+      </attributes>
+      <note><pitch><step>C</step><octave>5</octave></pitch><duration>16</duration><voice>1</voice><type>whole</type><staff>1</staff></note>
+      <backup><duration>16</duration></backup>
+      <note><pitch><step>C</step><octave>3</octave></pitch><duration>16</duration><voice>5</voice><type>whole</type><staff>2</staff></note>
+    </measure>
+    <measure number="2">
+      <note><pitch><step>G</step><octave>4</octave></pitch><duration>16</duration><voice>1</voice><type>whole</type><staff>1</staff></note>
+      <backup><duration>16</duration></backup>
+      <note><pitch><step>G</step><octave>2</octave></pitch><duration>16</duration><voice>5</voice><type>whole</type><staff>2</staff></note>
+    </measure>
+  </part>
+</score-partwise>
+"""
+    xml_p = tmp_path / "no_cc64.musicxml"
+    xml_p.write_text(xml_text, encoding="utf-8")
+
+    mid_p = tmp_path / "no_cc64.mid"
+    _write_score_midi(mid_p, [(0, 16, 72, 76), (0, 16, 48, 56), (16, 16, 67, 74), (16, 16, 43, 54)], bpm=60.0, cc64_events=None)
+
+    triage_p = tmp_path / "triage.json"
+    triage_p.write_text(
+        json.dumps({
+            "recommended_filename": "orig.wav",
+            "candidates": [{
+                "filename": "orig.wav",
+                "clipping_count": 0,
+                "click_jumps_gt_0.1": 0,
+                "dropouts_lt_-70dB": 0,
+                "strong_harmonic_mono_cancel_gt_6dB_pct": 0.0,
+                "first_note_sec": 0.4,
+            }],
+        }),
+        encoding="utf-8",
+    )
+    pa_p = tmp_path / "pitch_audit.json"
+    pa_p.write_text(json.dumps({"confirmed_ghost_count": 0, "out_of_scale_checked_pct": 100.0, "out_of_scale_count": 0, "weak_out_of_scale_count": 0}), encoding="utf-8")
+    dyn_md = tmp_path / "dynamics_plan.md"
+    dyn_md.write_text("# plan\n", encoding="utf-8")
+    dyn_csv = tmp_path / "dynamics.csv"
+    dyn_csv.write_text("bar,lh_db,rh_db\n1,-20,-15\n", encoding="utf-8")
+
+    def _run_eval_with_audio(sig: np.ndarray, tag: str) -> dict:
+        orig_wav = tmp_path / f"orig_{tag}.wav"
+        cal_wav = tmp_path / f"cal_{tag}.wav"
+        out_json = tmp_path / f"eval_{tag}.json"
+        stereo = np.column_stack([sig, sig]).astype(np.float32)
+        sf.write(str(orig_wav), stereo, sr, subtype="PCM_16")
+        sf.write(str(cal_wav), stereo, sr, subtype="PCM_16")
+        monkeypatch.setattr(sys, "argv", [
+            "eval_gate_runner.py",
+            "--rubric", str(rubric_path),
+            "--triage", str(triage_p),
+            "--pitch-audit", str(pa_p),
+            "--dynamics-plan", str(dyn_md),
+            "--dynamics-csv", str(dyn_csv),
+            "--xml", str(xml_p),
+            "--skip-pdf",
+            "--midi", str(mid_p),
+            "--orig-audio", str(orig_wav),
+            "--cal-audio", str(cal_wav),
+            "--bpm", "60",
+            "--beats-per-bar", "4",
+            "--first-downbeat", "0.4",
+            "--style-profile", "pop_ballad",
+            "--out", str(out_json),
+        ])
+        try:
+            egr.main()
+        except SystemExit:
+            pass
+        assert out_json.is_file()
+        report = json.loads(out_json.read_text(encoding="utf-8"))
+        for st in report["stages"]:
+            for chk in st["checks"]:
+                if chk["id"] == "s3_r1_rests_durations":
+                    return chk
+        raise AssertionError("s3_r1_rests_durations check missing from eval report")
+
+    chk_sus = _run_eval_with_audio(sus_sig, "sustained")
+    assert chk_sus["measured"]["audio_sustain_detected"] is True, chk_sus
+    assert chk_sus["measured"]["pedal_status"] == "WARN", chk_sus
+    assert chk_sus["measured"]["missing_cc64_warning"] is not None, chk_sus
+    assert chk_sus["status"] == "WARN", chk_sus
+
+    chk_dry = _run_eval_with_audio(dry_sig, "dry")
+    assert chk_dry["measured"]["audio_sustain_detected"] is False, chk_dry
+    assert chk_dry["measured"]["pedal_status"] == "PASS", chk_dry
+    assert chk_dry["measured"]["missing_cc64_warning"] is None, chk_dry
+
+
+def test_e5_harder_note_by_note_benchmark_noisy_beats_register_overlap_and_independent_audio(tmp_path: Path) -> None:
+    """Follow-up #2: Harder note-by-note benchmark with independent synthesized piano WAV (not MIDI-derived flux),
+    noisy beat-tracker input (±25ms beat error), ±25ms performance jitter, varied/softer bass (65-74 vel),
+    syncopated RH phrasing, and overlapping LH/RH middle register (LH up to E4=64, RH down to B3=59)."""
+    if str(REPO_ROOT) not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT))
+    import piano_studio
+    egr = _load_script("eval_gate_runner.py")
+    rng = np.random.default_rng(505)
+
+    bpb = 4
+    n_bars = 8
+    first_db = 1.00
+    ibis = [0.78 * (1.0 + 0.11 * np.sin(2.0 * np.pi * i / 14.0)) for i in range(n_bars * bpb)]
+    true_beats = np.concatenate([[first_db], first_db + np.cumsum(ibis)])
+    dur_s = float(true_beats[-1] + 2.0)
+
+    def q_to_t(q: float) -> float:
+        idx = int(min(len(true_beats) - 2, max(0, int(q))))
+        return float(true_beats[idx] + (q - idx) * (true_beats[idx + 1] - true_beats[idx]))
+
+    perf_notes: list[tuple[float, float, int, int]] = []
+    cc64_evs: list[tuple[float, int]] = []
+    gt_notes: list[dict] = []
+
+    prog = [
+        # (lh_b1, lh_b2, lh_b3, lh_b4, rh_b1, rh_b2_5, bass_vel)
+        (36, 48, 55, 60, 67, 64, 74),  # Bar 1: C maj (LH climbs to C4=60)
+        (45, 52, 57, 60, 64, 62, 66),  # Bar 2: A min (softer bass 66, LH reaches C4=60)
+        (41, 48, 53, 57, 60, 59, 70),  # Bar 3: F maj (RH dips to C4/B3 = 60/59)
+        (43, 50, 55, 59, 62, 60, 65),  # Bar 4: G maj (softer bass 65, RH at D4/C4 = 62/60)
+        (36, 48, 55, 64, 69, 67, 74),  # Bar 5: C maj (LH climbs to E4=64)
+        (45, 52, 57, 60, 65, 64, 68),  # Bar 6: A min
+        (41, 48, 53, 60, 62, 64, 70),  # Bar 7: F maj (LH C4=60 right under RH D4=62)
+        (43, 50, 55, 59, 67, 64, 72),  # Bar 8: G maj
+    ]
+
+    for b, (lb, l2, l3, l4, r1, r25, bvel) in enumerate(prog):
+        q0 = float(b * bpb)
+        cc64_evs.append((q_to_t(q0), 127))
+        cc64_evs.append((q_to_t(q0 + bpb - 0.15), 0))
+        for k, (p, v) in enumerate(((lb, bvel), (l2, 56), (l3, 58), (l4, 56))):
+            tj = q_to_t(q0 + k) + float(rng.uniform(-0.025, 0.025))
+            perf_notes.append((tj, tj + (0.75 if k == 0 else 0.45), p, v))
+            gt_notes.append({"measure": b + 1, "slot": k * 4, "pitch": p, "hand": 2})
+        # Syncopated RH melody on Beat 1 & Beat 2.5 (slot 6)
+        for q_off, sl_off, p in ((0.0, 0, r1), (1.5, 6, r25)):
+            tj = q_to_t(q0 + q_off) + float(rng.uniform(-0.025, 0.025))
+            perf_notes.append((tj, tj + 0.65, p, 78))
+            gt_notes.append({"measure": b + 1, "slot": sl_off, "pitch": p, "hand": 1})
+
+    # Noisy beat-tracker output (±25ms beat error, NOT ground-truth beats)
+    noisy_beats = true_beats + rng.uniform(-0.025, 0.025, size=len(true_beats))
+
+    # Independent synthesized audio WAV (Stage 1 extracts onset/bass/chroma flux from WAV, NOT from MIDI)
+    sr = 22050
+    wav_path = tmp_path / "harder_gt.wav"
+    audio_sig = _synth_piano_wav_from_notes(perf_notes, dur_s=dur_s, sr=sr, decay_tau=0.35, rng=rng)
+    sf.write(str(wav_path), np.column_stack([audio_sig, audio_sig]).astype(np.float32), sr, subtype="PCM_16")
+
+    raw_mid = tmp_path / "harder_gt.mid"
+    _write_humanized_raw_midi(raw_mid, perf_notes, cc64_evs)
+
+    res = piano_studio.run_production_score_pipeline(
+        raw_midi_path=raw_mid,
+        audio_path=wav_path,
+        raw_beats=noisy_beats,
+        duration_sec=dur_s,
+        bpm=60.0 / float(np.median(ibis)),
+        first_downbeat=None,  # Automatic downbeat inference from independent audio + noisy beats
+        first_note_sec=min(x[0] for x in perf_notes),
+        out_dir=tmp_path / "harder_gt_run",
+        title="Harder GT Benchmark",
+        beats_per_bar=bpb,
+        beat_type=4,
+        grid=4,
+        key_fifths=0,
+        style_profile="pop_ballad",
+        run_stage2=False,
+    )
+
+    assert abs(res["first_downbeat"] - first_db) <= 0.06, f"Harder GT downbeat error: {res['first_downbeat']} != {first_db}"
+    root = ET.parse(res["study_xml"]).getroot()
+    nbn = egr.evaluate_note_by_note_ground_truth(root, gt_notes, full_bar_units=bpb * 4, slot_tol=1)
+    assert nbn["note_f1"] >= 0.90, f"Harder GT note F1 too low: {nbn}"
+    assert nbn["bar_accuracy"] >= 0.92, f"Harder GT bar accuracy too low: {nbn}"
+    naive_c4_acc = sum(1 for g in gt_notes if (1 if int(g["pitch"]) >= 60 else 2) == int(g["hand"])) / len(gt_notes)
+    assert nbn["hand_accuracy"] >= 0.95, f"Harder GT hand accuracy too low under register overlap: {nbn} (naive_c4={naive_c4_acc:.4f})"
+    assert nbn["hand_accuracy"] > naive_c4_acc + 0.05, f"split_hands must clearly beat naive C4 split ({naive_c4_acc:.4f}): {nbn}"
+
+
+def test_e5_cross_hand_same_pitch_overlap_truncation_tie_break_and_eval(tmp_path: Path, monkeypatch) -> None:
+    """Verify cross-hand same-pitch overlap truncation/tie-breaking in Stage 3 and detection in Eval."""
+    s3 = _load_script("stage3_engrave_study_score.py")
+    egr = _load_script("eval_gate_runner.py")
+
+    # 1. Note-level truncation + same-slot unison dedup
+    raw = [
+        s3.RawNote(start_slot=0, dur=8, pitch=63, hand=1),
+        s3.RawNote(start_slot=4, dur=4, pitch=63, hand=2),
+        s3.RawNote(start_slot=8, dur=4, pitch=60, hand=1),
+        s3.RawNote(start_slot=8, dur=4, pitch=60, hand=2),
+    ]
+    n_note = s3.resolve_cross_hand_same_pitch_overlaps_notes(raw)
+    assert n_note == 2
+    assert raw[0].dur == 4, f"Expected RH Eb4 truncated to dur=4, got {raw[0].dur}"
+    assert len([n for n in raw if n.start_slot == 8 and n.pitch == 60]) == 1
+
+    # 2. Bar-level cross-bar tie breaking + mid-bar held chord truncation (Lake Bar 16 pattern)
+    bv = {
+        (1, 1): ([s3.ChordEvent(12, 4, [s3.BarSegment(1, 12, 4, 60, 1, tie_stop=False, tie_start=True)])], None),
+        (1, 2): ([s3.ChordEvent(0, 16, [s3.BarSegment(1, 0, 16, 48, 2)])], None),
+        (2, 1): ([s3.ChordEvent(0, 8, [s3.BarSegment(2, 0, 8, 60, 1, tie_stop=True, tie_start=False)])], None),
+        (2, 2): ([s3.ChordEvent(0, 4, [s3.BarSegment(2, 0, 4, 60, 2, tie_stop=False, tie_start=False)])], None),
+        (3, 1): ([s3.ChordEvent(0, 8, [s3.BarSegment(3, 0, 8, p, 1) for p in (53, 58, 60)])], None),
+        (3, 2): ([s3.ChordEvent(4, 4, [s3.BarSegment(3, 4, 4, p, 2) for p in (53, 58, 60)])], None),
+    }
+    n_bar = s3.resolve_cross_hand_same_pitch_overlaps_bars(bv, 1, 3, 16, 0)
+    s3.reconcile_cross_bar_ties(bv, 1, 3, 16, 0)
+    assert n_bar == 2
+    assert bv[(1, 1)][0][0].segs[0].tie_start is False, "Broken incoming tie must clear preceding outgoing tie_start"
+    assert bv[(2, 1)][0] == [], "Conflicting RH tie_stop at Bar 2 beat 1 must be dropped"
+    assert bv[(3, 1)][0][0].dur == 4, f"Bar 3 RH chord must be truncated to dur=4, got {bv[(3, 1)][0][0].dur}"
+
+    # 3. Eval catches both intra-bar tied overlaps and cross-bar tied overlaps, and passes on clean XML
+    bad_xml = """<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="4.0">
+  <part-list><score-part id="P1"><part-name>Piano</part-name></score-part></part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes><divisions>4</divisions><time><beats>4</beats><beat-type>4</beat-type></time><staves>2</staves></attributes>
+      <note><pitch><step>C</step><octave>4</octave></pitch><duration>8</duration><tie type="start"/><voice>1</voice><type>half</type><staff>1</staff></note>
+      <note><pitch><step>C</step><octave>4</octave></pitch><duration>8</duration><tie type="stop"/><tie type="start"/><voice>1</voice><type>half</type><staff>1</staff></note>
+      <backup><duration>16</duration></backup>
+      <note><rest/><duration>8</duration><voice>5</voice><type>half</type><staff>2</staff></note>
+      <note><pitch><step>C</step><octave>4</octave></pitch><duration>8</duration><voice>5</voice><type>half</type><staff>2</staff></note>
+    </measure>
+    <measure number="2">
+      <note><pitch><step>C</step><octave>4</octave></pitch><duration>8</duration><tie type="stop"/><voice>1</voice><type>half</type><staff>1</staff></note>
+      <note><rest/><duration>8</duration><voice>1</voice><type>half</type><staff>1</staff></note>
+      <backup><duration>16</duration></backup>
+      <note><pitch><step>C</step><octave>4</octave></pitch><duration>8</duration><voice>5</voice><type>half</type><staff>2</staff></note>
+      <note><rest/><duration>8</duration><voice>5</voice><type>half</type><staff>2</staff></note>
+    </measure>
+  </part>
+</score-partwise>"""
+    bad_ev = egr.evaluate_cross_hand_same_pitch_overlaps(ET.fromstring(bad_xml))
+    assert bad_ev["verdict"] == "FAIL" and bad_ev["overlap_count"] == 2 and bad_ev["affected_bars"] == [1, 2], bad_ev
+
+    clean_xml = """<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="4.0">
+  <part-list><score-part id="P1"><part-name>Piano</part-name></score-part></part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes><divisions>4</divisions><time><beats>4</beats><beat-type>4</beat-type></time><staves>2</staves></attributes>
+      <note><pitch><step>C</step><octave>4</octave></pitch><duration>8</duration><voice>1</voice><type>half</type><staff>1</staff></note>
+      <note><rest/><duration>8</duration><voice>1</voice><type>half</type><staff>1</staff></note>
+      <backup><duration>16</duration></backup>
+      <note><rest/><duration>8</duration><voice>5</voice><type>half</type><staff>2</staff></note>
+      <note><pitch><step>C</step><octave>4</octave></pitch><duration>8</duration><voice>5</voice><type>half</type><staff>2</staff></note>
+    </measure>
+  </part>
+</score-partwise>"""
+    clean_ev = egr.evaluate_cross_hand_same_pitch_overlaps(ET.fromstring(clean_xml))
+    assert clean_ev["verdict"] == "PASS" and clean_ev["overlap_count"] == 0, clean_ev
+
+    # 4. End-to-end Stage 3 engraving with overlapping middle-register sustain & pedal bridging produces 0 overlaps
+    tuples = [
+        (0, 8, 63, 76), (0, 8, 70, 78), (0, 16, 46, 74),
+        (4, 4, 63, 70), (8, 8, 63, 76), (8, 8, 67, 76),
+        (12, 8, 60, 74),
+        (16, 8, 53, 72), (16, 8, 58, 72), (16, 8, 60, 74), (16, 8, 72, 78),
+        (20, 4, 53, 70), (20, 4, 58, 70), (20, 4, 60, 70),
+        (24, 8, 46, 74), (24, 8, 65, 76),
+    ]
+    cc64 = [(0, 127), (15, 0), (16, 127), (31, 0)]
+    mid_p = tmp_path / "cross_hand_overlap.mid"
+    wav_p = tmp_path / "cross_hand_overlap.wav"
+    xml_p = tmp_path / "cross_hand_overlap.musicxml"
+    _write_score_midi(mid_p, tuples, bpm=64.0, cc64_events=cc64)
+    sf.write(str(wav_p), np.zeros((4000 * 10, 2), dtype=np.float32), 4000, subtype="PCM_16")
+
+    monkeypatch.setattr(sys, "argv", [
+        "stage3_engrave_study_score.py",
+        "--midi", str(mid_p), "--audio", str(wav_p),
+        "--title", "Cross Hand Overlap Test", "--bpm", "64", "--beats-per-bar", "4", "--beat-type", "4",
+        "--grid", "4", "--first-downbeat", "0.0", "--key-fifths", "-2",
+        "--style-profile", "pop_ballad", "--out-xml", str(xml_p),
+    ])
+    s3.main()
+    e2e_ev = egr.evaluate_cross_hand_same_pitch_overlaps(ET.parse(xml_p).getroot())
+    assert e2e_ev["overlap_count"] == 0 and e2e_ev["verdict"] == "PASS", f"Stage 3 emitted cross-hand overlaps: {e2e_ev}"

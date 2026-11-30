@@ -1201,6 +1201,156 @@ def evaluate_note_by_note_ground_truth(
         "bar_accuracy": round(bar_acc, 4),
     }
 
+
+def evaluate_cross_hand_same_pitch_overlaps(root: ET.Element) -> dict:
+    """Count physically unplayable cross-hand same-pitch overlaps in MusicXML.
+
+    Merges tied note chains into continuous key-hold intervals across measures on an exact
+    rational quarter-note timeline, then checks every pair of RH vs LH intervals sharing the
+    same MIDI pitch for strict temporal overlap: max(s1, s2) < min(e1, e2).
+    """
+    from fractions import Fraction
+
+    measures = root.findall(".//part/measure")
+    if not measures:
+        return {"overlap_count": 0, "affected_bars": [], "examples": [], "verdict": "PASS"}
+
+    has_lh_voices = any(
+        (v.text or "").strip().isdigit() and int((v.text or "").strip()) >= 5
+        for v in root.findall(".//part/measure/note/voice")
+    )
+
+    cur_div = 4
+    global_bar_start = Fraction(0, 1)
+    bar_bounds: list[tuple[Fraction, Fraction, int]] = []
+    # open_spans[(hand, voice_str, midi_p)] = [start_q, end_q, midi_p, bar_num]
+    open_spans: dict[tuple[int, str, int], list] = {}
+    completed_spans: dict[int, list[tuple[Fraction, Fraction, int, int]]] = {1: [], 2: []}
+
+    for m_idx, m in enumerate(measures):
+        raw_num = (m.attrib.get("number") or str(m_idx + 1)).strip()
+        try:
+            bar_num = int(raw_num)
+        except ValueError:
+            bar_num = m_idx + 1
+
+        div_el = m.find("./attributes/divisions")
+        if div_el is not None and (div_el.text or "").strip().isdigit():
+            cur_div = max(1, int(div_el.text.strip()))
+
+        pos = 0
+        last_note_pos = 0
+        max_pos = 0
+
+        for el in m:
+            tag = el.tag
+            if tag == "backup":
+                d = int((el.findtext("duration") or "0").strip())
+                pos = max(0, pos - d)
+            elif tag == "forward":
+                d = int((el.findtext("duration") or "0").strip())
+                pos += d
+                if pos > max_pos:
+                    max_pos = pos
+            elif tag == "note":
+                if el.find("grace") is not None:
+                    continue
+                is_chord = el.find("chord") is not None
+                dur = int((el.findtext("duration") or "0").strip())
+                note_pos = last_note_pos if is_chord else pos
+                if not is_chord:
+                    last_note_pos = pos
+                    pos += dur
+                    if pos > max_pos:
+                        max_pos = pos
+                if el.find("rest") is not None or dur <= 0:
+                    continue
+                p_el = el.find("pitch")
+                if p_el is None:
+                    continue
+                step = (p_el.findtext("step") or "").strip()
+                oct_txt = (p_el.findtext("octave") or "").strip()
+                if step not in STEP_MAP or not oct_txt:
+                    continue
+                alter = int((p_el.findtext("alter") or "0").strip())
+                midi_p = (int(oct_txt) + 1) * 12 + STEP_MAP[step] + alter
+
+                voice_str = (el.findtext("voice") or "1").strip()
+                staff_str = (el.findtext("staff") or "1").strip()
+                v_int = int(voice_str) if voice_str.isdigit() else 1
+                hand = (2 if v_int >= 5 else 1) if has_lh_voices else (2 if staff_str == "2" else 1)
+
+                tie_types = {(t.attrib.get("type") or "").strip().lower() for t in el.findall("tie")}
+                has_stop = "stop" in tie_types
+                has_start = "start" in tie_types
+
+                g_start = global_bar_start + Fraction(note_pos, cur_div)
+                g_end = global_bar_start + Fraction(note_pos + dur, cur_div)
+                key = (hand, voice_str, midi_p)
+
+                if has_stop and key in open_spans and open_spans[key][1] == g_start:
+                    open_spans[key][1] = g_end
+                    if not has_start:
+                        sp = open_spans.pop(key)
+                        completed_spans[hand].append((sp[0], sp[1], sp[2], sp[3]))
+                else:
+                    if key in open_spans:
+                        sp = open_spans.pop(key)
+                        completed_spans[hand].append((sp[0], sp[1], sp[2], sp[3]))
+                    if has_start:
+                        open_spans[key] = [g_start, g_end, midi_p, bar_num]
+                    else:
+                        completed_spans[hand].append((g_start, g_end, midi_p, bar_num))
+
+        bar_end_q = global_bar_start + Fraction(max_pos, cur_div)
+        bar_bounds.append((global_bar_start, bar_end_q, bar_num))
+        global_bar_start = bar_end_q
+
+    for (hand, _v, _p), sp in list(open_spans.items()):
+        completed_spans[hand].append((sp[0], sp[1], sp[2], sp[3]))
+
+    def _bar_at(q: Fraction) -> int:
+        for b_s, b_e, b_n in bar_bounds:
+            if b_s <= q < b_e:
+                return b_n
+        return bar_bounds[-1][2] if bar_bounds else 1
+
+    rh_by_pitch: dict[int, list[tuple[Fraction, Fraction]]] = {}
+    lh_by_pitch: dict[int, list[tuple[Fraction, Fraction]]] = {}
+    for s, e, p, _ in completed_spans[1]:
+        rh_by_pitch.setdefault(p, []).append((s, e))
+    for s, e, p, _ in completed_spans[2]:
+        lh_by_pitch.setdefault(p, []).append((s, e))
+
+    overlaps: list[dict] = []
+    for p in sorted(set(rh_by_pitch).intersection(lh_by_pitch)):
+        rh_list = sorted(rh_by_pitch[p])
+        lh_list = sorted(lh_by_pitch[p])
+        for s1, e1 in rh_list:
+            for s2, e2 in lh_list:
+                if e2 <= s1:
+                    continue
+                if s2 >= e1:
+                    break
+                ov_start = max(s1, s2)
+                overlaps.append(
+                    {
+                        "bar": _bar_at(ov_start),
+                        "pitch": p,
+                        "rh_span_q": [round(float(s1), 4), round(float(e1), 4)],
+                        "lh_span_q": [round(float(s2), 4), round(float(e2), 4)],
+                    }
+                )
+
+    overlaps.sort(key=lambda o: (o["bar"], o["pitch"], o["rh_span_q"][0]))
+    affected_bars = sorted({o["bar"] for o in overlaps})
+    return {
+        "overlap_count": len(overlaps),
+        "affected_bars": affected_bars,
+        "examples": overlaps[:10],
+        "verdict": "PASS" if not overlaps else "FAIL",
+    }
+
 def evaluate_xml_title_metadata(root: ET.Element) -> dict:
     """PR-E2: Check that MusicXML has a real non-placeholder <work-title>/<movement-title> (or credit title)."""
     work_t = (root.findtext("work/work-title") or "").strip()
@@ -1513,10 +1663,18 @@ def main() -> None:
     sustain_eval = evaluate_sustain_ratio(
         root, eval_pedal_spans, full_bar_units, divisions, max_sustain_beats=max_sus_beats_eval, pedal_style=pedal_style_eval
     )
-    pedal_eval = evaluate_xml_pedal_coverage(root, eval_pedal_spans, full_bar_units, pedal_style=pedal_style_eval)
+    audio_sustain_ev = detect_audio_sustain_evidence(m_o, sr_o) if (len(m_o) > 0 and sr_o > 0) else None
+    pedal_eval = evaluate_xml_pedal_coverage(
+        root,
+        eval_pedal_spans,
+        full_bar_units,
+        pedal_style=pedal_style_eval,
+        audio_sustain_evidence=audio_sustain_ev,
+    )
     span_eval = evaluate_hand_spans(all_chords)
     unmarked_gt12 = span_eval["unmarked_gt12"]
     ledger_eval = evaluate_ledger_lines_and_octave_shifts(root)
+    overlap_eval = evaluate_cross_hand_same_pitch_overlaps(root)
     title_eval = evaluate_xml_title_metadata(root)
 
     if dyn_rubric:
@@ -1562,7 +1720,7 @@ def main() -> None:
         require_downbeat_peak=s1_req_db_peak,
     )
 
-    if unmarked_gt12 > 0 or span_eval["impossible_span_gt16"] > 0 or unclosed_ties > 0 or ledger_eval["verdict"] == "FAIL":
+    if unmarked_gt12 > 0 or span_eval["impossible_span_gt16"] > 0 or unclosed_ties > 0 or ledger_eval["verdict"] == "FAIL" or overlap_eval["verdict"] == "FAIL":
         s3_play_status = "FAIL"
     elif spurious_16_32 > s3_sp16_warn:
         s3_play_status = "FAIL"
@@ -1618,6 +1776,9 @@ def main() -> None:
                 "xml_pedal_valid_sequence": pedal_eval["valid_sequence"],
                 "raw_cc64_span_count": pedal_eval["raw_cc64_span_count"],
                 "pedal_status": pedal_eval["verdict"],
+                "audio_sustain_detected": bool((audio_sustain_ev or {}).get("sustain_detected", False)),
+                "audio_sustain_tail_ratio": float((audio_sustain_ev or {}).get("median_tail_ratio", 0.0)),
+                "missing_cc64_warning": pedal_eval.get("missing_cc64_warning"),
             },
         ),
         "s3_r1_playability_notation": (
@@ -1635,6 +1796,9 @@ def main() -> None:
                 "octave_shift_count": ledger_eval["octave_shift_count"],
                 "unclosed_octave_shifts": ledger_eval["unclosed_octave_shifts"],
                 "ledger_status": ledger_eval["verdict"],
+                "cross_hand_same_pitch_overlaps": overlap_eval["overlap_count"],
+                "cross_hand_overlap_bars": overlap_eval["affected_bars"],
+                "cross_hand_overlap_status": overlap_eval["verdict"],
             },
         ),
         "s3_r2_pdf_visual": (
