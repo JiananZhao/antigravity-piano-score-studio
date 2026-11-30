@@ -1365,7 +1365,10 @@ def align_pedal_events_to_staff_anchors(
             b_start = bar_starts[b]
             notes_on_staff = sorted(set(int(s) for s in onsets_map.get(b, []) if 0 <= int(s) < bar_len))
 
-            min_emit_loc = last_emit.get(b, 0)
+            # Prefer strictly advancing emit_pos past any previous pedal event in the same bar so
+            # Verovio never binds start/change and stop to the same note onset.
+            prev_emit_loc = last_emit.get(b, 0)
+            strict_min_loc = (last_emit[b] + 1) if b in last_emit else 0
             lo_global = (last_eff + 1) if ptype in ("stop", "change") else max(last_eff + 1, b_start)
             lo_local = max(0, lo_global - b_start)
 
@@ -1376,19 +1379,25 @@ def align_pedal_events_to_staff_anchors(
                 hi_local = max(lo_local, bar_len - 1)
 
             ep, off, ok = _pick_on_staff(
-                notes_on_staff, target, ptype, lo_local, hi_local, min_emit_loc, b_start, last_eff
+                notes_on_staff, target, ptype, max(strict_min_loc, lo_local), hi_local, strict_min_loc, b_start, last_eff
             )
             if ok:
                 anchored_cnt += 1
                 emit_pos, offset = ep, off
             else:
-                eff_t = max(lo_local, min(hi_local, target))
-                emit_pos = min_emit_loc
-                offset = max(0, eff_t - emit_pos)
+                ep_fb, off_fb, ok_fb = _pick_on_staff(
+                    notes_on_staff, target, ptype, lo_local, hi_local, prev_emit_loc, b_start, last_eff
+                )
+                if ok_fb:
+                    emit_pos, offset = ep_fb, off_fb
+                else:
+                    eff_t = max(lo_local, min(hi_local, target))
+                    emit_pos = prev_emit_loc
+                    offset = max(0, eff_t - emit_pos)
 
             out.append((b, emit_pos, ptype, offset, target_staff))
             last_eff = b_start + emit_pos + offset
-            last_emit[b] = max(min_emit_loc, emit_pos)
+            last_emit[b] = max(last_emit.get(b, -1), emit_pos)
 
         return out, anchored_cnt, last_eff, last_emit
 
@@ -2113,11 +2122,11 @@ def main() -> None:
     # Pass 3: Collect real pitched note onsets on Staff 1 & Staff 2 for renderer-safe pedal anchoring,
     #         tied-note spans for tie-locked 8va/8vb planning, and precise V2 conflict flags per bar & staff.
     staff1_onsets_by_bar: dict[int, list[int]] = {}
+    bar_pedal_voice: dict[tuple[int, int], int] = {}
     v2_bar_conflicts: dict[tuple[int, int], tuple[bool, bool]] = {}
     tied_spans_by_bar_staff: dict[tuple[int, int], list[tuple[int, int]]] = {}
     for b in range(start_bar, max_bar + 1):
-        s1_ons: list[int] = []
-        s2_ons: list[int] = []
+        voice_ons: dict[tuple[int, int], list[int]] = {(1, 1): [], (1, 2): [], (2, 5): [], (2, 6): []}
         v2_notes_on_staff: dict[int, list[tuple[int, str]]] = {1: [], 2: []}
         for st_native, v1_id, v2_id in ((1, 1, 2), (2, 5, 6)):
             v1_at, v2_at = bar_atoms_cache[(b, st_native)]
@@ -2125,10 +2134,8 @@ def main() -> None:
                 for a_idx, at in enumerate(atoms_list):
                     disp_st = bar_display_staff.get((b, v_id, a_idx), st_native)
                     if not at.is_rest and at.pitches:
-                        if disp_st == 2:
-                            s2_ons.append(at.slot)
-                        else:
-                            s1_ons.append(at.slot)
+                        if (disp_st, v_id) in voice_ons:
+                            voice_ons[(disp_st, v_id)].append(at.slot)
                         # Track active tie spans so 8va/8vb never toggles mid-tie
                         if any(p[1] or p[2] for p in at.pitches):
                             tied_spans_by_bar_staff.setdefault((b, disp_st), []).append((at.slot, at.slot + at.dur))
@@ -2138,8 +2145,19 @@ def main() -> None:
                         disp_clef = c_rh if disp_st == 1 else c_lh
                         for p_tup in at.pitches:
                             v2_notes_on_staff[disp_st].append((p_tup[0], disp_clef))
-        staff1_onsets_by_bar[b] = sorted(set(s1_ons))
-        staff2_onsets_by_bar[b] = sorted(set(s2_ons))
+        n_ped_b = len(bar_pedal_events.get(b, []))
+        for st_k, v_prim, v_sec in ((1, 1, 2), (2, 5, 6)):
+            o_prim = sorted(set(voice_ons[(st_k, v_prim)]))
+            o_sec = sorted(set(voice_ons[(st_k, v_sec)]))
+            if len(o_prim) >= max(1, n_ped_b) or len(o_prim) >= len(o_sec):
+                chosen_v, chosen_ons = v_prim, o_prim
+            else:
+                chosen_v, chosen_ons = v_sec, o_sec
+            bar_pedal_voice[(b, st_k)] = chosen_v
+            if st_k == 1:
+                staff1_onsets_by_bar[b] = chosen_ons
+            else:
+                staff2_onsets_by_bar[b] = chosen_ons
         for dst in (1, 2):
             v2_8va = any(
                 count_ledger_lines(p, pc_table, "G", octave_shift_diatonic=-7)[1] > 2
@@ -2269,6 +2287,14 @@ def main() -> None:
         rh_v1, rh_v2 = bar_voices[(b, 1)]
         lh_v1, lh_v2 = bar_voices[(b, 2)]
 
+        # Prepare inline <pedal> map keyed by (voice, slot, staff) so Verovio anchors every pedal to its exact <note>
+        bar_peds_raw = list(aligned_bar_pedal_events.get(b, []))
+        inline_peds: dict[tuple[int, int, int], list[tuple[str, int, int]]] = {}
+        for p_sl, ptype, p_off, p_staff in bar_peds_raw:
+            pv = bar_pedal_voice.get((b, int(p_staff)), 1 if int(p_staff) == 1 else 5)
+            inline_peds.setdefault((pv, int(p_sl), int(p_staff)), []).append((ptype, int(p_off), int(p_staff)))
+        emitted_inline_peds = 0
+
         def emit_staff(v1: list[ChordEvent], v2: list[ChordEvent] | None, staff: int, v_id1: int, v_id2: int) -> None:
             acc_state: dict[tuple[str, int], int] = {}
             if not v1 and not v2:
@@ -2299,7 +2325,7 @@ def main() -> None:
                 voice: int,
                 stem: str | None,
             ) -> None:
-                nonlocal prev_rh_clef, prev_lh_clef
+                nonlocal prev_rh_clef, prev_lh_clef, emitted_inline_peds
                 for at_idx, at in enumerate(atoms):
                     # Mid-bar beat-level clef change when planned on this staff's primary voice
                     if voice in (1, 5):
@@ -2316,6 +2342,17 @@ def main() -> None:
                                 prev_lh_clef = target_c
                     disp_st = bar_display_staff.get((b, voice, at_idx), staff)
                     akey = (b, voice, at_idx)
+                    if not at.is_rest:
+                        pkey = (voice, at.slot, disp_st)
+                        if pkey in inline_peds:
+                            for ptype, p_off, p_staff in inline_peds.pop(pkey):
+                                dp = ET.SubElement(m_el, "direction", placement="below")
+                                dt = ET.SubElement(dp, "direction-type")
+                                ET.SubElement(dt, "pedal", type=ptype, line="yes")
+                                if p_off:
+                                    ET.SubElement(dp, "offset").text = str(int(p_off))
+                                ET.SubElement(dp, "staff").text = str(int(p_staff))
+                                emitted_inline_peds += 1
                     if akey in oct_starts_all:
                         otype = oct_starts_all[akey]
                         odir = ET.SubElement(m_el, "direction", placement=("above" if otype == "down" else "below"))
@@ -2403,12 +2440,15 @@ def main() -> None:
         ET.SubElement(ET.SubElement(m_el, "backup"), "duration").text = str(bar_len)
         emit_staff(lh_v1, lh_v2, 2, 5, 6)
 
-        # Emit renderer-anchorable <pedal> directions independently via <backup>/<forward>
-        bar_peds = aligned_bar_pedal_events.get(b, [])
-        if bar_peds:
+        # Fallback <backup>/<forward> emission ONLY for any remaining pedals in completely silent bars
+        leftover_peds: list[tuple[int, str, int, int]] = []
+        for (_pv, p_sl, _pst), ev_list in sorted(inline_peds.items(), key=lambda kv: kv[0][1]):
+            for ptype, p_off, p_staff in ev_list:
+                leftover_peds.append((p_sl, ptype, p_off, p_staff))
+        if leftover_peds:
             ET.SubElement(ET.SubElement(m_el, "backup"), "duration").text = str(bar_len)
             ped_cursor = 0
-            for p_sl, ptype, p_off, p_staff in bar_peds:
+            for p_sl, ptype, p_off, p_staff in leftover_peds:
                 target = max(0, min(bar_len, int(p_sl)))
                 if target > ped_cursor:
                     ET.SubElement(ET.SubElement(m_el, "forward"), "duration").text = str(target - ped_cursor)
