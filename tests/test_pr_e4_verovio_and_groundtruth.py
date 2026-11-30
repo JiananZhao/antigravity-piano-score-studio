@@ -325,6 +325,76 @@ def test_e4_2_verovio_checker_catches_known_bad_xml_and_zero_pages(tmp_path: Pat
         assert v_inv["page_count"] == 0 and v_inv["verdict"] == "FAIL", v_inv
 
 
+
+def test_e4_2_verovio_minimal_repro_change_vs_stop_start(tmp_path: Path) -> None:
+    """Minimal reproduction proving Verovio 6.4.1 drops Chain 2 start after type='change', and yields 0 warnings with stop+start."""
+    egr = _load_script("eval_gate_runner.py")
+
+    xml_template = """<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE score-partwise PUBLIC "-//Recordare//DTD MusicXML 4.0 Partwise//EN" "http://www.musicxml.org/dtds/partwise.dtd">
+<score-partwise version="4.0">
+  <part-list><score-part id="P1"><part-name>Piano</part-name></score-part></part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes>
+        <divisions>4</divisions>
+        <key><fifths>0</fifths></key>
+        <time><beats>4</beats><beat-type>4</beat-type></time>
+        <staves>2</staves>
+        <clef number="1"><sign>G</sign><line>2</line></clef>
+        <clef number="2"><sign>F</sign><line>4</line></clef>
+      </attributes>
+      <note><pitch><step>C</step><octave>5</octave></pitch><duration>16</duration><voice>1</voice><type>whole</type><staff>1</staff></note>
+      <backup><duration>16</duration></backup>
+      <direction placement="below"><direction-type><pedal type="start" line="yes"/></direction-type><staff>2</staff></direction>
+      <note><pitch><step>C</step><octave>3</octave></pitch><duration>16</duration><voice>5</voice><type>whole</type><staff>2</staff></note>
+    </measure>
+    <measure number="2">
+      <note><pitch><step>D</step><octave>5</octave></pitch><duration>16</duration><voice>1</voice><type>whole</type><staff>1</staff></note>
+      <backup><duration>16</duration></backup>
+      __RETAKE_MARKER__
+      <note><pitch><step>G</step><octave>3</octave></pitch><duration>4</duration><voice>5</voice><type>quarter</type><staff>2</staff></note>
+      <note><pitch><step>A</step><octave>3</octave></pitch><duration>4</duration><voice>5</voice><type>quarter</type><staff>2</staff></note>
+      <direction placement="below"><direction-type><pedal type="stop" line="yes"/></direction-type><staff>2</staff></direction>
+      <note><pitch><step>B</step><octave>3</octave></pitch><duration>4</duration><voice>5</voice><type>quarter</type><staff>2</staff></note>
+      <direction placement="below"><direction-type><pedal type="start" line="yes"/></direction-type><staff>2</staff></direction>
+      <note><pitch><step>C</step><octave>4</octave></pitch><duration>4</duration><voice>5</voice><type>quarter</type><staff>2</staff></note>
+    </measure>
+    <measure number="3">
+      <note><pitch><step>E</step><octave>5</octave></pitch><duration>16</duration><voice>1</voice><type>whole</type><staff>1</staff></note>
+      <backup><duration>16</duration></backup>
+      <direction placement="below"><direction-type><pedal type="stop" line="yes"/></direction-type><staff>2</staff></direction>
+      <note><pitch><step>C</step><octave>3</octave></pitch><duration>16</duration><voice>5</voice><type>whole</type><staff>2</staff></note>
+    </measure>
+  </part>
+</score-partwise>
+"""
+    xml_change = xml_template.replace(
+        "__RETAKE_MARKER__",
+        '<direction placement="below"><direction-type><pedal type="change" line="yes"/></direction-type><staff>2</staff></direction>',
+    )
+    xml_stop_start = xml_template.replace(
+        "__RETAKE_MARKER__",
+        '<direction placement="below"><direction-type><pedal type="stop" line="yes"/></direction-type><staff>2</staff></direction>\n'
+        '      <direction placement="below"><direction-type><pedal type="start" line="yes"/></direction-type><staff>2</staff></direction>',
+    )
+
+    p_chg = tmp_path / "repro_change.musicxml"
+    p_ss = tmp_path / "repro_stop_start.musicxml"
+    p_chg.write_text(xml_change, encoding="utf-8")
+    p_ss.write_text(xml_stop_start, encoding="utf-8")
+
+    # Both pass our own structural Eval, but Verovio 6.4.1 specifically fails on type="change" and passes on stop+start
+    v_chg = egr.verify_musicxml_with_verovio(p_chg)
+    v_ss = egr.verify_musicxml_with_verovio(p_ss)
+    if v_chg["available"]:
+        assert v_chg["page_count"] > 0 and v_chg["verdict"] == "FAIL" and len(v_chg["pedal_warnings"]) >= 1, (
+            f"Expected Verovio 6.4.1 to drop Chain 2 start after type='change': {v_chg}"
+        )
+        assert v_ss["page_count"] > 0 and v_ss["verdict"] == "PASS" and len(v_ss["pedal_warnings"]) == 0, (
+            f"Expected Verovio 6.4.1 to render stop+start with 0 warnings: {v_ss}"
+        )
+
 def test_e4_3_tied_deep_bass_never_splits_8vb_mid_tie(tmp_path: Path, monkeypatch) -> None:
     """E4-3 general-case regression: LH tied deep E1 bass with moving upper LH voice must emit ONE 8vb bracket, never split mid-tie."""
     s3 = _load_script("stage3_engrave_study_score.py")

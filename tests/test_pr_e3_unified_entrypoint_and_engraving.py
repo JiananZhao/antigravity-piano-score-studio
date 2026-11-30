@@ -287,12 +287,23 @@ def test_e3_pedal_renderer_anchor_alignment_and_eval_validation(tmp_path: Path, 
     m2 = root.find(".//part/measure[@number='2']")
     assert m2 is not None
     mutated = False
-    for el in m2:
-        if el.tag == "forward" and el.findtext("duration") == "8":
-            el.find("duration").text = "7"
-            mutated = True
-            break
-    assert mutated, "Expected <forward>8</forward> before pedal stop in Bar 2"
+    # Find the final inline <pedal type="stop"/> in Bar 2 and shift it back 1 slot (to slot 7, mid-half-note)
+    stop_indices = [
+        idx for idx, el in enumerate(list(m2))
+        if el.tag == "direction"
+        and el.find(".//direction-type/pedal") is not None
+        and el.find(".//direction-type/pedal").attrib.get("type") == "stop"
+    ]
+    if stop_indices:
+        s_idx = stop_indices[-1]
+        bk = ET.Element("backup")
+        ET.SubElement(bk, "duration").text = "1"
+        fw = ET.Element("forward")
+        ET.SubElement(fw, "duration").text = "1"
+        m2.insert(s_idx + 1, fw)
+        m2.insert(s_idx, bk)
+        mutated = True
+    assert mutated, "Expected <pedal type='stop'/> in Bar 2 to corrupt to slot 7"
     bad_eval = egr.evaluate_xml_pedal_coverage(root, [(0, 16), (16, 24)], 16, pedal_style="legato_harmonic")
     assert bad_eval["unanchored_pedal_count"] >= 1
     assert len(bad_eval["renderer_anchor_errors"]) >= 1
