@@ -161,9 +161,27 @@ def test_e4_1_and_e4_2_lake_downbeat_first_bar49_and_verovio_zero_warnings(tmp_p
     ped_eval = egr.evaluate_xml_pedal_coverage(root, ped_spans, 16, pedal_style="legato_harmonic")
     assert ped_eval["verdict"] == "PASS" and ped_eval["unanchored_pedal_count"] == 0, ped_eval
 
-    # E4-2: Real Verovio verification (runs unconditionally in CI where verovio is installed)
-    v_res = egr.verify_musicxml_with_verovio(res["study_xml"])
+    # E4-2: Verify every pedal chain (start -> change* -> stop) stays on a SINGLE staff (zero cross-staff splits)
+    cur_ped_staff = None
+    for m_el in root.findall(".//part/measure"):
+        for d_el in m_el.findall("direction"):
+            ped_el = d_el.find(".//direction-type/pedal")
+            if ped_el is None:
+                continue
+            pt = str(ped_el.attrib.get("type", "")).lower()
+            st = (d_el.findtext("staff") or "2").strip()
+            if pt == "start":
+                cur_ped_staff = st
+            elif pt == "change":
+                assert st == cur_ped_staff, f"Cross-staff pedal change in Bar {m_el.attrib.get('number')}: {st} != {cur_ped_staff}"
+            elif pt == "stop":
+                assert st == cur_ped_staff, f"Cross-staff pedal stop in Bar {m_el.attrib.get('number')}: {st} != {cur_ped_staff}"
+                cur_ped_staff = None
+
+    # E4-2: Real Verovio verification via BOTH Path and str path (runs unconditionally in CI where verovio is installed)
+    v_res = egr.verify_musicxml_with_verovio(str(res["study_xml"]))
     if v_res["available"]:
+        assert v_res["page_count"] > 0, f"Verovio failed to load Lake MusicXML: {v_res}"
         assert v_res["verdict"] == "PASS" and len(v_res["pedal_warnings"]) == 0, f"Verovio reported pedal warnings on Lake: {v_res['pedal_warnings']}"
 
 
@@ -202,9 +220,82 @@ def test_e4_2_whole_rest_lh_bar_pedal_anchors_to_rh_and_verovio_clean(tmp_path: 
     ped_eval = egr.evaluate_xml_pedal_coverage(root, [(0, 15), (16, 23), (28, 47)], 16, pedal_style="legato_harmonic")
     assert ped_eval["valid_sequence"] is True and ped_eval["unanchored_pedal_count"] == 0, ped_eval
 
-    v_res = egr.verify_musicxml_with_verovio(xml_p)
+    # Bar 2 beat 4 start -> Bar 3 stop is one chain; both MUST be on Staff 1 (no cross-staff split)
+    m3 = root.find(".//part/measure[@number='3']")
+    assert m3 is not None
+    ped_staves_m3 = [d.findtext("staff") for d in m3.findall("direction") if d.find(".//pedal") is not None]
+    assert ped_staves_m3 and all(st == "1" for st in ped_staves_m3), f"Expected Bar 3 chain-closing stop on Staff 1, got {ped_staves_m3}"
+
+    v_res = egr.verify_musicxml_with_verovio(str(xml_p))
     if v_res["available"]:
+        assert v_res["page_count"] > 0
         assert v_res["verdict"] == "PASS" and len(v_res["pedal_warnings"]) == 0, f"Verovio pedal warnings: {v_res['pedal_warnings']}"
+
+
+def test_e4_2_verovio_checker_catches_known_bad_xml_and_zero_pages(tmp_path: Path) -> None:
+    """E4-2 negative test: prove Verovio checker & pedal Eval actually FAIL on known-bad cross-staff/unanchored pedals & 0-page XML."""
+    egr = _load_script("eval_gate_runner.py")
+
+    # Unit-test subprocess parser directly (works even without local Verovio)
+    r_zero = egr._parse_verovio_subprocess_result(0, '{"ok": false, "pages": 0, "get_log": ""}', "")
+    assert r_zero["verdict"] == "FAIL" and r_zero["page_count"] == 0
+
+    r_stderr = egr._parse_verovio_subprocess_result(
+        0,
+        '{"ok": true, "pages": 2, "get_log": ""}',
+        "[Warning] Pedal start at measure 29 is ignored\n",
+    )
+    assert r_stderr["verdict"] == "FAIL" and len(r_stderr["pedal_warnings"]) == 1
+
+    # Known-bad MusicXML: Bar 1 has pedal start on Staff 1, Bar 2 has pedal stop on Staff 2 (cross-staff split!)
+    bad_xml = """<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE score-partwise PUBLIC "-//Recordare//DTD MusicXML 4.0 Partwise//EN" "http://www.musicxml.org/dtds/partwise.dtd">
+<score-partwise version="4.0">
+  <part-list><score-part id="P1"><part-name>Piano</part-name></score-part></part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes>
+        <divisions>4</divisions>
+        <key><fifths>0</fifths></key>
+        <time><beats>4</beats><beat-type>4</beat-type></time>
+        <staves>2</staves>
+        <clef number="1"><sign>G</sign><line>2</line></clef>
+        <clef number="2"><sign>F</sign><line>4</line></clef>
+      </attributes>
+      <note><pitch><step>C</step><octave>5</octave></pitch><duration>16</duration><voice>1</voice><type>whole</type><staff>1</staff></note>
+      <backup><duration>16</duration></backup>
+      <note><rest measure="yes"/><duration>16</duration><voice>5</voice><staff>2</staff></note>
+      <backup><duration>16</duration></backup>
+      <direction placement="below"><direction-type><pedal type="start" line="yes"/></direction-type><staff>1</staff></direction>
+      <forward><duration>16</duration></forward>
+    </measure>
+    <measure number="2">
+      <note><pitch><step>D</step><octave>5</octave></pitch><duration>16</duration><voice>1</voice><type>whole</type><staff>1</staff></note>
+      <backup><duration>16</duration></backup>
+      <note><pitch><step>G</step><octave>3</octave></pitch><duration>16</duration><voice>5</voice><type>whole</type><staff>2</staff></note>
+      <backup><duration>16</duration></backup>
+      <direction placement="below"><direction-type><pedal type="stop" line="yes"/></direction-type><staff>2</staff></direction>
+      <forward><duration>16</duration></forward>
+    </measure>
+  </part>
+</score-partwise>
+"""
+    bad_path = tmp_path / "bad_cross_staff_pedal.musicxml"
+    bad_path.write_text(bad_xml, encoding="utf-8")
+
+    # 1. Our own pedal Eval MUST catch the cross-staff mismatch and return FAIL
+    bad_eval = egr.evaluate_xml_pedal_coverage(ET.fromstring(bad_xml), [(0, 31)], 16, pedal_style="legato_harmonic")
+    assert bad_eval["valid_sequence"] is False and bad_eval["verdict"] == "FAIL", bad_eval
+
+    # 2. Real Verovio (in CI) MUST catch the ignored pedal on BOTH Path and str path, and FAIL on invalid XML
+    v_path = egr.verify_musicxml_with_verovio(bad_path)
+    if v_path["available"]:
+        assert v_path["page_count"] > 0
+        assert v_path["verdict"] == "FAIL" and len(v_path["pedal_warnings"]) > 0, f"Verovio checker failed to catch bad pedal XML: {v_path}"
+        v_str = egr.verify_musicxml_with_verovio(str(bad_path))
+        assert v_str["page_count"] > 0 and v_str["verdict"] == "FAIL" and len(v_str["pedal_warnings"]) > 0, v_str
+        v_inv = egr.verify_musicxml_with_verovio("<not-valid-musicxml/>")
+        assert v_inv["page_count"] == 0 and v_inv["verdict"] == "FAIL", v_inv
 
 
 def test_e4_3_tied_deep_bass_never_splits_8vb_mid_tie(tmp_path: Path, monkeypatch) -> None:
@@ -383,15 +474,27 @@ def test_e4_5_audio_sustain_evidence_harmony_pedal_and_multimodal_beat1_vs_beat3
     ped_warn = egr.evaluate_xml_pedal_coverage(empty_xml, [], 16, pedal_style="legato_harmonic", audio_sustain_evidence=ev_sus)
     assert ped_warn["verdict"] == "WARN" and ped_warn["missing_cc64_warning"] is not None, ped_warn
 
-    # 2. Harmony-driven configurable pedal changes/bar: 2 distinct harmony spans inside Bar 1
+    # 2. Harmony-driven pedal changes/bar: even with default max_changes_per_bar=1, harmony_change_slots unlocks 2 changes/bar
     spans_2chg = [(0, 8), (8, 16), (16, 24), (24, 32)]
-    ev_1, _ = s3.plan_bar_pedal_directions(spans_2chg, 1, 2, 16, 0, 0, 4, max_changes_per_bar=1)
-    ev_2, _ = s3.plan_bar_pedal_directions(
-        spans_2chg, 1, 2, 16, 0, 0, 4, max_changes_per_bar=2, harmony_change_slots={8, 16, 24}
+    ev_no_harm, _ = s3.plan_bar_pedal_directions(spans_2chg, 1, 2, 16, 0, 0, 4, max_changes_per_bar=1)
+    ev_with_harm, _ = s3.plan_bar_pedal_directions(
+        spans_2chg, 1, 2, 16, 0, 0, 4, max_changes_per_bar=1, harmony_change_slots={8, 24}
     )
-    cnt_chg_1 = sum(1 for v in ev_1.values() for _, pt in v if pt == "change")
-    cnt_chg_2 = sum(1 for v in ev_2.values() for _, pt in v if pt == "change")
-    assert cnt_chg_2 > cnt_chg_1, f"Expected more harmony-driven changes with max_changes_per_bar=2: {cnt_chg_2} vs {cnt_chg_1}"
+    cnt_no_harm = sum(1 for v in ev_no_harm.values() for _, pt in v if pt == "change")
+    cnt_with_harm = sum(1 for v in ev_with_harm.values() for _, pt in v if pt == "change")
+    assert cnt_with_harm > cnt_no_harm, f"harmony_change_slots must unlock mid-bar changes at max_changes_per_bar=1: {cnt_with_harm} vs {cnt_no_harm}"
+
+    # Verify production detect_harmony_change_slots detects mid-bar C major (slot 0) -> F major (slot 8) shift
+    harm_notes = [
+        s3.RawNote(start_slot=0, dur=8, pitch=48, hand=2),
+        s3.RawNote(start_slot=0, dur=8, pitch=64, hand=1),
+        s3.RawNote(start_slot=0, dur=8, pitch=67, hand=1),
+        s3.RawNote(start_slot=8, dur=8, pitch=41, hand=2),
+        s3.RawNote(start_slot=8, dur=8, pitch=65, hand=1),
+        s3.RawNote(start_slot=8, dur=8, pitch=69, hand=1),
+    ]
+    detected_h = s3.detect_harmony_change_slots(harm_notes, bar_slots=16, bar1_slot=0, pickup_start=0, beat_slots=4)
+    assert 8 in detected_h, f"Expected mid-bar harmony change at slot 8, got {detected_h}"
 
     # 3. Multi-signal Beat 1 vs Beat 3 phase discrimination
     n_beats = 32
