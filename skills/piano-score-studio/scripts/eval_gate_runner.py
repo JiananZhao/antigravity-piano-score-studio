@@ -1513,7 +1513,14 @@ def main() -> None:
     sustain_eval = evaluate_sustain_ratio(
         root, eval_pedal_spans, full_bar_units, divisions, max_sustain_beats=max_sus_beats_eval, pedal_style=pedal_style_eval
     )
-    pedal_eval = evaluate_xml_pedal_coverage(root, eval_pedal_spans, full_bar_units, pedal_style=pedal_style_eval)
+    audio_sustain_ev = detect_audio_sustain_evidence(m_o, sr_o) if (len(m_o) > 0 and sr_o > 0) else None
+    pedal_eval = evaluate_xml_pedal_coverage(
+        root,
+        eval_pedal_spans,
+        full_bar_units,
+        pedal_style=pedal_style_eval,
+        audio_sustain_evidence=audio_sustain_ev,
+    )
     span_eval = evaluate_hand_spans(all_chords)
     unmarked_gt12 = span_eval["unmarked_gt12"]
     ledger_eval = evaluate_ledger_lines_and_octave_shifts(root)
@@ -1618,6 +1625,9 @@ def main() -> None:
                 "xml_pedal_valid_sequence": pedal_eval["valid_sequence"],
                 "raw_cc64_span_count": pedal_eval["raw_cc64_span_count"],
                 "pedal_status": pedal_eval["verdict"],
+                "audio_sustain_detected": bool((audio_sustain_ev or {}).get("sustain_detected", False)),
+                "audio_sustain_tail_ratio": float((audio_sustain_ev or {}).get("median_tail_ratio", 0.0)),
+                "missing_cc64_warning": pedal_eval.get("missing_cc64_warning"),
             },
         ),
         "s3_r1_playability_notation": (
