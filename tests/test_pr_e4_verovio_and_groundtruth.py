@@ -849,4 +849,6 @@ def test_e5_harder_note_by_note_benchmark_noisy_beats_register_overlap_and_indep
     nbn = egr.evaluate_note_by_note_ground_truth(root, gt_notes, full_bar_units=bpb * 4, slot_tol=1)
     assert nbn["note_f1"] >= 0.90, f"Harder GT note F1 too low: {nbn}"
     assert nbn["bar_accuracy"] >= 0.92, f"Harder GT bar accuracy too low: {nbn}"
-    assert nbn["hand_accuracy"] >= 0.80, f"Harder GT hand accuracy too low under register overlap: {nbn}"
+    naive_c4_acc = sum(1 for g in gt_notes if (1 if int(g["pitch"]) >= 60 else 2) == int(g["hand"])) / len(gt_notes)
+    assert nbn["hand_accuracy"] >= 0.95, f"Harder GT hand accuracy too low under register overlap: {nbn} (naive_c4={naive_c4_acc:.4f})"
+    assert nbn["hand_accuracy"] > naive_c4_acc + 0.05, f"split_hands must clearly beat naive C4 split ({naive_c4_acc:.4f}): {nbn}"
