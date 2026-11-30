@@ -2346,13 +2346,16 @@ def main() -> None:
                         pkey = (voice, at.slot, disp_st)
                         if pkey in inline_peds:
                             for ptype, p_off, p_staff in inline_peds.pop(pkey):
-                                dp = ET.SubElement(m_el, "direction", placement="below")
-                                dt = ET.SubElement(dp, "direction-type")
-                                ET.SubElement(dt, "pedal", type=ptype, line="yes")
-                                if p_off:
-                                    ET.SubElement(dp, "offset").text = str(int(p_off))
-                                ET.SubElement(dp, "staff").text = str(int(p_staff))
-                                emitted_inline_peds += 1
+                                # Emit explicit stop+start pairs instead of type="change" for Verovio 6.4.1 & MuseScore compatibility
+                                emit_types = ("stop", "start") if ptype == "change" else (ptype,)
+                                for etype in emit_types:
+                                    dp = ET.SubElement(m_el, "direction", placement="below")
+                                    dt = ET.SubElement(dp, "direction-type")
+                                    ET.SubElement(dt, "pedal", type=etype, line="yes")
+                                    if p_off:
+                                        ET.SubElement(dp, "offset").text = str(int(p_off))
+                                    ET.SubElement(dp, "staff").text = str(int(p_staff))
+                                    emitted_inline_peds += 1
                     if akey in oct_starts_all:
                         otype = oct_starts_all[akey]
                         odir = ET.SubElement(m_el, "direction", placement=("above" if otype == "down" else "below"))
@@ -2453,12 +2456,14 @@ def main() -> None:
                 if target > ped_cursor:
                     ET.SubElement(ET.SubElement(m_el, "forward"), "duration").text = str(target - ped_cursor)
                     ped_cursor = target
-                dp = ET.SubElement(m_el, "direction", placement="below")
-                dt = ET.SubElement(dp, "direction-type")
-                ET.SubElement(dt, "pedal", type=ptype, line="yes")
-                if p_off:
-                    ET.SubElement(dp, "offset").text = str(int(p_off))
-                ET.SubElement(dp, "staff").text = str(int(p_staff))
+                emit_types = ("stop", "start") if ptype == "change" else (ptype,)
+                for etype in emit_types:
+                    dp = ET.SubElement(m_el, "direction", placement="below")
+                    dt = ET.SubElement(dp, "direction-type")
+                    ET.SubElement(dt, "pedal", type=etype, line="yes")
+                    if p_off:
+                        ET.SubElement(dp, "offset").text = str(int(p_off))
+                    ET.SubElement(dp, "staff").text = str(int(p_staff))
             if ped_cursor < bar_len:
                 ET.SubElement(ET.SubElement(m_el, "forward"), "duration").text = str(bar_len - ped_cursor)
 
