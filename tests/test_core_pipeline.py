@@ -2005,10 +2005,11 @@ def test_prb_pedal_marks_preserved_in_empty_lh_bars_and_valid_xml_sequence(tmp_p
             seq.append(ptype)
 
     # Empty LH bars (Bar 0, Bar 2, Bar 3) must NOT drop their pedal marks!
+    # Pedal changes are emitted as explicit stop+start pairs for Verovio 6.4.1 & MuseScore compatibility.
     assert "start" in pedals_by_bar.get(0, []), f"Bar 0 start dropped: {pedals_by_bar}"
-    assert "change" in pedals_by_bar.get(2, []), f"Bar 2 change dropped: {pedals_by_bar}"
+    assert "stop" in pedals_by_bar.get(2, []) and "start" in pedals_by_bar.get(2, []), f"Bar 2 retake dropped: {pedals_by_bar}"
     assert "stop" in pedals_by_bar.get(3, []), f"Bar 3 stop dropped: {pedals_by_bar}"
-    assert seq == ["start", "change", "change", "stop"], f"Unexpected pedal sequence: {seq}"
+    assert seq == ["start", "stop", "start", "stop", "start", "stop"], f"Unexpected pedal sequence: {seq}"
 
     # Verify strict start -> change* -> stop state machine across the entire piece
     is_down = False
