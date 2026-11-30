@@ -311,6 +311,16 @@ def split_hands(
         cands.sort(key=lambda item: item[1])
         return cands[:beam_k]
 
+    def _reposition_dist(dp: float) -> float:
+        """Sublinear piano arm-reposition cost: linear within-hand reach (<=7st), moderate stretch (7-12st),
+        saturating full-arm reposition (>12st) so LH arpeggio tops are not stolen by RH to avoid bar-reset jumps."""
+        d = abs(dp)
+        if d <= 7.0:
+            return d
+        if d <= 12.0:
+            return 7.0 + 0.65 * (d - 7.0)
+        return 10.25 + 0.15 * (d - 12.0)
+
     # Viterbi state: (lh_centroid, rh_centroid, cum_cost, back_idx, hands_tuple)
     init_lh_c = 50.0
     init_rh_c = 72.0
@@ -344,12 +354,12 @@ def split_hands(
                     prev_had_lh = 2 in p_hands
                     prev_had_rh = 1 in p_hands
                     if cur_lh_c is not None:
-                        tr_cost += w_cont * abs(cur_lh_c - p_lh)
+                        tr_cost += w_cont * _reposition_dist(cur_lh_c - p_lh)
                     elif prev_had_lh and dt <= 6 and len(rh_p) >= 2 and abs(min(rh_p) - p_lh) <= 4:
                         # Avoid dropping an active LH voice mid-phrase into RH when pitch is continuous with LH
                         tr_cost += 24.0 * (w_cont / 1.8)
                     if cur_rh_c is not None:
-                        tr_cost += w_cont * abs(cur_rh_c - p_rh)
+                        tr_cost += w_cont * _reposition_dist(cur_rh_c - p_rh)
                     elif prev_had_rh and dt <= 6 and len(lh_p) >= 2 and abs(max(lh_p) - p_rh) <= 4:
                         tr_cost += 24.0 * (w_cont / 1.8)
                     tot = p_cost + e_cost + tr_cost
