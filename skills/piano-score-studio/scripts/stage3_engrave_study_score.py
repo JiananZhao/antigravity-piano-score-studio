@@ -1092,6 +1092,51 @@ def compute_notated_sustain_durations(
     return extended
 
 
+def detect_harmony_change_slots(
+    notes: list[RawNote],
+    bar_slots: int,
+    bar1_slot: int,
+    pickup_start: int,
+    beat_slots: int,
+) -> set[int]:
+    """Detect mid-bar harmony-change beat slots from bass pitch-class shift + chord pitch-class dissimilarity."""
+    if not notes or beat_slots <= 0 or bar_slots <= beat_slots:
+        return set()
+    beat_pcs: dict[int, set[int]] = {}
+    beat_bass: dict[int, int] = {}
+    for n in notes:
+        b_idx = int(n.start_slot // beat_slots)
+        beat_pcs.setdefault(b_idx, set()).add(int(n.pitch) % 12)
+        prev_low = beat_bass.get(b_idx)
+        if prev_low is None or int(n.pitch) < prev_low:
+            beat_bass[b_idx] = int(n.pitch)
+
+    harm_slots: set[int] = set()
+    sorted_beats = sorted(beat_pcs.keys())
+    for idx in range(1, len(sorted_beats)):
+        b_prev, b_cur = sorted_beats[idx - 1], sorted_beats[idx]
+        if b_cur - b_prev > 2:
+            continue
+        sl = b_cur * beat_slots
+        # Only mark mid-bar harmony changes (not beat 1 of a bar)
+        if pickup_start > 0 and sl < bar1_slot:
+            continue
+        rel_in_bar = (sl - bar1_slot) % bar_slots
+        if rel_in_bar == 0:
+            continue
+        pcs_prev = beat_pcs[b_prev]
+        pcs_cur = beat_pcs[b_cur]
+        if len(pcs_prev) < 2 or len(pcs_cur) < 2:
+            continue
+        bass_prev = beat_bass[b_prev] % 12
+        bass_cur = beat_bass[b_cur] % 12
+        union = pcs_prev | pcs_cur
+        jaccard = len(pcs_prev & pcs_cur) / float(len(union)) if union else 1.0
+        if bass_cur != bass_prev and jaccard < 0.45:
+            harm_slots.add(sl)
+    return harm_slots
+
+
 def plan_bar_pedal_directions(
     pedal_spans_slots: list[tuple[int, int]],
     start_bar: int,
@@ -1149,7 +1194,7 @@ def plan_bar_pedal_directions(
         b_cur = slot_to_bar(qs)
         cur_cnt = changes_in_bar.get(b_cur, 0)
         is_harm_change = any(abs(qs - hs) <= beat_step // 2 for hs in harm_slots)
-        bar_limit = max(max_chg, 2) if (is_harm_change and max_chg >= 2) else max_chg
+        bar_limit = max(max_chg, 2) if is_harm_change else max_chg
         if gap < 0:
             consolidated[-1][1] = max(prev_e, qe)
         elif gap == 0:
@@ -1216,14 +1261,13 @@ def align_pedal_events_to_staff_anchors(
     max_bar: int,
     staff1_onsets_by_bar: dict[int, list[int]] | None = None,
 ) -> dict[int, list[tuple[int, str, int, int]]]:
-    """PR-E4: Align `<pedal>` start/change/stop events strictly to real pitched note onsets (< bar_len).
+    """PR-E4: Align `<pedal>` chains (start -> change* -> stop) onto a SINGLE consistent staff.
 
-    - Never anchors on whole-measure rests (`<rest measure="yes"/>`) or barlines (`bar_len`), which
-      Verovio ignores when matching pedal directions.
-    - Prefers real Staff-2 pitched note onsets; when Staff 2 has no pitched notes in a bar (whole-rest
-      LH bar) or no onset <= effective target while Staff 1 does, falls back to real Staff-1 pitched
-      note onsets (`anchor_staff = 1`) with `<offset>` when needed.
-    - Strictly preserves chronological order inside `(prev_eff_global, next_event_global)`.
+    Verovio pairs pedal start/change/stop events per staff; splitting a chain across Staff 1 and
+    Staff 2 causes Verovio to ignore unmatched starts/stops. Therefore each contiguous pedal chain
+    is assigned as a whole to Staff 2 if all its events can anchor on real Staff-2 pitched note
+    onsets (< bar_len), else as a whole to Staff 1 if all its events can anchor on real Staff-1
+    pitched note onsets, else to whichever single staff covers more events in the chain.
 
     Returns `aligned[bar] = [(emit_slot, ptype, offset_divs, anchor_staff), ...]`.
     """
@@ -1242,75 +1286,129 @@ def align_pedal_events_to_staff_anchors(
             t_loc = max(0, min(max(0, bar_len - 1), int(p_sl)))
             flat.append((b, t_loc, ptype, bar_starts[b] + t_loc))
 
-    aligned: dict[int, list[tuple[int, str, int, int]]] = {}
-    last_eff_global = -10**9
-    last_emit_in_bar: dict[int, int] = {}
+    if not flat:
+        return {}
+
+    # Partition flat events into contiguous pedal chains [start, change*, stop]
+    chains: list[list[int]] = []
+    cur_chain: list[int] = []
+    for idx, (_b, _t, ptype, _g) in enumerate(flat):
+        if ptype == "start":
+            if cur_chain:
+                chains.append(cur_chain)
+            cur_chain = [idx]
+        else:
+            cur_chain.append(idx)
+            if ptype == "stop":
+                chains.append(cur_chain)
+                cur_chain = []
+    if cur_chain:
+        chains.append(cur_chain)
+
     s1_map = staff1_onsets_by_bar or {}
 
-    for idx, (b, target, ptype, _g_target) in enumerate(flat):
-        bar_len = int(bar_lengths.get(b, 16))
-        b_start = bar_starts[b]
-        s2_notes = sorted(set(int(s) for s in staff2_onsets_by_bar.get(b, []) if 0 <= int(s) < bar_len))
-        s1_notes = sorted(set(int(s) for s in s1_map.get(b, []) if 0 <= int(s) < bar_len))
-
-        min_emit_loc = last_emit_in_bar.get(b, 0)
-        lo_global = (last_eff_global + 1) if ptype in ("stop", "change") else max(last_eff_global + 1, b_start)
-        lo_local = max(0, lo_global - b_start)
-
-        nxt = flat[idx + 1] if (idx + 1 < len(flat)) else None
-        if nxt is not None and nxt[0] == b:
-            hi_local = max(lo_local, nxt[1] - 1)
+    def _pick_on_staff(
+        note_onsets: list[int],
+        target: int,
+        ptype: str,
+        lo_local: int,
+        hi_local: int,
+        min_emit_loc: int,
+        b_start: int,
+        last_eff_global: int,
+    ) -> tuple[int, int, bool]:
+        valid = [a for a in note_onsets if lo_local <= a <= hi_local and a >= min_emit_loc]
+        if target in valid:
+            return target, 0, True
+        if ptype == "stop":
+            fwd = [a for a in valid if a >= target]
+            if fwd:
+                return fwd[0], 0, True
+            eff_t = max(lo_local, min(hi_local, target))
+            prev_c = [a for a in note_onsets if min_emit_loc <= a <= eff_t]
+            if prev_c:
+                ep = prev_c[-1]
+                off = eff_t - ep
+                if (b_start + ep + off) <= last_eff_global:
+                    off = max(0, (last_eff_global + 1) - (b_start + ep))
+                return ep, off, True
+            return -1, 0, False
         else:
-            hi_local = max(lo_local, bar_len - 1)
+            near = [a for a in valid if abs(a - target) <= 2]
+            if near:
+                ep = min(near, key=lambda a: (abs(a - target), a))
+                return ep, 0, True
+            eff_t = max(lo_local, min(hi_local, target))
+            prev_c = [a for a in note_onsets if min_emit_loc <= a <= eff_t]
+            if prev_c:
+                ep = prev_c[-1]
+                return ep, eff_t - ep, True
+            if valid:
+                return valid[0], 0, True
+            return -1, 0, False
 
-        def _pick_on_staff(note_onsets: list[int]) -> tuple[int, int, bool]:
-            valid = [a for a in note_onsets if lo_local <= a <= hi_local and a >= min_emit_loc]
-            if target in valid:
-                return target, 0, True
-            if ptype == "stop":
-                fwd = [a for a in valid if a >= target]
-                if fwd:
-                    return fwd[0], 0, True
-                eff_t = max(lo_local, min(hi_local, target))
-                prev_c = [a for a in note_onsets if min_emit_loc <= a <= eff_t]
-                if prev_c:
-                    ep = prev_c[-1]
-                    off = eff_t - ep
-                    if (b_start + ep + off) <= last_eff_global:
-                        off = max(0, (last_eff_global + 1) - (b_start + ep))
-                    return ep, off, True
-                return -1, 0, False
-            else:
-                near = [a for a in valid if abs(a - target) <= 2]
-                if near:
-                    ep = min(near, key=lambda a: (abs(a - target), a))
-                    return ep, 0, True
-                eff_t = max(lo_local, min(hi_local, target))
-                prev_c = [a for a in note_onsets if min_emit_loc <= a <= eff_t]
-                if prev_c:
-                    ep = prev_c[-1]
-                    return ep, eff_t - ep, True
-                if valid:
-                    return valid[0], 0, True
-                return -1, 0, False
+    def _align_chain_on_staff(
+        chain_indices: list[int],
+        target_staff: int,
+        init_last_eff: int,
+        init_last_emit: dict[int, int],
+    ) -> tuple[list[tuple[int, int, str, int, int]], int, int, dict[int, int]]:
+        onsets_map = staff2_onsets_by_bar if target_staff == 2 else s1_map
+        last_eff = init_last_eff
+        last_emit = dict(init_last_emit)
+        out: list[tuple[int, int, str, int, int]] = []
+        anchored_cnt = 0
 
-        ep2, off2, ok2 = _pick_on_staff(s2_notes)
-        if ok2:
-            emit_pos, offset, anchor_staff = ep2, off2, 2
-        else:
-            ep1, off1, ok1 = _pick_on_staff(s1_notes)
-            if ok1:
-                emit_pos, offset, anchor_staff = ep1, off1, 1
+        for idx in chain_indices:
+            b, target, ptype, _g_target = flat[idx]
+            bar_len = int(bar_lengths.get(b, 16))
+            b_start = bar_starts[b]
+            notes_on_staff = sorted(set(int(s) for s in onsets_map.get(b, []) if 0 <= int(s) < bar_len))
+
+            min_emit_loc = last_emit.get(b, 0)
+            lo_global = (last_eff + 1) if ptype in ("stop", "change") else max(last_eff + 1, b_start)
+            lo_local = max(0, lo_global - b_start)
+
+            nxt = flat[idx + 1] if (idx + 1 < len(flat)) else None
+            if nxt is not None and nxt[0] == b:
+                hi_local = max(lo_local, nxt[1] - 1)
             else:
-                # Fallback only if both staves are completely empty in this bar
+                hi_local = max(lo_local, bar_len - 1)
+
+            ep, off, ok = _pick_on_staff(
+                notes_on_staff, target, ptype, lo_local, hi_local, min_emit_loc, b_start, last_eff
+            )
+            if ok:
+                anchored_cnt += 1
+                emit_pos, offset = ep, off
+            else:
                 eff_t = max(lo_local, min(hi_local, target))
                 emit_pos = min_emit_loc
                 offset = max(0, eff_t - emit_pos)
-                anchor_staff = 1 if s1_notes else 2
 
-        aligned.setdefault(b, []).append((emit_pos, ptype, offset, anchor_staff))
-        last_eff_global = b_start + emit_pos + offset
-        last_emit_in_bar[b] = max(min_emit_loc, emit_pos)
+            out.append((b, emit_pos, ptype, offset, target_staff))
+            last_eff = b_start + emit_pos + offset
+            last_emit[b] = max(min_emit_loc, emit_pos)
+
+        return out, anchored_cnt, last_eff, last_emit
+
+    aligned: dict[int, list[tuple[int, str, int, int]]] = {}
+    last_eff_global = -10**9
+    last_emit_in_bar: dict[int, int] = {}
+
+    for chain in chains:
+        out2, cnt2, eff2, emit2 = _align_chain_on_staff(chain, 2, last_eff_global, last_emit_in_bar)
+        if cnt2 == len(chain):
+            chosen_out, last_eff_global, last_emit_in_bar = out2, eff2, emit2
+        else:
+            out1, cnt1, eff1, emit1 = _align_chain_on_staff(chain, 1, last_eff_global, last_emit_in_bar)
+            if cnt1 == len(chain) or cnt1 > cnt2:
+                chosen_out, last_eff_global, last_emit_in_bar = out1, eff1, emit1
+            else:
+                chosen_out, last_eff_global, last_emit_in_bar = out2, eff2, emit2
+
+        for b, emit_pos, ptype, offset, anchor_staff in chosen_out:
+            aligned.setdefault(b, []).append((emit_pos, ptype, offset, anchor_staff))
 
     return aligned
 
@@ -1884,6 +1982,13 @@ def main() -> None:
     start_bar = 0 if pickup_start > 0 else 1
     sys_count = 0
     max_ped_chg = int(args.max_pedal_changes_per_bar) if args.max_pedal_changes_per_bar is not None else int(eng_cfg.get("max_pedal_changes_per_bar", 1))
+    harm_change_slots = detect_harmony_change_slots(
+        notes=notes,
+        bar_slots=bar_slots,
+        bar1_slot=bar1_slot,
+        pickup_start=pickup_start,
+        beat_slots=beat_slots,
+    )
     bar_pedal_events, pedal_stats = plan_bar_pedal_directions(
         pedal_spans_slots=pedal_spans_slots,
         start_bar=start_bar,
@@ -1894,6 +1999,7 @@ def main() -> None:
         beat_slots=beat_slots,
         pedal_style=pedal_style,
         max_changes_per_bar=max_ped_chg,
+        harmony_change_slots=harm_change_slots,
     )
     if pedal_stats["pedal_event_count"] > 0:
         print(
