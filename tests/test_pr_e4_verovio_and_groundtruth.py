@@ -188,7 +188,7 @@ def test_e4_1_and_e4_2_lake_downbeat_first_bar49_and_verovio_zero_warnings(tmp_p
     v_res = egr.verify_musicxml_with_verovio(str(res["study_xml"]))
     if not v_res["available"]:
         pytest.skip("verovio is not installed in this environment")
-    assert v_res["page_count"] > 0, f"Verovio failed to load Lake MusicXML: {v_res}"
+    assert 1 <= v_res["page_count"] <= 3, f"Lake Verovio pagination regressed (expected <=3 pages): {v_res}"
     assert v_res["verdict"] == "PASS" and len(v_res["pedal_warnings"]) == 0, f"Verovio reported pedal warnings on Lake: {v_res['pedal_warnings']}"
 
 
@@ -960,3 +960,52 @@ def test_e5_cross_hand_same_pitch_overlap_truncation_tie_break_and_eval(tmp_path
     s3.main()
     e2e_ev = egr.evaluate_cross_hand_same_pitch_overlaps(ET.parse(xml_p).getroot())
     assert e2e_ev["overlap_count"] == 0 and e2e_ev["verdict"] == "PASS", f"Stage 3 emitted cross-hand overlaps: {e2e_ev}"
+
+
+def test_e6_per_note_chord_truncation_preserves_non_colliding_tones_and_avoids_extra_rests() -> None:
+    """PR-E6: When only one note of a multi-note chord collides with the opposite hand (e.g. RH C4+E4, LH re-strikes C4),
+    split only the colliding pitch into the free second voice so E4 keeps its full duration with 0 extra visible rests."""
+    s3 = _load_script("stage3_engrave_study_score.py")
+
+    # Case 1: RH holds C4(60)+E4(64) for half note (slot 0..8), LH re-strikes C4(60) at beat 2 (slot 4)
+    bv = {
+        (1, 1): (
+            [
+                s3.ChordEvent(0, 8, [s3.BarSegment(1, 0, 8, 60, 1), s3.BarSegment(1, 0, 8, 64, 1)]),
+                s3.ChordEvent(8, 8, [s3.BarSegment(1, 8, 8, 67, 1)]),
+            ],
+            None,
+        ),
+        (1, 2): (
+            [
+                s3.ChordEvent(0, 4, [s3.BarSegment(1, 0, 4, 48, 2)]),
+                s3.ChordEvent(4, 4, [s3.BarSegment(1, 4, 4, 60, 2)]),
+                s3.ChordEvent(8, 8, [s3.BarSegment(1, 8, 8, 48, 2)]),
+            ],
+            None,
+        ),
+    }
+    nf = s3.resolve_cross_hand_same_pitch_overlaps_bars(bv, 1, 1, 16, 0)
+    s3.reconcile_cross_bar_ties(bv, 1, 1, 16, 0)
+    assert nf >= 1
+    v1_rh, v2_rh = bv[(1, 1)]
+    # E4(64) keeps full dur=8 in v1; only C4(60) is truncated to dur=4 in v2
+    assert len(v1_rh) == 2 and v1_rh[0].dur == 8 and [s.pitch for s in v1_rh[0].segs] == [64]
+    assert v2_rh is not None and len(v2_rh) == 1 and v2_rh[0].dur == 4 and [s.pitch for s in v2_rh[0].segs] == [60]
+
+    # Splitting into v2 (hide_all_rests=True) must introduce ZERO visible rests in RH
+    at_v1 = s3.build_voice_atoms(v1_rh, 16, v2_rh, 4, 4, 4)
+    at_v2 = s3.build_voice_atoms(v2_rh, 16, v1_rh, 4, 4, 4, hide_all_rests=True)
+    vis_rests = sum(1 for a in at_v1 + at_v2 if a.is_rest and a.print_object)
+    assert vis_rests == 0, f"Expected 0 visible rests in RH after per-note chord split, got {vis_rests}"
+
+    # Case 2: Busy-v2 fallback (v2 already occupied on slot 0..8) truncates safely without creating a 3rd voice
+    bv_busy = {
+        (1, 1): (
+            [s3.ChordEvent(0, 8, [s3.BarSegment(1, 0, 8, 60, 1), s3.BarSegment(1, 0, 8, 64, 1)])],
+            [s3.ChordEvent(0, 8, [s3.BarSegment(1, 0, 8, 55, 1)])],
+        ),
+        (1, 2): ([s3.ChordEvent(4, 4, [s3.BarSegment(1, 4, 4, 60, 2)])], None),
+    }
+    s3.resolve_cross_hand_same_pitch_overlaps_bars(bv_busy, 1, 1, 16, 0)
+    assert bv_busy[(1, 1)][0][0].dur == 4
