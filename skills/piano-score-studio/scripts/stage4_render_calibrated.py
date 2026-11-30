@@ -27,11 +27,21 @@ from style_analyzer import load_style_profile
 from audio_match import (
     apply_eq_fft,
     apply_peak_limiter,
+    bar_rms_correlation,
+    c50_db,
+    compute_cc64_down_ratio,
     design_match_eq,
     detect_sound_end,
     estimate_decay_rate,
+    estimate_room_rt60,
+    estimate_rt60_ending_diff,
+    find_clean_release_windows,
     integrated_lufs,
     long_term_spectrum_db,
+    search_optimal_wet_mix,
+    select_c50_onsets,
+    spectral_centroid_hz,
+    spectral_rolloff_hz,
 )
 from pedal_and_velocity import (
     align_microtiming_to_transkun,
@@ -342,22 +352,23 @@ def render_with_sfizz_or_native(
     raise RuntimeError("Neither sfizz_render nor music-learning NativeHost is available. Check setup_assets.py --check")
 
 
-def apply_natural_hall_reverb(
+def compute_natural_hall_wet(
     sig: np.ndarray,
     sr: int,
-    wet_mix: float = 0.18,
     rt60_sec: float = 2.0,
+    wet_hp_hz: float = 200.0,
+    wet_lp_hz: float = 2600.0,
 ) -> np.ndarray:
-    """Apply warm, non-metallic stereo concert-hall reverb via pure NumPy FFT convolution.
+    """Compute 100% wet stereo concert-hall reverb signal via pure NumPy FFT convolution.
 
-    Uses decorrelated stereo early reflections + frequency-damped diffuse tail (highs decay
-    faster than lows, wet bass high-passed at 120 Hz to keep low piano registers clean).
+    Uses decorrelated stereo early reflections + frequency-damped diffuse tail with
+    configurable wet high-pass (`wet_hp_hz`) and low-pass damping (`wet_lp_hz`).
     """
     sig = np.asarray(sig, dtype=np.float64)
     if sig.ndim == 1:
         sig = np.column_stack([sig, sig])
-    if wet_mix <= 0.0 or len(sig) == 0:
-        return sig
+    if len(sig) == 0:
+        return sig.copy()
 
     ir_len = int(round(max(0.5, rt60_sec * 1.15) * sr))
     t = np.arange(ir_len, dtype=np.float64) / float(sr)
@@ -378,9 +389,9 @@ def apply_natural_hall_reverb(
     env_hi = gate * np.exp(-np.maximum(0.0, t - 0.018) / tau_hi)
 
     freqs = np.fft.rfftfreq(ir_len, 1.0 / sr)
-    hp_mask = np.clip((freqs - 90.0) / 80.0, 0.0, 1.0)
-    lp_mask = 1.0 / (1.0 + (freqs / 2600.0) ** 2)
-    hi_mask = (1.0 - lp_mask) * (1.0 / (1.0 + (freqs / 7500.0) ** 2))
+    hp_mask = np.clip((freqs - wet_hp_hz * 0.75) / max(wet_hp_hz * 0.5, 1.0), 0.0, 1.0)
+    lp_mask = 1.0 / (1.0 + (freqs / max(wet_lp_hz, 200.0)) ** 2)
+    hi_mask = (1.0 - lp_mask) * (1.0 / (1.0 + (freqs / max(wet_lp_hz * 2.8, 3500.0)) ** 2))
 
     # Subtle stereo early reflections (14..62 ms)
     early_taps = (
@@ -402,6 +413,9 @@ def apply_natural_hall_reverb(
             idx = int(round(tap_t * sr))
             if idx < ir_len:
                 chan_ir[idx] += g_l if ch == 0 else g_r
+        # Re-apply wet high-pass to full IR (including early reflections) so sub-wet_hp_hz stays clean
+        ir_sp = np.fft.rfft(chan_ir)
+        chan_ir = np.fft.irfft(ir_sp * hp_mask, n=ir_len)
         norm = float(np.sqrt(np.sum(chan_ir ** 2))) + 1e-12
         ir[:, ch] = chan_ir / norm
 
@@ -414,7 +428,24 @@ def apply_natural_hall_reverb(
             n=n_fft,
         )
         wet[:, ch] = conv[:n_out]
+    return wet
 
+
+def apply_natural_hall_reverb(
+    sig: np.ndarray,
+    sr: int,
+    wet_mix: float = 0.18,
+    rt60_sec: float = 2.0,
+    wet_hp_hz: float = 200.0,
+    wet_lp_hz: float = 2600.0,
+) -> np.ndarray:
+    """Apply warm, non-metallic stereo concert-hall reverb via pure NumPy FFT convolution."""
+    sig = np.asarray(sig, dtype=np.float64)
+    if sig.ndim == 1:
+        sig = np.column_stack([sig, sig])
+    if wet_mix <= 0.0 or len(sig) == 0:
+        return sig
+    wet = compute_natural_hall_wet(sig, sr, rt60_sec=rt60_sec, wet_hp_hz=wet_hp_hz, wet_lp_hz=wet_lp_hz)
     dry_gain = float(np.sqrt(max(0.0, 1.0 - wet_mix * wet_mix)))
     return dry_gain * sig + wet_mix * wet
 
@@ -699,9 +730,9 @@ def main() -> None:
         eq_strength = 0.85
     eq_bands_hz: list[float] = []
     eq_gains_db_list: list[float] = []
+    b_o, spec_o = long_term_spectrum_db(orig_d, sr_orig)
     sig_eq = sig_2d
     if args.match_eq == "on":
-        b_o, spec_o = long_term_spectrum_db(orig_d, sr_orig)
         b_r, spec_r = long_term_spectrum_db(sig_2d, sr)
         n_common = min(len(b_o), len(b_r))
         eq_bands = b_o[:n_common]
@@ -714,38 +745,72 @@ def main() -> None:
             f"gain range [{min(eq_gains_db_list):.1f}, {max(eq_gains_db_list):+.1f}] dB"
         )
 
-    # Adaptive RT60 estimation from original ending chord decay
+    # Decoupled RT60 (clean pedal-release windows -> ending orig-vs-dry diff) & closed-loop C50 wet_mix
+    cc64_only = [c for c in controllers if int(c.get("controller", 0)) == 64]
+    cc64_down_ratio = compute_cc64_down_ratio(cc64_only, orig_sound_end, rate=rate)
+    wet_hp_hz = 200.0
+    wet_lp_hz = float(np.clip(spectral_rolloff_hz(b_o, spec_o, pct=0.95), 1500.0, 4000.0))
+
     last_note_on = max((float(n["st"]) for n in notes), default=0.0)
-    decay_orig = estimate_decay_rate(orig_d, sr_orig, last_note_on + 0.2, orig_sound_end, band=(400.0, 1500.0))
+    clean_windows = find_clean_release_windows(notes, cc64_only, min_gap=0.5, rate=rate)
+    n_release_windows = len(clean_windows)
+    rt60_win = estimate_room_rt60(orig_d, sig_eq, sr, clean_windows, band=(300.0, 2000.0), sr_orig=sr_orig)
+
     decay_rate_orig_db_s: float | None = None
     rt60_est: float | None = None
-    if decay_orig is not None:
-        decay_rate_orig_db_s = float(decay_orig[0])
-        rt60_est = 60.0 / abs(decay_rate_orig_db_s)
-        rt60_used = float(np.clip(rt60_est, 1.2, 6.0))
+    if rt60_win is not None:
+        rt60_est = float(rt60_win)
+        rt60_used = float(np.clip(rt60_est, 1.2, 3.5))
+        rt60_source = "release_windows"
+        dec_o_end = estimate_decay_rate(orig_d, sr_orig, last_note_on + 0.2, orig_sound_end, band=(400.0, 1500.0))
+        if dec_o_end is not None:
+            decay_rate_orig_db_s = float(dec_o_end[0])
     else:
-        rt60_used = 2.0
-    reverb_wet = (
-        0.06
-        if pedal_style == "dry_articulated"
-        else float(np.clip(0.18 + 0.04 * (rt60_used - 2.0), 0.12, 0.35))
-    )
-    print(f"Stage 4 Adaptive Reverb: rt60_est={rt60_est}, rt60_used={rt60_used:.2f}s, wet_mix={reverb_wet:.3f}")
+        rt60_used, rt60_source, rt60_est, decay_rate_orig_db_s = estimate_rt60_ending_diff(
+            orig_d, sig_eq, sr_orig, sr, last_note_on + 0.2, orig_sound_end, band=(400.0, 1500.0)
+        )
+
     min_reverb_samples = int(round((orig_sound_end + 1.5 + rt60_used) * sr))
     if len(sig_eq) < min_reverb_samples:
         sig_eq = np.pad(sig_eq, ((0, min_reverb_samples - len(sig_eq)), (0, 0)), mode="constant")
-    final_sig = apply_natural_hall_reverb(sig_eq, sr, wet_mix=reverb_wet, rt60_sec=rt60_used)
+    wet_sig = compute_natural_hall_wet(sig_eq, sr, rt60_sec=rt60_used, wet_hp_hz=wet_hp_hz, wet_lp_hz=wet_lp_hz)
+
+    c50_onsets = select_c50_onsets(notes, cc64_only, sig_eq, sr, n_max=30, rate=rate)
+    n_c50_onsets = len(c50_onsets)
+    c50_orig_db = c50_db(orig_d, sr_orig, c50_onsets) if c50_onsets else 0.0
+    reverb_wet, c50_dry_db, c50_render_db = search_optimal_wet_mix(
+        sig_eq,
+        wet_sig,
+        sr,
+        c50_onsets,
+        c50_orig_db,
+        cc64_down_ratio=cc64_down_ratio,
+        pedal_style=pedal_style,
+    )
+    print(
+        f"Stage 4 Decoupled Reverb: rt60={rt60_used:.2f}s ({rt60_source}, win={n_release_windows}), "
+        f"wet={reverb_wet:.2f} (C50 orig={c50_orig_db:.2f} dry={c50_dry_db:.2f} rend={c50_render_db:.2f} dB, "
+        f"n_onsets={n_c50_onsets}, cc64_down={cc64_down_ratio:.2f}, wet_lp={wet_lp_hz:.0f}Hz)"
+    )
+    dry_gain = float(np.sqrt(max(0.0, 1.0 - reverb_wet * reverb_wet)))
+    final_sig = dry_gain * sig_eq + reverb_wet * wet_sig
 
     # Stereo LUFS alignment + lookahead peak limiter (up to 2 rounds, no whole-track peak crush)
     dar = min(len(final_sig), max(1, int(round(orig_sound_end * sr))))
     limiter_max_gr_db = 0.0
+    limiter_active_pct = 0.0
+    limiter_top_events: list[dict] = []
     lufs_render = integrated_lufs(final_sig[:dar], sr)
     for _ in range(2):
         if lufs_render > -69.0:
             gain_db = target_lufs - lufs_render
             final_sig = final_sig * (10.0 ** (gain_db / 20.0))
-        final_sig, gr_db = apply_peak_limiter(final_sig, sr, ceiling_db=-1.0, attack_ms=5.0, release_ms=80.0, return_stats=True)
+        final_sig, gr_db, act_pct, top_evs = apply_peak_limiter(
+            final_sig, sr, ceiling_db=-1.0, attack_ms=5.0, release_ms=80.0, return_details=True
+        )
         limiter_max_gr_db = max(limiter_max_gr_db, float(gr_db))
+        limiter_active_pct = float(act_pct)
+        limiter_top_events = top_evs
         lufs_render = integrated_lufs(final_sig[:dar], sr)
         if abs(lufs_render - target_lufs) <= 0.3:
             break
@@ -767,6 +832,24 @@ def main() -> None:
 
     peak_dbfs = float(20.0 * np.log10(max(float(np.max(np.abs(final_sig))), 1e-12))) if len(final_sig) else -120.0
     sound_end_render = detect_sound_end(final_sig, sr, floor_db=-60.0)
+
+    # Post-mastering spectral & dynamics acceptance metrics on final deliverable
+    b_fin, spec_fin = long_term_spectrum_db(final_sig[:dar], sr)
+    n_c_fin = min(len(b_o), len(b_fin))
+    bf_fin = b_o[:n_c_fin]
+    mid_m = (bf_fin >= 200.0) & (bf_fin <= 1000.0)
+    spec_diff_fin = (spec_fin[:n_c_fin] - spec_o[:n_c_fin])
+    if np.any(mid_m):
+        spec_diff_fin = spec_diff_fin - float(np.mean(spec_diff_fin[mid_m]))
+    i4k = int(np.argmin(np.abs(bf_fin - 4000.0)))
+    i8k = int(np.argmin(np.abs(bf_fin - 8000.0)))
+    ltas_diff_4k_db = float(spec_diff_fin[i4k])
+    ltas_diff_8k_db = float(spec_diff_fin[i8k])
+    centroid_orig_hz = spectral_centroid_hz(orig_d, sr_orig)
+    centroid_render_hz = spectral_centroid_hz(final_sig[:dar], sr)
+    bar_rms_corr = bar_rms_correlation(orig_d, sr_orig, final_sig, sr, tmap, max_bar)
+    if c50_onsets:
+        c50_render_db = c50_db(final_sig, sr, c50_onsets)
 
     full_wav = out_dir / f"{args.song_name}_Full_Calibrated_Salamander.wav"
     full_mp3 = out_dir / f"{args.song_name}_Full_Calibrated_Salamander.mp3"
@@ -798,6 +881,8 @@ def main() -> None:
         "lufs_render": round(float(lufs_render), 3),
         "peak_dbfs": round(float(peak_dbfs), 3),
         "limiter_max_gr_db": round(float(limiter_max_gr_db), 3),
+        "limiter_active_pct": round(float(limiter_active_pct), 4),
+        "limiter_top_events": limiter_top_events,
         "sound_end_orig": round(float(orig_sound_end), 3),
         "sound_end_render": round(float(sound_end_render), 3),
         "pedal_release_t": round(float(pedal_release_t), 3),
@@ -807,9 +892,23 @@ def main() -> None:
         "eq_strength": round(float(eq_strength), 3),
         "rt60_est": round(float(rt60_est), 3) if rt60_est is not None else None,
         "rt60_used": round(float(rt60_used), 3),
+        "rt60_source": rt60_source,
+        "n_release_windows": int(n_release_windows),
         "reverb_wet": round(float(reverb_wet), 4),
+        "wet_hp_hz": round(float(wet_hp_hz), 1),
+        "wet_lp_hz": round(float(wet_lp_hz), 1),
+        "c50_orig_db": round(float(c50_orig_db), 3),
+        "c50_dry_db": round(float(c50_dry_db), 3),
+        "c50_render_db": round(float(c50_render_db), 3),
+        "n_c50_onsets": int(n_c50_onsets),
+        "cc64_down_ratio": round(float(cc64_down_ratio), 4),
         "decay_rate_orig_db_s": round(float(decay_rate_orig_db_s), 3) if decay_rate_orig_db_s is not None else None,
         "decay_rate_render_db_s": round(float(decay_rate_render_db_s), 3) if decay_rate_render_db_s is not None else None,
+        "ltas_diff_4k_db": round(float(ltas_diff_4k_db), 3),
+        "ltas_diff_8k_db": round(float(ltas_diff_8k_db), 3),
+        "centroid_orig_hz": round(float(centroid_orig_hz), 1),
+        "centroid_render_hz": round(float(centroid_render_hz), 1),
+        "bar_rms_corr": round(float(bar_rms_corr), 4),
     }
     report_path = out_dir / f"{args.song_name}_stage4_render_report.json"
     report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
