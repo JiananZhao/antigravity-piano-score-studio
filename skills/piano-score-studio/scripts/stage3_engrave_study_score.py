@@ -1737,7 +1737,10 @@ def resolve_cross_hand_same_pitch_overlaps_bars(
                 changed = True
                 continue
 
-            # Step B: Staggered overlaps (one hand holds pitch p across opposite hand's onset)
+            # Step B: Staggered overlaps (one hand holds pitch p across opposite hand's onset).
+            # For multi-note chords where only a subset of pitches collide, split the colliding pitch(es)
+            # into the opposite voice of the same hand when free on [ev.slot, cur_end) so non-colliding
+            # chord tones keep their full duration without adding unnecessary visible rests.
             opp_slots: dict[int, dict[int, list[int]]] = {1: {}, 2: {}}
             for h_idx, ev_lists in ((1, rh_lists), (2, lh_lists)):
                 for ev_list in ev_lists:
@@ -1745,23 +1748,70 @@ def resolve_cross_hand_same_pitch_overlaps_bars(
                         for seg in ev.segs:
                             opp_slots[h_idx].setdefault(seg.pitch, []).append(ev.slot)
 
-            for h_idx, ev_lists in ((1, rh_lists), (2, lh_lists)):
+            for h_idx in (1, 2):
                 opp = 2 if h_idx == 1 else 1
                 opp_map = opp_slots[opp]
-                for ev_list in ev_lists:
-                    for ev in ev_list:
+                hv1, hv2 = bar_voices.get((b, h_idx), ([], None))
+                hv1 = list(hv1)
+                hv2_list = list(hv2) if hv2 else []
+                hand_changed = False
+
+                for v_role in (1, 2):
+                    cur_v = hv1 if v_role == 1 else hv2_list
+                    other_v = hv2_list if v_role == 1 else hv1
+                    for idx_ev, ev in enumerate(list(cur_v)):
                         cur_end = ev.slot + ev.dur
-                        min_cut = cur_end
+                        seg_cuts: dict[int, int] = {}
                         for seg in ev.segs:
+                            c_min = cur_end
                             for t_opp in opp_map.get(seg.pitch, ()):
-                                if ev.slot < t_opp < min_cut:
-                                    min_cut = t_opp
-                        if min_cut < cur_end:
-                            ev.dur = max(1, min_cut - ev.slot)
+                                if ev.slot < t_opp < c_min:
+                                    c_min = t_opp
+                            seg_cuts[id(seg)] = c_min
+
+                        colliding = [s for s in ev.segs if seg_cuts[id(s)] < cur_end]
+                        if not colliding:
+                            continue
+                        surviving = [s for s in ev.segs if seg_cuts[id(s)] == cur_end]
+                        min_coll_cut = min(seg_cuts[id(s)] for s in colliding)
+
+                        other_free = not any(
+                            oe.slot < cur_end and (oe.slot + oe.dur) > ev.slot
+                            for oe in other_v
+                        )
+                        if surviving and other_free:
+                            coll_dur = max(1, min_coll_cut - ev.slot)
+                            for s in colliding:
+                                s.tie_start = False
+                            ev_surv = ChordEvent(ev.slot, ev.dur, surviving)
+                            ev_coll = ChordEvent(ev.slot, coll_dur, colliding)
+                            avg_surv = sum(s.pitch for s in surviving) / float(len(surviving))
+                            avg_coll = sum(s.pitch for s in colliding) / float(len(colliding))
+                            upper_ev, lower_ev = (ev_surv, ev_coll) if avg_surv >= avg_coll else (ev_coll, ev_surv)
+                            if v_role == 1:
+                                hv1[idx_ev] = upper_ev
+                                hv2_list.append(lower_ev)
+                                hv2_list.sort(key=lambda x: x.slot)
+                            else:
+                                hv2_list[idx_ev] = lower_ev
+                                hv1.append(upper_ev)
+                                hv1.sort(key=lambda x: x.slot)
+                            fixed += 1
+                            hand_changed = True
+                            changed = True
+                            break
+                        else:
+                            ev.dur = max(1, min_coll_cut - ev.slot)
                             for seg in ev.segs:
                                 seg.tie_start = False
                             fixed += 1
+                            hand_changed = True
                             changed = True
+                    if hand_changed:
+                        break
+
+                if hand_changed:
+                    bar_voices[(b, h_idx)] = (hv1, hv2_list if hv2_list else None)
 
             if not changed:
                 break
