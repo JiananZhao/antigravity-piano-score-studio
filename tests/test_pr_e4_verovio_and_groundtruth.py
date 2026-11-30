@@ -157,6 +157,11 @@ def test_e4_1_and_e4_2_lake_downbeat_first_bar49_and_verovio_zero_warnings(tmp_p
     led_eval = egr.evaluate_ledger_lines_and_octave_shifts(root)
     assert led_eval["notes_gt3_ledger_lines"] == 0 and led_eval["unclosed_octave_shifts"] == 0
 
+    ch_ov = egr.evaluate_cross_hand_same_pitch_overlaps(root)
+    assert ch_ov["overlap_count"] == 0 and ch_ov["verdict"] == "PASS", (
+        f"Lake must have 0 cross-hand same-pitch overlaps, got {ch_ov}"
+    )
+
     bar1_sl = 16 if res["stage1_report"]["calibration"].get("has_pickup") else 0
     ped_spans = s3.load_pedal_spans_slots(None, 4, bar1_sl, pedal_spans_json=res["pedal_spans_json"])
     ped_eval = egr.evaluate_xml_pedal_coverage(root, ped_spans, 16, pedal_style="legato_harmonic")
@@ -852,3 +857,106 @@ def test_e5_harder_note_by_note_benchmark_noisy_beats_register_overlap_and_indep
     naive_c4_acc = sum(1 for g in gt_notes if (1 if int(g["pitch"]) >= 60 else 2) == int(g["hand"])) / len(gt_notes)
     assert nbn["hand_accuracy"] >= 0.95, f"Harder GT hand accuracy too low under register overlap: {nbn} (naive_c4={naive_c4_acc:.4f})"
     assert nbn["hand_accuracy"] > naive_c4_acc + 0.05, f"split_hands must clearly beat naive C4 split ({naive_c4_acc:.4f}): {nbn}"
+
+
+def test_e5_cross_hand_same_pitch_overlap_truncation_tie_break_and_eval(tmp_path: Path, monkeypatch) -> None:
+    """Verify cross-hand same-pitch overlap truncation/tie-breaking in Stage 3 and detection in Eval."""
+    s3 = _load_script("stage3_engrave_study_score.py")
+    egr = _load_script("eval_gate_runner.py")
+
+    # 1. Note-level truncation + same-slot unison dedup
+    raw = [
+        s3.RawNote(start_slot=0, dur=8, pitch=63, hand=1),
+        s3.RawNote(start_slot=4, dur=4, pitch=63, hand=2),
+        s3.RawNote(start_slot=8, dur=4, pitch=60, hand=1),
+        s3.RawNote(start_slot=8, dur=4, pitch=60, hand=2),
+    ]
+    n_note = s3.resolve_cross_hand_same_pitch_overlaps_notes(raw)
+    assert n_note == 2
+    assert raw[0].dur == 4, f"Expected RH Eb4 truncated to dur=4, got {raw[0].dur}"
+    assert len([n for n in raw if n.start_slot == 8 and n.pitch == 60]) == 1
+
+    # 2. Bar-level cross-bar tie breaking + mid-bar held chord truncation (Lake Bar 16 pattern)
+    bv = {
+        (1, 1): ([s3.ChordEvent(12, 4, [s3.BarSegment(1, 12, 4, 60, 1, tie_stop=False, tie_start=True)])], None),
+        (1, 2): ([s3.ChordEvent(0, 16, [s3.BarSegment(1, 0, 16, 48, 2)])], None),
+        (2, 1): ([s3.ChordEvent(0, 8, [s3.BarSegment(2, 0, 8, 60, 1, tie_stop=True, tie_start=False)])], None),
+        (2, 2): ([s3.ChordEvent(0, 4, [s3.BarSegment(2, 0, 4, 60, 2, tie_stop=False, tie_start=False)])], None),
+        (3, 1): ([s3.ChordEvent(0, 8, [s3.BarSegment(3, 0, 8, p, 1) for p in (53, 58, 60)])], None),
+        (3, 2): ([s3.ChordEvent(4, 4, [s3.BarSegment(3, 4, 4, p, 2) for p in (53, 58, 60)])], None),
+    }
+    n_bar = s3.resolve_cross_hand_same_pitch_overlaps_bars(bv, 1, 3, 16, 0)
+    s3.reconcile_cross_bar_ties(bv, 1, 3, 16, 0)
+    assert n_bar == 2
+    assert bv[(1, 1)][0][0].segs[0].tie_start is False, "Broken incoming tie must clear preceding outgoing tie_start"
+    assert bv[(2, 1)][0] == [], "Conflicting RH tie_stop at Bar 2 beat 1 must be dropped"
+    assert bv[(3, 1)][0][0].dur == 4, f"Bar 3 RH chord must be truncated to dur=4, got {bv[(3, 1)][0][0].dur}"
+
+    # 3. Eval catches both intra-bar tied overlaps and cross-bar tied overlaps, and passes on clean XML
+    bad_xml = """<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="4.0">
+  <part-list><score-part id="P1"><part-name>Piano</part-name></score-part></part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes><divisions>4</divisions><time><beats>4</beats><beat-type>4</beat-type></time><staves>2</staves></attributes>
+      <note><pitch><step>C</step><octave>4</octave></pitch><duration>8</duration><tie type="start"/><voice>1</voice><type>half</type><staff>1</staff></note>
+      <note><pitch><step>C</step><octave>4</octave></pitch><duration>8</duration><tie type="stop"/><tie type="start"/><voice>1</voice><type>half</type><staff>1</staff></note>
+      <backup><duration>16</duration></backup>
+      <note><rest/><duration>8</duration><voice>5</voice><type>half</type><staff>2</staff></note>
+      <note><pitch><step>C</step><octave>4</octave></pitch><duration>8</duration><voice>5</voice><type>half</type><staff>2</staff></note>
+    </measure>
+    <measure number="2">
+      <note><pitch><step>C</step><octave>4</octave></pitch><duration>8</duration><tie type="stop"/><voice>1</voice><type>half</type><staff>1</staff></note>
+      <note><rest/><duration>8</duration><voice>1</voice><type>half</type><staff>1</staff></note>
+      <backup><duration>16</duration></backup>
+      <note><pitch><step>C</step><octave>4</octave></pitch><duration>8</duration><voice>5</voice><type>half</type><staff>2</staff></note>
+      <note><rest/><duration>8</duration><voice>5</voice><type>half</type><staff>2</staff></note>
+    </measure>
+  </part>
+</score-partwise>"""
+    bad_ev = egr.evaluate_cross_hand_same_pitch_overlaps(ET.fromstring(bad_xml))
+    assert bad_ev["verdict"] == "FAIL" and bad_ev["overlap_count"] == 2 and bad_ev["affected_bars"] == [1, 2], bad_ev
+
+    clean_xml = """<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="4.0">
+  <part-list><score-part id="P1"><part-name>Piano</part-name></score-part></part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes><divisions>4</divisions><time><beats>4</beats><beat-type>4</beat-type></time><staves>2</staves></attributes>
+      <note><pitch><step>C</step><octave>4</octave></pitch><duration>8</duration><voice>1</voice><type>half</type><staff>1</staff></note>
+      <note><rest/><duration>8</duration><voice>1</voice><type>half</type><staff>1</staff></note>
+      <backup><duration>16</duration></backup>
+      <note><rest/><duration>8</duration><voice>5</voice><type>half</type><staff>2</staff></note>
+      <note><pitch><step>C</step><octave>4</octave></pitch><duration>8</duration><voice>5</voice><type>half</type><staff>2</staff></note>
+    </measure>
+  </part>
+</score-partwise>"""
+    clean_ev = egr.evaluate_cross_hand_same_pitch_overlaps(ET.fromstring(clean_xml))
+    assert clean_ev["verdict"] == "PASS" and clean_ev["overlap_count"] == 0, clean_ev
+
+    # 4. End-to-end Stage 3 engraving with overlapping middle-register sustain & pedal bridging produces 0 overlaps
+    tuples = [
+        (0, 8, 63, 76), (0, 8, 70, 78), (0, 16, 46, 74),
+        (4, 4, 63, 70), (8, 8, 63, 76), (8, 8, 67, 76),
+        (12, 8, 60, 74),
+        (16, 8, 53, 72), (16, 8, 58, 72), (16, 8, 60, 74), (16, 8, 72, 78),
+        (20, 4, 53, 70), (20, 4, 58, 70), (20, 4, 60, 70),
+        (24, 8, 46, 74), (24, 8, 65, 76),
+    ]
+    cc64 = [(0, 127), (15, 0), (16, 127), (31, 0)]
+    mid_p = tmp_path / "cross_hand_overlap.mid"
+    wav_p = tmp_path / "cross_hand_overlap.wav"
+    xml_p = tmp_path / "cross_hand_overlap.musicxml"
+    _write_score_midi(mid_p, tuples, bpm=64.0, cc64_events=cc64)
+    sf.write(str(wav_p), np.zeros((4000 * 10, 2), dtype=np.float32), 4000, subtype="PCM_16")
+
+    monkeypatch.setattr(sys, "argv", [
+        "stage3_engrave_study_score.py",
+        "--midi", str(mid_p), "--audio", str(wav_p),
+        "--title", "Cross Hand Overlap Test", "--bpm", "64", "--beats-per-bar", "4", "--beat-type", "4",
+        "--grid", "4", "--first-downbeat", "0.0", "--key-fifths", "-2",
+        "--style-profile", "pop_ballad", "--out-xml", str(xml_p),
+    ])
+    s3.main()
+    e2e_ev = egr.evaluate_cross_hand_same_pitch_overlaps(ET.parse(xml_p).getroot())
+    assert e2e_ev["overlap_count"] == 0 and e2e_ev["verdict"] == "PASS", f"Stage 3 emitted cross-hand overlaps: {e2e_ev}"
