@@ -428,6 +428,139 @@ def split_hands(
                 x.arpeggiate = True
 
 
+
+def enforce_max_single_hand_chord_span(
+    bar_voices: dict[tuple[int, int], tuple[list[ChordEvent], list[ChordEvent] | None]],
+    start_bar: int,
+    max_bar: int,
+    impossible_span: int = 16,
+    max_hand_span: int = 12,
+) -> int:
+    """PR-E8 final pre-MusicXML playability guard: eliminate any single-voice chord spanning > impossible_span.
+
+    Handles both 3-register simultaneous clusters (e.g. Lake Bar 14 {F2, F4, Eb7} where no static
+    two-hand partition fits <=16st) and any >16st chords formed after split_hands (sustain/merging):
+      1) First try moving the outlier group to the opposite hand if it fits <= impossible_span with no overlap.
+      2) Otherwise, if dur >= 2 and tie boundaries allow, roll the bass and upper groups into two
+         consecutive sub-events preserving total duration.
+      3) Fallback (dur == 1 or tied): move the outlier group into the secondary voice (v2) of the same hand.
+    """
+    fixed = 0
+
+    def _split_at_widest_gap(segs: list[BarSegment]) -> tuple[list[BarSegment], list[BarSegment]]:
+        ordered = sorted(segs, key=lambda s: s.pitch)
+        best_i = 1
+        best_gap = -1
+        for i in range(1, len(ordered)):
+            gap = ordered[i].pitch - ordered[i - 1].pitch
+            if gap > best_gap:
+                best_gap = gap
+                best_i = i
+        return ordered[:best_i], ordered[best_i:]
+
+    def _clear_arp_if_ok(segs: list[BarSegment]) -> None:
+        if len(segs) < 2 or (max(s.pitch for s in segs) - min(s.pitch for s in segs)) <= max_hand_span:
+            for s in segs:
+                s.arpeggiate = False
+
+    for b in range(start_bar, max_bar + 1):
+        for st in (2, 1):
+            v1, v2 = bar_voices.get((b, st), ([], None))
+            opp_st = 1 if st == 2 else 2
+            opp_v1, opp_v2 = bar_voices.get((b, opp_st), ([], None))
+
+            def _process_voice(evs: list[ChordEvent], is_v1: bool) -> list[ChordEvent]:
+                nonlocal fixed, v2, opp_v1
+                out: list[ChordEvent] = []
+                queue = list(evs)
+                while queue:
+                    ev = queue.pop(0)
+                    if len(ev.segs) < 2:
+                        out.append(ev)
+                        continue
+                    pitches = [s.pitch for s in ev.segs]
+                    if (max(pitches) - min(pitches)) <= impossible_span:
+                        out.append(ev)
+                        continue
+
+                    low_segs, high_segs = _split_at_widest_gap(ev.segs)
+                    move_segs = high_segs if st == 2 else low_segs
+                    keep_segs = low_segs if st == 2 else high_segs
+
+                    # 1) Try moving outlier group to opposite staff's v1 if matching slot & <= impossible_span
+                    moved_opp = False
+                    opp_match = next((oe for oe in opp_v1 if oe.slot == ev.slot and oe.dur == ev.dur), None)
+                    if opp_match is not None:
+                        opp_p = {s.pitch for s in opp_match.segs}
+                        mv_p = {s.pitch for s in move_segs}
+                        comb_p = opp_p | mv_p
+                        if not (opp_p & mv_p) and (max(comb_p) - min(comb_p)) <= impossible_span:
+                            for s in move_segs:
+                                s.hand = opp_st
+                            opp_match.segs.extend(move_segs)
+                            opp_match.segs.sort(key=lambda s: s.pitch)
+                            _clear_arp_if_ok(keep_segs)
+                            _clear_arp_if_ok(opp_match.segs)
+                            fixed += 1
+                            moved_opp = True
+                            queue.insert(0, ChordEvent(slot=ev.slot, dur=ev.dur, segs=keep_segs))
+                    if moved_opp:
+                        continue
+
+                    # 2) Roll into two consecutive sub-events if dur >= 2 and ties remain valid
+                    if ev.dur >= 2:
+                        step = max(1, ev.dur // 2)
+                        rem = ev.dur - step
+                        low_has_tstart = any(s.tie_start for s in low_segs)
+                        high_has_tstop = any(s.tie_stop for s in high_segs)
+                        low_has_tstop = any(s.tie_stop for s in low_segs)
+                        high_has_tstart = any(s.tie_start for s in high_segs)
+                        if not high_has_tstop and not low_has_tstart:
+                            _clear_arp_if_ok(low_segs)
+                            _clear_arp_if_ok(high_segs)
+                            ev1 = ChordEvent(slot=ev.slot, dur=step, segs=low_segs)
+                            ev2 = ChordEvent(slot=ev.slot + step, dur=rem, segs=high_segs)
+                            fixed += 1
+                            queue.insert(0, ev2)
+                            queue.insert(0, ev1)
+                            continue
+                        if not low_has_tstop and not high_has_tstart:
+                            _clear_arp_if_ok(low_segs)
+                            _clear_arp_if_ok(high_segs)
+                            ev1 = ChordEvent(slot=ev.slot, dur=step, segs=high_segs)
+                            ev2 = ChordEvent(slot=ev.slot + step, dur=rem, segs=low_segs)
+                            fixed += 1
+                            queue.insert(0, ev2)
+                            queue.insert(0, ev1)
+                            continue
+
+                    # 3) Fallback (dur == 1 or tied): split smaller/outlier group into v2 if free at ev.slot
+                    if is_v1:
+                        v2_busy = any(
+                            o.slot < ev.slot + ev.dur and (o.slot + o.dur) > ev.slot
+                            for o in (v2 or [])
+                        )
+                        if not v2_busy:
+                            if v2 is None:
+                                v2 = []
+                            _clear_arp_if_ok(keep_segs)
+                            _clear_arp_if_ok(move_segs)
+                            v2.append(ChordEvent(slot=ev.slot, dur=ev.dur, segs=move_segs))
+                            v2.sort(key=lambda x: x.slot)
+                            fixed += 1
+                            queue.insert(0, ChordEvent(slot=ev.slot, dur=ev.dur, segs=keep_segs))
+                            continue
+
+                    out.append(ev)
+                return out
+
+            new_v1 = _process_voice(v1, is_v1=True)
+            new_v2 = _process_voice(v2, is_v1=False) if v2 is not None else None
+            bar_voices[(b, st)] = (new_v1, new_v2)
+            bar_voices[(b, opp_st)] = (opp_v1, opp_v2)
+
+    return fixed
+
 def plan_staff_clefs(
     bar_voices: dict[tuple[int, int], tuple[list[ChordEvent], list[ChordEvent] | None]],
     staff: int,
@@ -2312,6 +2445,11 @@ def main() -> None:
     n_ch_bars = resolve_cross_hand_same_pitch_overlaps_bars(bar_voices, start_bar, max_bar, bar_slots, pickup_start)
     if n_ch_notes or n_ch_bars:
         print(f"Stage 3 cross-hand playability: resolved {n_ch_notes} note-level and {n_ch_bars} bar-level same-pitch overlaps")
+    n_span_fixed = enforce_max_single_hand_chord_span(
+        bar_voices, start_bar, max_bar, impossible_span=max(16, int(eng_cfg.get("max_hand_span", 12)) + 4), max_hand_span=int(eng_cfg.get("max_hand_span", 12))
+    )
+    if n_span_fixed:
+        print(f"Stage 3 chord-span playability: resolved {n_span_fixed} impossible >16st single-hand chord(s)")
     reconcile_cross_bar_ties(bar_voices, start_bar, max_bar, bar_slots, pickup_start)
     min_hold_beats = max(
         float(2 * args.beats_per_bar),
