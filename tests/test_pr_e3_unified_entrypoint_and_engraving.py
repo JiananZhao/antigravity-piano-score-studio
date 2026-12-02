@@ -353,7 +353,8 @@ def test_e3_lake_real_midi_bar43_bar53_54_and_pedal_anchors(tmp_path: Path) -> N
         1 for n in root.findall(".//part/measure/note")
         if n.find("rest") is None and n.findtext("voice") in ("5", "6") and n.findtext("staff") == "1"
     )
-    assert lh_s1_total <= 20, f"Expected low LH cross-staff count with collision-aware DP, got {lh_s1_total}"
+    # PR-E8 barline-only clefs eliminate mid-bar clef switches in Bars 4/43 via clean cross-staff notes
+    assert lh_s1_total <= 25, f"Expected low LH cross-staff count with collision-aware DP, got {lh_s1_total}"
 
     # Zero excess ledger lines & zero unclosed octave shifts
     led_eval = egr.evaluate_ledger_lines_and_octave_shifts(root)
