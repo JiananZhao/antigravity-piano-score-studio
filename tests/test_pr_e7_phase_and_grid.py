@@ -243,22 +243,32 @@ def test_e7_realign_bar_map_odd_parity_shifts_synthetic_without_repaired_flag():
 
 
 def test_e7_clean_16th_tie_stubs_removes_jitter_but_protects_real_melodic_16ths():
-    """Protection test: clean_16th_tie_stubs trims 1-slot quantization jitter on sustained notes,
+    """Protection test using REAL int(round(q * 4)) quantized tuples:
+    clean_16th_tie_stubs trims genuine post-rounding `[0.50, 0.85]` jitter stubs on sustained notes,
     while preserving 100% of genuine melodic 16th-note runs and deliberate 16th syncopations.
     """
+    def _mk(q_on_sl: float, q_off_sl: float, pitch: int, vel: int) -> tuple[int, int, int, int, float, float]:
+        s_on = int(round(q_on_sl))
+        s_off = max(s_on + 1, int(round(q_off_sl)))
+        return (s_on, s_off - s_on, pitch, vel, q_on_sl, q_off_sl)
+
     raw_q = [
         # 1. Genuine 4-note melodic 16th-note run at slots 0, 1, 2, 3 (D5-Eb5-Bb5-F5) -> MUST STAY UNTOUCHED
-        (0, 1, 74, 80, 0.02, 1.00),
-        (1, 1, 75, 80, 1.01, 2.00),
-        (2, 1, 82, 82, 2.00, 3.00),
-        (3, 1, 77, 84, 3.01, 4.00),
-        # 2. Intentional 16th-note syncopation at slot 11 (q_on_sl=11.02, dist to beat 12 is 0.98 > 0.40) -> MUST STAY
-        (11, 5, 72, 85, 11.02, 16.00),
-        # 3. Release-jitter tail stub: sustained chord at slot 16 lasting 5 slots (overshoot 0.22 past slot 20) -> TRIM TO 4
-        (16, 5, 60, 75, 16.01, 20.22),
-        # 4. Attack-jitter leading stub: sustained chord at slot 23 (q_on_sl=23.75, 0.25 before beat 24, no short run) -> SNAP TO 24
-        (23, 5, 64, 75, 23.75, 28.05),
+        _mk(0.02, 1.00, 74, 80),
+        _mk(1.01, 2.00, 75, 80),
+        _mk(2.00, 3.00, 82, 82),
+        _mk(3.01, 4.00, 77, 84),
+        # 2. Intentional 16th-note syncopation at slot 11 (q_on_sl=11.02, dist to beat 12 is 0.98 > 0.85) -> MUST STAY
+        _mk(11.02, 16.00, 72, 85),
+        # 3. Release-jitter tail stub: q_off_sl=20.62 rounds to 21 (dur=5, overshoot=0.62 in [0.50, 0.85]) -> TRIM TO 4
+        _mk(16.01, 20.62, 60, 75),
+        # 4. Attack-jitter leading stub: q_on_sl=23.38 rounds to 23 (dist to beat 24 = 0.62 in [0.50, 0.85]) -> SNAP TO 24
+        _mk(23.38, 28.05, 64, 75),
     ]
+    # Verify preconditions from real rounding
+    assert raw_q[5][0] == 16 and raw_q[5][1] == 5
+    assert raw_q[6][0] == 23 and raw_q[6][1] == 5
+
     cleaned = clean_16th_tie_stubs(raw_q, grid=4)
 
     # Genuine melodic 16th run: 100% preserved
@@ -287,3 +297,14 @@ def test_e7_eval_chord_beaming_and_s0_audio_integrity_warn():
     root = ET.fromstring(xml_str)
     assert egr.count_spurious_16_32_notes(root, selected_grid=4) == 2
     assert egr.count_spurious_16_32_notes(root, selected_grid=2) == 5
+
+
+def test_e7_s0_audio_integrity_three_tiers():
+    """s0_audio_integrity returns PASS on clean audio, WARN on moderate input clips/jumps/dropouts,
+    and FAIL on severe audio corruption.
+    """
+    assert egr.evaluate_s0_audio_integrity(0, 0, 0) == "PASS"
+    assert egr.evaluate_s0_audio_integrity(3, 678, 7) == "WARN"
+    assert egr.evaluate_s0_audio_integrity(600, 0, 0) == "FAIL"
+    assert egr.evaluate_s0_audio_integrity(0, 0, 50) == "FAIL"
+    assert egr.evaluate_s0_audio_integrity(0, 6000, 0) == "FAIL"
