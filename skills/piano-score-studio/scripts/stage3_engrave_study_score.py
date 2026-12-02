@@ -1812,6 +1812,46 @@ def simplify_bar_hand(
 
 
 
+def snap_sustained_16th_tie_stubs(
+    notes: list[RawNote],
+    divisions: int,
+    beat_slots: int,
+) -> int:
+    """PR-E8: Clean 1-slot (16th) tie-stub jitter created on sustained notes after pedal extension.
+
+    Only touches sustained notes (`dur >= beat_slots + 1`, leaving all real short melodic 16th
+    notes/groups untouched):
+      1) Leading 1-slot stub (`start_slot % beat_slots == beat_slots - 1`): snap start +1 onto the beat.
+      2) Trailing 1-slot stub (`start_slot % 2 == 0` and `(start_slot + dur) % 2 == 1`): extend +1
+         onto the clean 8th/beat boundary when free (never shrinking sustain), or trim -1 if overhanging
+         by 1 slot past a beat boundary.
+    """
+    if divisions < 4 or beat_slots < 4 or not notes:
+        return 0
+    occupied: set[tuple[int, int]] = {(n.start_slot, n.pitch) for n in notes}
+    cleaned = 0
+    for n in notes:
+        if n.dur < beat_slots + 1:
+            continue
+        if (n.start_slot % beat_slots) == (beat_slots - 1):
+            nxt_st = n.start_slot + 1
+            if (nxt_st, n.pitch) not in occupied:
+                occupied.discard((n.start_slot, n.pitch))
+                n.start_slot = nxt_st
+                n.dur -= 1
+                occupied.add((n.start_slot, n.pitch))
+                cleaned += 1
+        if n.dur >= beat_slots + 1 and (n.start_slot % 2) == 0 and ((n.start_slot + n.dur) % 2) == 1:
+            end_sl = n.start_slot + n.dur
+            if (end_sl, n.pitch) not in occupied:
+                n.dur += 1
+                cleaned += 1
+            elif (end_sl % beat_slots) == 1:
+                n.dur -= 1
+                cleaned += 1
+    return cleaned
+
+
 def resolve_cross_hand_same_pitch_overlaps_notes(notes: list[RawNote]) -> int:
     """Prevent physically unplayable cross-hand same-pitch key overlaps on RawNotes.
 
@@ -2229,7 +2269,7 @@ def find_musescore(explicit: str | None) -> str | None:
     plugin_root = Path(__file__).resolve().parents[3]
     cfg_path = plugin_root / "config.json"
     if cfg_path.is_file():
-        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
         cfg_ms = cfg.get("musescore_exe")
         if cfg_ms and Path(cfg_ms).is_file():
             return str(Path(cfg_ms))
@@ -2333,6 +2373,7 @@ def main() -> None:
     )
     if n_ext:
         print(f"Stage 3 sustain notation: extended {n_ext} bass/inner notes (cap={max_pedal_sustain_beats:.1f} beats, spans={len(pedal_spans_slots)})")
+    snap_sustained_16th_tie_stubs(notes, divisions=divisions, beat_slots=beat_slots)
     n_ch_notes = resolve_cross_hand_same_pitch_overlaps_notes(notes)
     bars_map, max_bar = slice_into_bars(notes, pickup_start, bar_slots)
 
