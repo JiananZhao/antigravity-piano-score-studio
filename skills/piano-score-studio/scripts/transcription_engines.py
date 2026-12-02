@@ -174,19 +174,23 @@ def extract_pedal_spans_from_cc64(
 def clean_16th_tie_stubs(
     raw_quantized: list[tuple[int, int, int, int, float, float]],
     grid: int = 4,
-    jitter_tol_slots: float = 0.40,
+    jitter_tol_slots: float = 0.85,
 ) -> list[tuple[int, int, int, int]]:
     """Remove 1-slot (16th-note) quantization jitter stubs on sustained notes without altering melodic 16th runs.
 
+    Because `round(q * 4)` only snaps a note to `slot % 4 == 1` (tail) or `slot % 4 == 3` (lead)
+    when its unquantized distance from the beat boundary is >= 0.50 slots, `jitter_tol_slots`
+    (default 0.85) targets the `[0.50, 0.85]` post-rounding jitter band while leaving intentional
+    16th syncopations (distance ~ 1.00 slots) and short melodic 16th runs (`dur <= 2`) untouched.
+
     Only acts when `grid == 4`:
-      1. Release-jitter tail stub: sustained note (`dur >= 5`) ending 1 slot past a beat
-         (`(s_on + dur) % 4 == 1`) whose unquantized release was within `jitter_tol_slots`
-         past that beat boundary -> trim 1 slot back to the beat.
-      2. Attack-jitter leading stub: sustained note (`dur >= 4`) starting 1 slot before a beat
+      1. Attack-jitter leading stub: sustained note (`dur >= 4`) starting 1 slot before a beat
          (`s_on % 4 == 3`) whose unquantized onset was within `jitter_tol_slots` of the beat
          AND no short melodic note (`dur <= 2`) starts at `s_on - 1` or `s_on - 2` -> snap onset
          forward 1 slot to the beat.
-    Genuine melodic 16th-note runs (`dur <= 2`) and intentional 16th syncopations are never modified.
+      2. Release-jitter tail stub: sustained note (`dur >= 5`) ending 1 slot past a beat
+         (`(s_on + dur) % 4 == 1`) whose unquantized release was within `jitter_tol_slots`
+         past that beat boundary -> trim 1 slot back to the beat.
     """
     if grid != 4 or not raw_quantized:
         return [(s_on, dur, pitch, vel) for s_on, dur, pitch, vel, _, _ in raw_quantized]
