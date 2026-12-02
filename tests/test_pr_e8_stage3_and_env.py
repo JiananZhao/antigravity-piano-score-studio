@@ -198,6 +198,9 @@ def test_e8_graceful_fallback_without_musescore_or_cuda(tmp_path: Path, monkeypa
     assert ps.resolve_pdf_skip(False, None) is True
     assert ps.resolve_pdf_skip(True, None) is True
     assert ps.resolve_pdf_skip(False, None, config_path=str(custom_cfg)) is False
+    bom_cfg = tmp_path / "bom_config.json"
+    bom_cfg.write_bytes(b"\xef\xbb\xbf" + custom_cfg.read_bytes())
+    assert ps.resolve_pdf_skip(False, None, config_path=str(bom_cfg)) is False
 
     class _FakeTorch:
         class cuda:
@@ -333,3 +336,5 @@ def test_e8_lake_bar14_no_impossible_span_and_zero_problematic_clefs(tmp_path: P
     assert clef_eval["problematic_clef_changes"] == 0, f"Unexpected problematic clef switches: {clef_eval}"
     assert clef_eval["total_clef_changes"] >= 2
     assert egr.evaluate_max_voices_per_hand(root) <= 2
+    spurious_16 = egr.count_spurious_16_32_notes(root, 4)
+    assert spurious_16 <= 5, f"Lake unbeamed 16th/32nd count exceeded pop_ballad warn cap (5): {spurious_16}"
