@@ -63,13 +63,24 @@ def resolve_inference_device(requested: str) -> str:
     return req
 
 
-def resolve_pdf_skip(skip_pdf: bool, musescore: str | None = None) -> bool:
+def resolve_pdf_skip(skip_pdf: bool, musescore: str | None = None, config_path: str | None = None) -> bool:
     """Automatically enable --skip-pdf with a warning when MuseScore 4 is not installed."""
     if skip_pdf:
         return True
+    eff_ms = musescore
+    if not eff_ms and config_path:
+        try:
+            cp = Path(config_path)
+            if cp.is_file():
+                cfg = json.loads(cp.read_text(encoding="utf-8"))
+                cfg_ms = cfg.get("musescore_exe") or cfg.get("musescore_path") or cfg.get("musescore")
+                if cfg_ms and Path(cfg_ms).is_file():
+                    eff_ms = str(Path(cfg_ms))
+        except Exception:
+            pass
     try:
         from stage3_engrave_study_score import find_musescore
-        if find_musescore(musescore) is None:
+        if find_musescore(eff_ms) is None:
             print("[WARN] MuseScore 4 not found; automatically enabling --skip-pdf (MusicXML only).")
             return True
     except Exception:
@@ -722,7 +733,17 @@ def main() -> None:
     args = ap.parse_args()
 
     args.device = resolve_inference_device(args.device)
-    args.skip_pdf = resolve_pdf_skip(bool(args.skip_pdf), args.musescore)
+    if not args.musescore and args.config:
+        try:
+            cp = Path(args.config)
+            if cp.is_file():
+                cfg = json.loads(cp.read_text(encoding="utf-8"))
+                cfg_ms = cfg.get("musescore_exe") or cfg.get("musescore_path") or cfg.get("musescore")
+                if cfg_ms and Path(cfg_ms).is_file():
+                    args.musescore = str(Path(cfg_ms))
+        except Exception:
+            pass
+    args.skip_pdf = resolve_pdf_skip(bool(args.skip_pdf), args.musescore, config_path=args.config)
 
     first_in = Path(args.inputs[0])
     default_stem = first_in.stem if first_in.is_file() else first_in.name
