@@ -951,6 +951,37 @@ def evaluate_sustain_ratio(
     }
 
 
+def evaluate_max_voices_per_hand(root: ET.Element) -> int:
+    """Count maximum simultaneous voices per hand across all measures.
+
+    When grand-staff hand voice numbering is present (RH voices 1-4, LH voices 5-8),
+    voices are grouped by hand rather than `<staff>` so cross-staff notes (e.g. LH voice 5
+    rendered on Staff 1) do not trigger false 3-voice failures, while a genuine 3rd voice on
+    either hand (e.g. RH voices 1/2/3 or LH voices 5/6/7) still fails strictly.
+    """
+    measures = root.findall(".//part/measure")
+    if not measures:
+        return 1
+    has_lh_voices = any(
+        (v.text or "").strip().isdigit() and int((v.text or "").strip()) >= 5
+        for v in root.findall(".//part/measure/note/voice")
+    )
+    max_v = 1
+    for m in measures:
+        vh1, vh2 = set(), set()
+        for el in m.findall("note"):
+            v_str = (el.findtext("voice") or "1").strip()
+            st_str = (el.findtext("staff") or "1").strip()
+            if has_lh_voices:
+                v_int = int(v_str) if v_str.isdigit() else 1
+                hand = 2 if v_int >= 5 else 1
+            else:
+                hand = 2 if st_str == "2" else 1
+            (vh1 if hand == 1 else vh2).add(v_str)
+        max_v = max(max_v, len(vh1), len(vh2))
+    return max_v
+
+
 def count_spurious_16_32_notes(root: ET.Element, selected_grid: int) -> int:
     """Count spurious 16th/32nd notes in MusicXML.
 
@@ -1549,7 +1580,7 @@ def main() -> None:
     total_syms = max(1, sum(types.values()))
     spurious_pct = 100.0 * spurious_16_32 / total_syms
 
-    max_voices_per_hand = 1
+    max_voices_per_hand = evaluate_max_voices_per_hand(root)
     dur_errors = 0
     pickup_aligned = True
     pickup_exceeds_half_bar_xml = False
@@ -1604,7 +1635,7 @@ def main() -> None:
         for (st_k, v_k, on_k), grp in chords.items():
             all_chords[(m_num, st_k, v_k, on_k)] = grp
 
-        max_voices_per_hand = max(max_voices_per_hand, len(vh1), len(vh2))
+        # max_voices_per_hand is computed by hand via evaluate_max_voices_per_hand(root)
         if is_pickup:
             uniq = set(vdur.values())
             max_pickup_units = max(1, full_bar_units // 2)
