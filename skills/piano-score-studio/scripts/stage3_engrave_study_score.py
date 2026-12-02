@@ -516,6 +516,11 @@ def plan_staff_clefs(
         for p in pitches:
             _, abs_l = count_ledger_lines(p, pc_table, clef_sign=clef_sign)
             cost += float(abs_l) + 4.5 * float(max(0, abs_l - 2) ** 2)
+            # In barline_only mode, never switch an entire bar to alt_clef if doing so pushes
+            # opposite-register notes past 3 ledger lines (e.g. D2 in G clef = 7 ledgers);
+            # staying in def_clef lets cross-staff DP place the excursion cleanly on the other staff.
+            if barline_only and clef_sign == alt_clef and abs_l > 3:
+                cost += 200.0 * float(abs_l - 2)
         if clef_sign != def_clef:
             cost += 0.25
         return cost
@@ -566,15 +571,21 @@ def plan_staff_clefs(
                     else (windows[j - 1][0] + 1) * beats_per_bar_f
                 )
                 # In barline_only mode, enforce >= min_hold_beats strictly unless default clef
-                # would cause extreme (> 4) ledger lines.
+                # would cause extreme (> 4) ledger lines AND alt_clef keeps all notes <= 3 ledgers.
                 excess_thr = 4 if barline_only else 3
-                def_has_excess = any(
+                alt_clean = all(
+                    count_ledger_lines(p, pc_table, alt_clef)[1] <= 3
+                    for k in range(i, j)
+                    for p in windows[k][2]
+                )
+                def_has_excess = alt_clean and any(
                     count_ledger_lines(p, pc_table, def_clef)[1] > excess_thr
                     and count_ledger_lines(p, pc_table, alt_clef)[1] <= 2
                     for k in range(i, j)
                     for p in windows[k][2]
                 )
-                if (t1 - t0) < min_hold_beats and j < len(seq) and not def_has_excess:
+                allow_revert = (j < len(seq)) or barline_only
+                if (t1 - t0) < min_hold_beats and allow_revert and not def_has_excess:
                     for k in range(i, j):
                         seq[k] = def_clef
                 i = j
