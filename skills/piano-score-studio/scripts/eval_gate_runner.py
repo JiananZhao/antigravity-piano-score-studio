@@ -951,6 +951,59 @@ def evaluate_sustain_ratio(
     }
 
 
+
+def evaluate_problematic_clef_changes(root: ET.Element, min_hold_bars: int = 2) -> dict:
+    """PR-E8: Count only problematic clef changes:
+    1) Mid-bar clef changes (appearing after at least one <note> inside a measure), and
+    2) Short-lived barline clef switches held for fewer than `min_hold_bars` measures.
+    Valid barline clef switches held >= `min_hold_bars` (e.g. LH treble clef for Bars 5-8) count as 0.
+    """
+    measures = root.findall(".//part/measure")
+    mid_bar_changes = 0
+    short_flickers = 0
+    total_changes = 0
+    active_clef: dict[str, str] = {}
+    clef_start_idx: dict[str, int] = {}
+    clef_is_initial: dict[str, bool] = {}
+
+    for m_idx, m in enumerate(measures):
+        seen_note = False
+        for el in list(m):
+            if el.tag == "note":
+                seen_note = True
+            elif el.tag == "attributes":
+                for cl in el.findall("clef"):
+                    st = (cl.attrib.get("number") or "1").strip()
+                    sign = (cl.findtext("sign") or "").strip()
+                    if not sign:
+                        continue
+                    if st not in active_clef:
+                        active_clef[st] = sign
+                        clef_start_idx[st] = m_idx
+                        clef_is_initial[st] = True
+                        continue
+                    if sign == active_clef[st]:
+                        continue
+                    total_changes += 1
+                    if seen_note:
+                        mid_bar_changes += 1
+                    else:
+                        if not clef_is_initial.get(st, True):
+                            held_bars = m_idx - clef_start_idx.get(st, m_idx)
+                            if held_bars < int(min_hold_bars):
+                                short_flickers += 1
+                    active_clef[st] = sign
+                    clef_start_idx[st] = m_idx
+                    clef_is_initial[st] = False
+
+    problematic = mid_bar_changes + short_flickers
+    return {
+        "problematic_clef_changes": problematic,
+        "mid_bar_clef_changes": mid_bar_changes,
+        "short_clef_flickers": short_flickers,
+        "total_clef_changes": total_changes,
+    }
+
 def evaluate_max_voices_per_hand(root: ET.Element) -> int:
     """Count maximum simultaneous voices per hand across all measures.
 
@@ -1571,8 +1624,8 @@ def main() -> None:
     beat_type = int(root.findtext(".//attributes/time/beat-type", "4"))
     full_bar_units = (args.beats_per_bar * divisions * 4) // beat_type
     beat_units = max(1, (divisions * 4) // beat_type)
-    clefs = root.findall(".//clef")
-    mid_clef_changes = max(0, len(clefs) - 2)
+    clef_eval = evaluate_problematic_clef_changes(root, min_hold_bars=2)
+    mid_clef_changes = int(clef_eval["problematic_clef_changes"])
     visible_rests = sum(1 for n in root.findall(".//note") if n.find("rest") is not None and n.attrib.get("print-object") != "no")
     types = Counter(el.text for el in root.findall(".//note/type"))
     selected_grid = int((stage1_cal.get("calibration") or {}).get("grid", 2))
@@ -1824,7 +1877,7 @@ def main() -> None:
         "s1_grid_cleanliness": ("PASS" if spurious_pct < s1_sp16_pass else ("WARN" if spurious_pct <= s1_sp16_warn else "FAIL"), {"spurious_16_32_pct": round(spurious_pct, 2)}),
         "s2_clash_ghost_audit": ("PASS" if pitch_audit["confirmed_ghost_count"] == 0 else "FAIL", {"confirmed_ghosts": pitch_audit["confirmed_ghost_count"]}),
         "s2_out_of_scale_verify": ("PASS" if pitch_audit["out_of_scale_checked_pct"] == 100.0 else "FAIL", {"oos_count": pitch_audit["out_of_scale_count"], "weak_oos": pitch_audit["weak_out_of_scale_count"]}),
-        "s3_r1_clefs_voices": ("PASS" if (mid_clef_changes <= s3_clef_pass and max_voices_per_hand <= 2) else ("WARN" if mid_clef_changes <= max(4, s3_clef_pass + 2) and max_voices_per_hand <= 2 else "FAIL"), {"mid_clef_changes": mid_clef_changes, "max_voices_per_hand": max_voices_per_hand}),
+        "s3_r1_clefs_voices": ("PASS" if (mid_clef_changes <= s3_clef_pass and max_voices_per_hand <= 2) else ("WARN" if mid_clef_changes <= max(4, s3_clef_pass + 2) and max_voices_per_hand <= 2 else "FAIL"), {"mid_clef_changes": mid_clef_changes, "mid_bar_clef_changes": clef_eval["mid_bar_clef_changes"], "short_clef_flickers": clef_eval["short_clef_flickers"], "total_clef_changes": clef_eval["total_clef_changes"], "max_voices_per_hand": max_voices_per_hand}),
         "s3_r1_rests_durations": (
             s3_rests_status,
             {
