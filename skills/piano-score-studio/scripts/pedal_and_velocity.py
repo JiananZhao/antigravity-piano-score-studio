@@ -427,7 +427,7 @@ def calibrate_chord_voicing_from_audio(
 
 
 def load_confirmed_ghosts_from_audit(pitch_audit_path: Path | None) -> list[tuple[float, int]]:
-    """Return `(t_on, midi_pitch)` pairs marked `CONFIRMED_GHOST` in Stage 2 pitch_audit.json."""
+    """Return `(t_on, midi_pitch)` pairs marked confirmed ghost in Stage 2 pitch_audit.json."""
     if pitch_audit_path is None or not pitch_audit_path.is_file():
         return []
     import json
@@ -439,6 +439,12 @@ def load_confirmed_ghosts_from_audit(pitch_audit_path: Path | None) -> list[tupl
     ghosts: list[tuple[float, int]] = []
     for item in data.get("minor2nd_clashes", []):
         if item.get("verdict") == "CONFIRMED_GHOST":
+            try:
+                ghosts.append((float(item["t_on"]), int(item["weaker_midi"])))
+            except (KeyError, TypeError, ValueError):
+                continue
+    for item in data.get("register_outliers", []):
+        if item.get("verdict") == "CONFIRMED_REGISTER_GHOST":
             try:
                 ghosts.append((float(item["t_on"]), int(item["weaker_midi"])))
             except (KeyError, TypeError, ValueError):
