@@ -100,6 +100,20 @@ def measure_tempo_lock(
     return round(r_val, 3), round(max_drift_ms, 1)
 
 
+def evaluate_s0_audio_integrity(clips: int, jumps: int, dropouts: int) -> str:
+    """Evaluate Stage 0 input-audio integrity.
+
+    - PASS: completely clean input (0 clips, 0 click jumps, 0 dropouts).
+    - FAIL: severe input corruption (>500 clips, >=50 dropouts, or >5000 click jumps).
+    - WARN: moderate real-world mastering/recording imperfections (reported in `measured`, non-blocking).
+    """
+    if clips == 0 and jumps == 0 and dropouts == 0:
+        return "PASS"
+    if clips > 500 or dropouts >= 50 or jumps > 5000:
+        return "FAIL"
+    return "WARN"
+
+
 def evaluate_s1_downbeat_status(
     audio_phase_verdict: str,
     pickup_exceeds_half_bar: bool,
@@ -1508,10 +1522,10 @@ def main() -> None:
     # Stage 0 metrics
     rec_name = triage.get("recommended_filename")
     cand = next((c for c in triage["candidates"] if c["filename"] == rec_name), triage["candidates"][0])
-    s0_integrity = (
-        "PASS"
-        if (cand["clipping_count"] == 0 and cand["click_jumps_gt_0.1"] == 0 and cand["dropouts_lt_-70dB"] == 0)
-        else "WARN"
+    s0_integrity = evaluate_s0_audio_integrity(
+        int(cand["clipping_count"]),
+        int(cand["click_jumps_gt_0.1"]),
+        int(cand["dropouts_lt_-70dB"]),
     )
     cancel_pct = cand["strong_harmonic_mono_cancel_gt_6dB_pct"]
     s0_mono = "PASS" if cancel_pct < 12.0 else ("WARN" if cancel_pct <= 25.0 else "FAIL")
