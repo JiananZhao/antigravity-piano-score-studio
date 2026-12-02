@@ -182,11 +182,22 @@ def test_e8_split_hands_upper_register_accompaniment_to_lh_and_preserves_close_r
     assert rh_triad == [72, 76, 79]
 
 
-def test_e8_graceful_fallback_without_musescore_or_cuda(monkeypatch) -> None:
-    """Missing MuseScore must auto-enable skip_pdf, and unavailable CUDA must fall back to cpu."""
-    monkeypatch.setattr(s3, "find_musescore", lambda explicit=None: None)
+def test_e8_graceful_fallback_without_musescore_or_cuda(tmp_path: Path, monkeypatch) -> None:
+    """Missing MuseScore must auto-enable skip_pdf, custom --config musescore_exe must be honored, and unavailable CUDA must fall back to cpu."""
+    s3_mod = sys.modules.get("stage3_engrave_study_score", s3)
+    fake_ms = tmp_path / "mscore_fake"
+    fake_ms.write_text("#!/bin/sh\n", encoding="utf-8")
+    custom_cfg = tmp_path / "custom_config.json"
+    custom_cfg.write_text('{"musescore_exe": "' + str(fake_ms).replace("\\", "\\\\") + '"}', encoding="utf-8")
+
+    monkeypatch.setattr(
+        s3_mod,
+        "find_musescore",
+        lambda explicit=None: explicit if (explicit and Path(explicit).is_file()) else None,
+    )
     assert ps.resolve_pdf_skip(False, None) is True
     assert ps.resolve_pdf_skip(True, None) is True
+    assert ps.resolve_pdf_skip(False, None, config_path=str(custom_cfg)) is False
 
     class _FakeTorch:
         class cuda:
@@ -197,3 +208,128 @@ def test_e8_graceful_fallback_without_musescore_or_cuda(monkeypatch) -> None:
     monkeypatch.setitem(sys.modules, "torch", _FakeTorch)
     assert ps.resolve_inference_device("cuda") == "cpu"
     assert ps.resolve_inference_device("cpu") == "cpu"
+
+
+def test_e8_eval_problematic_clef_changes_allows_barline_2bar_and_catches_midbar_or_1bar_flicker() -> None:
+    """Valid barline clef switches held >=2 bars must score 0; mid-bar switches and 1-bar flickers must be caught."""
+    # Case A: Clean barline LH switch to G at Bar 2, held across Bars 2-3, back to F at Bar 4 -> 0 problematic
+    xml_clean = ET.fromstring(
+        """<score-partwise version="4.0"><part id="P1">
+          <measure number="1"><attributes><clef number="1"><sign>G</sign></clef><clef number="2"><sign>F</sign></clef></attributes>
+            <note><pitch><step>C</step><octave>3</octave></pitch><duration>4</duration><voice>5</voice><staff>2</staff></note>
+          </measure>
+          <measure number="2"><attributes><clef number="2"><sign>G</sign></clef></attributes>
+            <note><pitch><step>F</step><octave>4</octave></pitch><duration>4</duration><voice>5</voice><staff>2</staff></note>
+          </measure>
+          <measure number="3">
+            <note><pitch><step>G</step><octave>4</octave></pitch><duration>4</duration><voice>5</voice><staff>2</staff></note>
+          </measure>
+          <measure number="4"><attributes><clef number="2"><sign>F</sign></clef></attributes>
+            <note><pitch><step>C</step><octave>3</octave></pitch><duration>4</duration><voice>5</voice><staff>2</staff></note>
+          </measure>
+        </part></score-partwise>"""
+    )
+    r_clean = egr.evaluate_problematic_clef_changes(xml_clean, min_hold_bars=2)
+    assert r_clean["problematic_clef_changes"] == 0
+    assert r_clean["total_clef_changes"] == 2
+
+    # Case B: Mid-bar clef change inside Bar 2 -> caught as mid_bar_clef_changes == 1
+    xml_mid = ET.fromstring(
+        """<score-partwise version="4.0"><part id="P1">
+          <measure number="1"><attributes><clef number="1"><sign>G</sign></clef><clef number="2"><sign>F</sign></clef></attributes>
+            <note><pitch><step>C</step><octave>3</octave></pitch><duration>4</duration><voice>5</voice><staff>2</staff></note>
+          </measure>
+          <measure number="2">
+            <note><pitch><step>C</step><octave>3</octave></pitch><duration>2</duration><voice>5</voice><staff>2</staff></note>
+            <attributes><clef number="2"><sign>G</sign></clef></attributes>
+            <note><pitch><step>F</step><octave>4</octave></pitch><duration>2</duration><voice>5</voice><staff>2</staff></note>
+          </measure>
+        </part></score-partwise>"""
+    )
+    r_mid = egr.evaluate_problematic_clef_changes(xml_mid, min_hold_bars=2)
+    assert r_mid["mid_bar_clef_changes"] == 1
+    assert r_mid["problematic_clef_changes"] == 1
+
+    # Case C: 1-bar flicker (Bar 2 G -> Bar 3 F) -> caught as short_clef_flickers == 1
+    xml_flicker = ET.fromstring(
+        """<score-partwise version="4.0"><part id="P1">
+          <measure number="1"><attributes><clef number="1"><sign>G</sign></clef><clef number="2"><sign>F</sign></clef></attributes>
+            <note><pitch><step>C</step><octave>3</octave></pitch><duration>4</duration><voice>5</voice><staff>2</staff></note>
+          </measure>
+          <measure number="2"><attributes><clef number="2"><sign>G</sign></clef></attributes>
+            <note><pitch><step>F</step><octave>4</octave></pitch><duration>4</duration><voice>5</voice><staff>2</staff></note>
+          </measure>
+          <measure number="3"><attributes><clef number="2"><sign>F</sign></clef></attributes>
+            <note><pitch><step>C</step><octave>3</octave></pitch><duration>4</duration><voice>5</voice><staff>2</staff></note>
+          </measure>
+        </part></score-partwise>"""
+    )
+    r_flk = egr.evaluate_problematic_clef_changes(xml_flicker, min_hold_bars=2)
+    assert r_flk["short_clef_flickers"] == 1
+    assert r_flk["problematic_clef_changes"] == 1
+
+
+def test_e8_lake_bar14_no_impossible_span_and_zero_problematic_clefs(tmp_path: Path) -> None:
+    """Real Lake regression: Bar 14 F2+F4 24st chord must be eliminated (impossible_span_gt16 == 0) and clefs must have 0 problematic switches."""
+    import base64
+    import json
+
+    fixture_dir = Path(__file__).resolve().parent / "fixtures"
+    beats_obj = json.loads((fixture_dir / "lake_beats.json").read_text(encoding="utf-8"))
+    raw_mid = tmp_path / "lake_raw.mid"
+    raw_mid.write_bytes(base64.b64decode((fixture_dir / "lake_score_raw.mid.b64").read_text(encoding="ascii")))
+
+    res = ps.run_production_score_pipeline(
+        raw_midi_path=raw_mid,
+        raw_beats=beats_obj["raw_beats"],
+        duration_sec=float(beats_obj["duration_sec"]),
+        bpm=float(beats_obj["beat_this_bpm"]),
+        first_downbeat=None,
+        first_note_sec=float(beats_obj["first_note_sec"]),
+        out_dir=tmp_path / "lake_e8",
+        title="Lake",
+        composer="Forestbay",
+        beats_per_bar=4,
+        beat_type=4,
+        grid=4,
+        key_fifths=-2,
+        style_profile="pop_ballad",
+        preserved_onsets=beats_obj["expected"]["preserved_real_onsets"],
+        run_stage2=True,
+    )
+    root = ET.parse(res["study_xml"]).getroot()
+
+    # Collect all single-voice simultaneous chords just like eval_gate_runner
+    step_map = {"C": 0, "D": 2, "E": 4, "F": 5, "G": 7, "A": 9, "B": 11}
+    all_chords: dict[tuple[int, str, str, int], list[tuple[int, bool]]] = {}
+    for m in root.findall(".//part/measure"):
+        m_num = int(m.attrib["number"])
+        cur, last_on = 0, 0
+        for el in m:
+            if el.tag == "backup":
+                cur -= int(el.findtext("duration", "0"))
+            elif el.tag == "forward":
+                cur += int(el.findtext("duration", "0"))
+            elif el.tag == "note":
+                v = el.findtext("voice", "1")
+                st = el.findtext("staff", "1")
+                is_ch = el.find("chord") is not None
+                dur = int(el.findtext("duration", "0"))
+                on = last_on if is_ch else cur
+                if not is_ch:
+                    last_on = cur
+                    cur += dur
+                p_el = el.find("pitch")
+                if p_el is not None:
+                    mp = (int(p_el.findtext("octave")) + 1) * 12 + step_map[p_el.findtext("step")] + int(p_el.findtext("alter", "0"))
+                    has_arp = el.find(".//notations/arpeggiate") is not None
+                    all_chords.setdefault((m_num, st, v, on), []).append((mp, has_arp))
+
+    span_eval = egr.evaluate_hand_spans(all_chords)
+    assert span_eval["impossible_span_gt16"] == 0, f"Lake still has >16st chord: {span_eval}"
+    assert span_eval["max_span_semitones"] <= 16, f"Lake max span >16st: {span_eval}"
+
+    clef_eval = egr.evaluate_problematic_clef_changes(root, min_hold_bars=2)
+    assert clef_eval["problematic_clef_changes"] == 0, f"Unexpected problematic clef switches: {clef_eval}"
+    assert clef_eval["total_clef_changes"] >= 2
+    assert egr.evaluate_max_voices_per_hand(root) <= 2
