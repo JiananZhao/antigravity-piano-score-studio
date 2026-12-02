@@ -34,6 +34,49 @@ from project_manifest import (  # noqa: E402
 )
 
 
+def resolve_inference_device(requested: str) -> str:
+    """Gracefully fall back to CPU when --device cuda/mps is requested without hardware support."""
+    req = (requested or "auto").strip().lower()
+    if req == "cuda":
+        cuda_ok = False
+        try:
+            import torch
+            cuda_ok = bool(torch.cuda.is_available())
+        except Exception:
+            cuda_ok = False
+        if not cuda_ok:
+            print("[WARN] --device cuda requested, but CUDA is unavailable; falling back to cpu.")
+            return "cpu"
+        return "cuda"
+    if req == "mps":
+        mps_ok = False
+        try:
+            import torch
+            mps_backend = getattr(getattr(torch, "backends", None), "mps", None)
+            mps_ok = bool(mps_backend is not None and mps_backend.is_available())
+        except Exception:
+            mps_ok = False
+        if not mps_ok:
+            print("[WARN] --device mps requested, but MPS is unavailable; falling back to cpu.")
+            return "cpu"
+        return "mps"
+    return req
+
+
+def resolve_pdf_skip(skip_pdf: bool, musescore: str | None = None) -> bool:
+    """Automatically enable --skip-pdf with a warning when MuseScore 4 is not installed."""
+    if skip_pdf:
+        return True
+    try:
+        from stage3_engrave_study_score import find_musescore
+        if find_musescore(musescore) is None:
+            print("[WARN] MuseScore 4 not found; automatically enabling --skip-pdf (MusicXML only).")
+            return True
+    except Exception:
+        pass
+    return False
+
+
 def _slugify(name: str) -> str:
     cleaned = re.sub(r"[^A-Za-z0-9_\-]+", "_", name).strip("_")
     return cleaned or "PianoPiece"
@@ -274,6 +317,7 @@ def run_post_stage1_engraving_stages(
     # Stage 3: Study Score Engraving (MusicXML + optional MuseScore 4 PDF)
     ped_json_str = manifest["artifacts"].get("pedal_spans_json")
     ped_json_path = Path(ped_json_str) if ped_json_str and Path(ped_json_str).is_file() else None
+    skip_pdf = resolve_pdf_skip(bool(skip_pdf), musescore)
     if not (resume and is_stage_done(manifest, "stage3_engrave_score") and study_xml.is_file()):
         s3_cmd = build_stage3_engrave_cmd(
             py=py,
@@ -676,6 +720,9 @@ def main() -> None:
     ap.add_argument("--resume", action="store_true", help="Resume from existing project_manifest.json in --out-dir")
     ap.add_argument("--auto-repair", action="store_true", help="Run 1 bounded local bar_overrides repair pass if Eval Gate flags repairable bar issues")
     args = ap.parse_args()
+
+    args.device = resolve_inference_device(args.device)
+    args.skip_pdf = resolve_pdf_skip(bool(args.skip_pdf), args.musescore)
 
     first_in = Path(args.inputs[0])
     default_stem = first_in.stem if first_in.is_file() else first_in.name
