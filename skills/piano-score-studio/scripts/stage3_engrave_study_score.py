@@ -447,7 +447,7 @@ def enforce_max_single_hand_chord_span(
     """
     fixed = 0
 
-    def _split_at_widest_gap(segs: list[BarSegment]) -> tuple[list[BarSegment], list[BarSegment]]:
+    def _split_at_widest_gap(segs: list[NoteSeg]) -> tuple[list[NoteSeg], list[NoteSeg]]:
         ordered = sorted(segs, key=lambda s: s.pitch)
         best_i = 1
         best_gap = -1
@@ -458,7 +458,7 @@ def enforce_max_single_hand_chord_span(
                 best_i = i
         return ordered[:best_i], ordered[best_i:]
 
-    def _clear_arp_if_ok(segs: list[BarSegment]) -> None:
+    def _clear_arp_if_ok(segs: list[NoteSeg]) -> None:
         if len(segs) < 2 or (max(s.pitch for s in segs) - min(s.pitch for s in segs)) <= max_hand_span:
             for s in segs:
                 s.arpeggiate = False
@@ -1812,6 +1812,7 @@ def simplify_bar_hand(
 
 
 
+
 def snap_sustained_16th_tie_stubs(
     notes: list[RawNote],
     divisions: int,
@@ -2670,7 +2671,7 @@ def main() -> None:
         if b == 0:
             m_el.set("implicit", "yes")
 
-        # 4-bar systems; 4 systems on Page 1, 5 systems on subsequent pages
+        # 4-bar systems; let MuseScore/Verovio auto-paginate vertically (avoid orphan 1-system pages)
         if b == start_bar:
             pr = ET.SubElement(m_el, "print")
             ET.SubElement(ET.SubElement(pr, "system-layout"), "top-system-distance").text = "165"
@@ -2678,10 +2679,7 @@ def main() -> None:
         elif (b - 1) % 4 == 0 and b > 1 and (max_bar - b >= 2):
             sys_count += 1
             pr = ET.SubElement(m_el, "print")
-            if sys_count in (4,) or (sys_count > 4 and (sys_count - 4) % 5 == 0):
-                pr.set("new-page", "yes")
-            else:
-                pr.set("new-system", "yes")
+            pr.set("new-system", "yes")
 
         if b == start_bar:
             attr = ET.SubElement(m_el, "attributes")
