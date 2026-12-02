@@ -258,12 +258,18 @@ def split_hands(
 
     def _static_cost(lh_p: list[int], rh_p: list[int]) -> float:
         cost = _span_cost(lh_p) + _span_cost(rh_p)
+        lh_span = (lh_p[-1] - lh_p[0]) if len(lh_p) >= 2 else 0
+        rh_span = (rh_p[-1] - rh_p[0]) if len(rh_p) >= 2 else 0
+        # When both hands play together with comfortable <= 9th (14st) spans, soften the upper-register
+        # LH prior so upper-register accompaniment (e.g. LH in treble clef) is not forced into RH.
+        two_hand_comfortable = bool(lh_p and rh_p and lh_span <= 14 and rh_span <= 14)
+        lh_reg_scale = 0.35 if two_hand_comfortable else 1.0
         # Soft linear register comfort prior (never overrides span feasibility or strong voice continuity)
         for p in lh_p:
             if p > split_center:
-                cost += 0.50 * (p - split_center)
+                cost += 0.50 * lh_reg_scale * (p - split_center)
             if p > lh_max_pitch:
-                cost += 0.90 * (p - lh_max_pitch)
+                cost += 0.90 * lh_reg_scale * (p - lh_max_pitch)
             if p > eff_lh_ceil:
                 cost += 2.5 * (p - eff_lh_ceil)
         for p in rh_p:
@@ -273,6 +279,10 @@ def split_hands(
                 cost += 0.90 * (rh_min_pitch - p)
             if p < eff_rh_floor:
                 cost += 2.5 * (eff_rh_floor - p)
+        # Penalize cramming a wide (>= 9st) multi-note chord solely into RH while leaving LH idle
+        # (close-position RH triads <= 7st are untouched).
+        if not lh_p and len(rh_p) >= 2 and rh_span >= 9:
+            cost += 2.2 * float(rh_span - 7) + (3.5 if len(rh_p) >= 3 else 0.0)
         # Gentle hand-crossing penalty (allowed when musically optimal or required by span)
         if lh_p and rh_p and lh_p[-1] > rh_p[0]:
             cost += 8.0 + 1.2 * float(lh_p[-1] - rh_p[0])
@@ -355,7 +365,7 @@ def split_hands(
                     prev_had_rh = 1 in p_hands
                     if cur_lh_c is not None:
                         tr_cost += w_cont * _reposition_dist(cur_lh_c - p_lh)
-                    elif prev_had_lh and dt <= 6 and len(rh_p) >= 2 and abs(min(rh_p) - p_lh) <= 4:
+                    elif prev_had_lh and dt <= 8 and len(rh_p) >= 2 and abs(min(rh_p) - p_lh) <= 6:
                         # Avoid dropping an active LH voice mid-phrase into RH when pitch is continuous with LH
                         tr_cost += 24.0 * (w_cont / 1.8)
                     if cur_rh_c is not None:
@@ -381,18 +391,35 @@ def split_hands(
         chosen_hands[s_idx] = layers[s_idx][cur_idx][4]
         cur_idx = layers[s_idx][cur_idx][3]
 
-    # Apply hands and mark <arpeggiate/> only on chords still exceeding max_hand_span
+    # Apply hands, hard-split any impossible single-hand chord (> impossible_span, i.e. > 16st),
+    # and mark <arpeggiate/> only on chords still exceeding max_hand_span.
     for s_idx, t in enumerate(slots):
         grp = sorted(by_slot[t], key=lambda x: x.pitch)
-        hands = chosen_hands[s_idx]
-        lh_notes: list[RawNote] = []
-        rh_notes: list[RawNote] = []
+        hands = list(chosen_hands[s_idx])
+        lh_notes = [n for n, h in zip(grp, hands) if h == 2]
+        rh_notes = [n for n, h in zip(grp, hands) if h == 1]
+        lh_sp = (lh_notes[-1].pitch - lh_notes[0].pitch) if len(lh_notes) >= 2 else 0
+        rh_sp = (rh_notes[-1].pitch - rh_notes[0].pitch) if len(rh_notes) >= 2 else 0
+        if (lh_sp > impossible_span or rh_sp > impossible_span) and len(grp) >= 2:
+            best_split: tuple[float, int, list[int]] | None = None
+            for s in range(len(grp) + 1):
+                cand_lh = [x.pitch for x in grp[:s]]
+                cand_rh = [x.pitch for x in grp[s:]]
+                c_lh_sp = (cand_lh[-1] - cand_lh[0]) if len(cand_lh) >= 2 else 0
+                c_rh_sp = (cand_rh[-1] - cand_rh[0]) if len(cand_rh) >= 2 else 0
+                if c_lh_sp <= impossible_span and c_rh_sp <= impossible_span:
+                    cand_h = [2] * s + [1] * (len(grp) - s)
+                    sc = _static_cost(cand_lh, cand_rh)
+                    flips = sum(1 for a, b in zip(hands, cand_h) if a != b)
+                    key = (sc, flips, cand_h)
+                    if best_split is None or key[:2] < best_split[:2]:
+                        best_split = key
+            if best_split is not None:
+                hands = best_split[2]
+                lh_notes = [n for n, h in zip(grp, hands) if h == 2]
+                rh_notes = [n for n, h in zip(grp, hands) if h == 1]
         for note, h in zip(grp, hands):
             note.hand = h
-            if h == 2:
-                lh_notes.append(note)
-            else:
-                rh_notes.append(note)
         if len(rh_notes) >= 2 and (rh_notes[-1].pitch - rh_notes[0].pitch) > max_hand_span:
             for x in rh_notes:
                 x.arpeggiate = True
@@ -412,6 +439,7 @@ def plan_staff_clefs(
     default_clef: str | None = None,
     min_hold_beats: float = 4.0,
     switch_cost: float = 6.0,
+    barline_only: bool = True,
 ) -> dict[tuple[int, int], str]:
     """PR-C2: Beat-level ledger-line-driven clef switching ('F' vs 'G') with time-based hysteresis for RH or LH.
 
@@ -432,6 +460,21 @@ def plan_staff_clefs(
         evs = list(v1) + (list(v2) if v2 else [])
         if not evs:
             windows.append((b, 0, [], False))
+            continue
+        if barline_only:
+            sounding_bar: list[int] = []
+            blocked_bar = False
+            for ev in evs:
+                for seg in ev.segs:
+                    sounding_bar.append(seg.pitch)
+                if ev.slot == 0 and any(seg.tie_stop for seg in ev.segs):
+                    if any(
+                        count_ledger_lines(seg.pitch, pc_table, "F")[1] > 1
+                        or count_ledger_lines(seg.pitch, pc_table, "G")[1] > 1
+                        for seg in ev.segs
+                    ):
+                        blocked_bar = True
+            windows.append((b, 0, sounding_bar, blocked_bar))
             continue
         max_ev_end = max(ev.slot + ev.dur for ev in evs)
         n_beats = max(1, (max(bar_slots if b > 0 else max_ev_end, max_ev_end) + bstep - 1) // bstep)
@@ -522,8 +565,11 @@ def plan_staff_clefs(
                     if j < len(windows)
                     else (windows[j - 1][0] + 1) * beats_per_bar_f
                 )
+                # In barline_only mode, enforce >= min_hold_beats strictly unless default clef
+                # would cause extreme (> 4) ledger lines.
+                excess_thr = 4 if barline_only else 3
                 def_has_excess = any(
-                    count_ledger_lines(p, pc_table, def_clef)[1] > 3
+                    count_ledger_lines(p, pc_table, def_clef)[1] > excess_thr
                     and count_ledger_lines(p, pc_table, alt_clef)[1] <= 2
                     for k in range(i, j)
                     for p in windows[k][2]
@@ -2256,14 +2302,19 @@ def main() -> None:
     if n_ch_notes or n_ch_bars:
         print(f"Stage 3 cross-hand playability: resolved {n_ch_notes} note-level and {n_ch_bars} bar-level same-pitch overlaps")
     reconcile_cross_bar_ties(bar_voices, start_bar, max_bar, bar_slots, pickup_start)
-    min_hold_beats = float(eng_cfg.get("min_clef_hold_beats", int(eng_cfg.get("min_clef_hold_bars", 2)) * args.beats_per_bar))
+    min_hold_beats = max(
+        float(2 * args.beats_per_bar),
+        float(eng_cfg.get("min_clef_hold_beats", int(eng_cfg.get("min_clef_hold_bars", 2)) * args.beats_per_bar)),
+    )
     rh_clef_map = plan_staff_clefs(
         bar_voices, staff=1, start_bar=start_bar, max_bar=max_bar, pc_table=pc_table,
         bar_slots=bar_slots, beat_slots=beat_slots, default_clef="G", min_hold_beats=min_hold_beats,
+        barline_only=True,
     )
     lh_clef_map = plan_staff_clefs(
         bar_voices, staff=2, start_bar=start_bar, max_bar=max_bar, pc_table=pc_table,
         bar_slots=bar_slots, beat_slots=beat_slots, default_clef="F", min_hold_beats=min_hold_beats,
+        barline_only=True,
     )
 
     def _clef_at(cmap: dict[tuple[int, int], str], bar_n: int, sl: int, fallback: str) -> str:
@@ -2695,13 +2746,17 @@ def main() -> None:
     if args.out_pdf:
         ms = find_musescore(args.musescore)
         if not ms:
-            raise FileNotFoundError("MuseScore 4 binary not found; pass --musescore or set MUSCRIPTOR_MUSESCORE")
-        out_pdf = Path(args.out_pdf)
-        out_pdf.parent.mkdir(parents=True, exist_ok=True)
-        proc = subprocess.run([ms, "-o", str(out_pdf), str(out_xml)], capture_output=True, text=True, timeout=120)
-        if proc.returncode != 0 or not out_pdf.is_file():
-            raise RuntimeError(f"MuseScore failed: {proc.stderr or proc.stdout}")
-        print(f"Stage 3 PDF rendered: {out_pdf} ({out_pdf.stat().st_size:,} bytes)")
+            print(
+                f"[WARN] MuseScore 4 binary not found; skipping PDF export (MusicXML written to {out_xml}). "
+                "Install MuseScore 4, pass --musescore, or set MUSCRIPTOR_MUSESCORE to render PDF."
+            )
+        else:
+            out_pdf = Path(args.out_pdf)
+            out_pdf.parent.mkdir(parents=True, exist_ok=True)
+            proc = subprocess.run([ms, "-o", str(out_pdf), str(out_xml)], capture_output=True, text=True, timeout=120)
+            if proc.returncode != 0 or not out_pdf.is_file():
+                raise RuntimeError(f"MuseScore failed: {proc.stderr or proc.stdout}")
+            print(f"Stage 3 PDF rendered: {out_pdf} ({out_pdf.stat().st_size:,} bytes)")
 
 
 if __name__ == "__main__":
