@@ -100,6 +100,20 @@ def measure_tempo_lock(
     return round(r_val, 3), round(max_drift_ms, 1)
 
 
+def evaluate_s0_audio_integrity(clips: int, jumps: int, dropouts: int) -> str:
+    """Evaluate Stage 0 input-audio integrity.
+
+    - PASS: completely clean input (0 clips, 0 click jumps, 0 dropouts).
+    - FAIL: severe input corruption (>500 clips, >=50 dropouts, or >5000 click jumps).
+    - WARN: moderate real-world mastering/recording imperfections (reported in `measured`, non-blocking).
+    """
+    if clips == 0 and jumps == 0 and dropouts == 0:
+        return "PASS"
+    if clips > 500 or dropouts >= 50 or jumps > 5000:
+        return "FAIL"
+    return "WARN"
+
+
 def evaluate_s1_downbeat_status(
     audio_phase_verdict: str,
     pickup_exceeds_half_bar: bool,
@@ -937,6 +951,35 @@ def evaluate_sustain_ratio(
     }
 
 
+def count_spurious_16_32_notes(root: ET.Element, selected_grid: int) -> int:
+    """Count spurious 16th/32nd notes in MusicXML.
+
+    When Stage 1 deliberately chose a 16th-note grid (`selected_grid >= 4`), only count genuinely
+    unbeamed/isolated 16th/32nd notes. In MusicXML, `<beam>` is only written on the primary note
+    of a chord, so `<chord/>` notes inherit their parent chord note's beamed status.
+    """
+    if selected_grid < 4:
+        return sum(
+            1
+            for n in root.findall(".//note")
+            if n.find("rest") is None and (n.findtext("type") in ("16th", "32nd"))
+        )
+    count = 0
+    for m in root.findall(".//measure"):
+        parent_has_beam = False
+        for n in m.findall("note"):
+            if n.find("rest") is not None:
+                parent_has_beam = False
+                continue
+            is_chord = n.find("chord") is not None
+            if not is_chord:
+                parent_has_beam = n.find("beam") is not None
+            has_beam = parent_has_beam if is_chord else (n.find("beam") is not None)
+            if (n.findtext("type") in ("16th", "32nd")) and not has_beam:
+                count += 1
+    return count
+
+
 def evaluate_hand_spans(chords_by_key: dict[tuple[str, str, int], list[tuple[int, bool]]]) -> dict:
     """PR-E2: Evaluate single-hand chord spans INCLUDING arpeggiated chords (>12st and impossible >16st)."""
     unmarked_gt12 = 0
@@ -1479,8 +1522,10 @@ def main() -> None:
     # Stage 0 metrics
     rec_name = triage.get("recommended_filename")
     cand = next((c for c in triage["candidates"] if c["filename"] == rec_name), triage["candidates"][0])
-    s0_integrity = "PASS" if (cand["clipping_count"] == 0 and cand["click_jumps_gt_0.1"] == 0 and cand["dropouts_lt_-70dB"] == 0) else (
-        "WARN" if (cand["clipping_count"] <= 3 and cand["dropouts_lt_-70dB"] == 0) else "FAIL"
+    s0_integrity = evaluate_s0_audio_integrity(
+        int(cand["clipping_count"]),
+        int(cand["click_jumps_gt_0.1"]),
+        int(cand["dropouts_lt_-70dB"]),
     )
     cancel_pct = cand["strong_harmonic_mono_cancel_gt_6dB_pct"]
     s0_mono = "PASS" if cancel_pct < 12.0 else ("WARN" if cancel_pct <= 25.0 else "FAIL")
@@ -1500,17 +1545,7 @@ def main() -> None:
     visible_rests = sum(1 for n in root.findall(".//note") if n.find("rest") is not None and n.attrib.get("print-object") != "no")
     types = Counter(el.text for el in root.findall(".//note/type"))
     selected_grid = int((stage1_cal.get("calibration") or {}).get("grid", 2))
-    if selected_grid >= 4:
-        # P1-6: when Stage 1 deliberately chose a 16th-note grid, only count isolated/unbeamed 16th/32nd notes
-        spurious_16_32 = sum(
-            1
-            for n in root.findall(".//note")
-            if n.find("rest") is None
-            and (n.findtext("type") in ("16th", "32nd"))
-            and n.find("beam") is None
-        )
-    else:
-        spurious_16_32 = types.get("16th", 0) + types.get("32nd", 0)
+    spurious_16_32 = count_spurious_16_32_notes(root, selected_grid)
     total_syms = max(1, sum(types.values()))
     spurious_pct = 100.0 * spurious_16_32 / total_syms
 

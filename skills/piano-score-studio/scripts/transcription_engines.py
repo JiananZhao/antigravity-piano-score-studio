@@ -171,6 +171,51 @@ def extract_pedal_spans_from_cc64(
     }
 
 
+def clean_16th_tie_stubs(
+    raw_quantized: list[tuple[int, int, int, int, float, float]],
+    grid: int = 4,
+    jitter_tol_slots: float = 0.85,
+) -> list[tuple[int, int, int, int]]:
+    """Remove 1-slot (16th-note) quantization jitter stubs on sustained notes without altering melodic 16th runs.
+
+    Because `round(q * 4)` only snaps a note to `slot % 4 == 1` (tail) or `slot % 4 == 3` (lead)
+    when its unquantized distance from the beat boundary is >= 0.50 slots, `jitter_tol_slots`
+    (default 0.85) targets the `[0.50, 0.85]` post-rounding jitter band while leaving intentional
+    16th syncopations (distance ~ 1.00 slots) and short melodic 16th runs (`dur <= 2`) untouched.
+
+    Only acts when `grid == 4`:
+      1. Attack-jitter leading stub: sustained note (`dur >= 4`) starting 1 slot before a beat
+         (`s_on % 4 == 3`) whose unquantized onset was within `jitter_tol_slots` of the beat
+         AND no short melodic note (`dur <= 2`) starts at `s_on - 1` or `s_on - 2` -> snap onset
+         forward 1 slot to the beat.
+      2. Release-jitter tail stub: sustained note (`dur >= 5`) ending 1 slot past a beat
+         (`(s_on + dur) % 4 == 1`) whose unquantized release was within `jitter_tol_slots`
+         past that beat boundary -> trim 1 slot back to the beat.
+    """
+    if grid != 4 or not raw_quantized:
+        return [(s_on, dur, pitch, vel) for s_on, dur, pitch, vel, _, _ in raw_quantized]
+
+    short_onsets = {s_on for s_on, dur, _, _, _, _ in raw_quantized if dur <= 2}
+    cleaned: list[tuple[int, int, int, int]] = []
+    for s_on, dur, pitch, vel, q_on_sl, q_off_sl in raw_quantized:
+        new_on, new_dur = s_on, dur
+        # 1. Leading attack-jitter stub on sustained notes (>= quarter note)
+        if new_dur >= 4 and (new_on % 4 == 3):
+            dist_to_beat = float(new_on + 1) - q_on_sl
+            near_short_run = ((new_on - 1) in short_onsets) or ((new_on - 2) in short_onsets)
+            if 0.0 <= dist_to_beat <= jitter_tol_slots and not near_short_run:
+                new_on += 1
+                new_dur = max(1, new_dur - 1)
+        # 2. Trailing release-jitter stub past beat boundary
+        end_sl = new_on + new_dur
+        if new_dur >= 5 and (end_sl % 4 == 1):
+            overshoot = q_off_sl - float(end_sl - 1)
+            if overshoot <= jitter_tol_slots:
+                new_dur = max(1, new_dur - 1)
+        cleaned.append((new_on, new_dur, pitch, vel))
+    return cleaned
+
+
 def quantize_performance_midi(
     note_events: list[dict],
     tempo_map: TempoMap,
@@ -192,13 +237,16 @@ def quantize_performance_midi(
     ticks_per_slot = tpb / float(grid)
     bar_slots = (beats_per_bar * grid * 4) // beat_type
 
-    quantized: list[tuple[int, int, int, int]] = []  # (start_slot, dur_slots, pitch, vel)
+    raw_quantized: list[tuple[int, int, int, int, float, float]] = []
     for n in note_events:
         q_on = tempo_map.sec_to_q(n["start_sec"])
         q_off = tempo_map.sec_to_q(n["end_sec"])
-        s_on = int(round(q_on * grid))
-        s_off = max(s_on + 1, int(round(q_off * grid)))
-        quantized.append((s_on, s_off - s_on, int(n["pitch"]), int(n["velocity"])))
+        q_on_sl = q_on * grid
+        q_off_sl = q_off * grid
+        s_on = int(round(q_on_sl))
+        s_off = max(s_on + 1, int(round(q_off_sl)))
+        raw_quantized.append((s_on, s_off - s_on, int(n["pitch"]), int(n["velocity"]), q_on_sl, q_off_sl))
+    quantized: list[tuple[int, int, int, int]] = clean_16th_tie_stubs(raw_quantized, grid=grid)
 
     if not quantized:
         raise ValueError("No notes available to quantize.")
