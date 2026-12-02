@@ -72,7 +72,7 @@ def resolve_pdf_skip(skip_pdf: bool, musescore: str | None = None, config_path: 
         try:
             cp = Path(config_path)
             if cp.is_file():
-                cfg = json.loads(cp.read_text(encoding="utf-8"))
+                cfg = json.loads(cp.read_text(encoding="utf-8-sig"))
                 cfg_ms = cfg.get("musescore_exe") or cfg.get("musescore_path") or cfg.get("musescore")
                 if cfg_ms and Path(cfg_ms).is_file():
                     eff_ms = str(Path(cfg_ms))
@@ -737,7 +737,7 @@ def main() -> None:
         try:
             cp = Path(args.config)
             if cp.is_file():
-                cfg = json.loads(cp.read_text(encoding="utf-8"))
+                cfg = json.loads(cp.read_text(encoding="utf-8-sig"))
                 cfg_ms = cfg.get("musescore_exe") or cfg.get("musescore_path") or cfg.get("musescore")
                 if cfg_ms and Path(cfg_ms).is_file():
                     args.musescore = str(Path(cfg_ms))
