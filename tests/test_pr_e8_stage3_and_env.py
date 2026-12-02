@@ -338,3 +338,67 @@ def test_e8_lake_bar14_no_impossible_span_and_zero_problematic_clefs(tmp_path: P
     assert egr.evaluate_max_voices_per_hand(root) <= 2
     spurious_16 = egr.count_spurious_16_32_notes(root, 4)
     assert spurious_16 <= 5, f"Lake unbeamed 16th/32nd count exceeded pop_ballad warn cap (5): {spurious_16}"
+    new_page_breaks = [p for p in root.findall(".//measure/print") if p.get("new-page") == "yes"]
+    assert len(new_page_breaks) == 0, f"Hardcoded new-page breaks should be removed: {len(new_page_breaks)}"
+    new_sys_breaks = [p for p in root.findall(".//measure/print") if p.get("new-system") == "yes"]
+    assert len(new_sys_breaks) >= 8, f"Expected 4-bar system breaks to remain intact: {len(new_sys_breaks)}"
+
+
+def test_stage2_isolated_high_harmonic_glitch_and_stage4_sync(tmp_path):
+    """PR-E8: Lake Bar 14 isolated 39ms Eb7 (0 neighbors >=C6 in +/-2s) must be confirmed ghost,
+    while real short high-register arpeggios are preserved and Stage 4 loads CONFIRMED_REGISTER_GHOST."""
+    import json
+    import stage2_pitch_audit as s2
+    import pedal_and_velocity as pv
+
+    notes = [
+        {"measure": 13, "beat": 1.0, "t_on": 52.38 + i * 0.25, "dur_sec": 0.3, "midi": 58 + (i % 6), "name": "C4", "f0_db": -25.0, "snr_db": 20.0, "og_db": 10.0}
+        for i in range(10)
+    ]
+    notes.append({"measure": 14, "beat": 2.5, "t_on": 54.933, "dur_sec": 0.25, "raw_dur_sec": 0.039, "midi": 99, "name": "Eb7", "f0_db": -35.0, "snr_db": 14.0, "og_db": 8.0})
+    notes.extend([
+        {"measure": 14, "beat": 3.0, "t_on": 55.33 + i * 0.25, "dur_sec": 0.3, "midi": 53 + (i % 7), "name": "F3", "f0_db": -25.0, "snr_db": 20.0, "og_db": 10.0}
+        for i in range(10)
+    ])
+    notes.extend([
+        {"measure": 52, "beat": 1.0, "t_on": 211.109, "dur_sec": 0.039, "raw_dur_sec": 0.039, "midi": 96, "name": "C7", "f0_db": -28.0, "snr_db": 18.0, "og_db": 9.0},
+        {"measure": 52, "beat": 1.5, "t_on": 211.430, "dur_sec": 0.046, "raw_dur_sec": 0.046, "midi": 101, "name": "F7", "f0_db": -26.0, "snr_db": 18.0, "og_db": 9.0},
+        {"measure": 52, "beat": 2.0, "t_on": 212.078, "dur_sec": 0.070, "raw_dur_sec": 0.070, "midi": 98, "name": "D7", "f0_db": -27.0, "snr_db": 18.0, "og_db": 9.0},
+        {"measure": 52, "beat": 2.0, "t_on": 212.080, "dur_sec": 0.068, "raw_dur_sec": 0.068, "midi": 94, "name": "Bb6", "f0_db": -27.0, "snr_db": 18.0, "og_db": 9.0},
+    ])
+
+    outliers, confirmed = s2.audit_extreme_register_outliers(notes)
+    conf_pitches = [(c["t_on"], c["weaker_midi"]) for c in confirmed]
+    assert (54.933, 99) in conf_pitches, f"Isolated 39ms Eb7 should be confirmed ghost: {outliers}"
+    assert all(p not in (96, 101, 98, 94) for _, p in conf_pitches), f"Real high arpeggio must be kept: {confirmed}"
+
+    audit_path = tmp_path / "pitch_audit.json"
+    audit_path.write_text(
+        json.dumps({
+            "minor2nd_clashes": [{"t_on": 10.0, "weaker_midi": 61, "verdict": "CONFIRMED_GHOST"}],
+            "register_outliers": confirmed,
+        }),
+        encoding="utf-8",
+    )
+    loaded = pv.load_confirmed_ghosts_from_audit(audit_path)
+    assert (10.0, 61) in loaded
+    assert (54.933, 99) in loaded, f"Stage 4 must load CONFIRMED_REGISTER_GHOST too: {loaded}"
+
+
+def test_eval_mp3_wav_duration_guard(tmp_path, monkeypatch):
+    """PR-E8: Eval Gate must pass when MP3 is absent or duration matches, and fail on truncated MP3."""
+    wav_p = tmp_path / "song.wav"
+    mp3_p = tmp_path / "song.mp3"
+    wav_p.write_bytes(b"RIFF" + b"0" * 2048)
+
+    res_absent = egr.check_mp3_wav_duration_match(wav_p, mp3_p)
+    assert res_absent["mp3_present"] is False and res_absent["mp3_duration_ok"] is True
+
+    mp3_p.write_bytes(b"ID3" + b"0" * 2048)
+    monkeypatch.setattr(egr, "_probe_audio_duration_sec", lambda p: 217.85 if p.suffix == ".wav" else 50.87)
+    res_trunc = egr.check_mp3_wav_duration_match(wav_p, mp3_p)
+    assert res_trunc["mp3_present"] is True and res_trunc["mp3_duration_ok"] is False
+
+    monkeypatch.setattr(egr, "_probe_audio_duration_sec", lambda p: 217.85 if p.suffix == ".wav" else 217.78)
+    res_ok = egr.check_mp3_wav_duration_match(wav_p, mp3_p)
+    assert res_ok["mp3_present"] is True and res_ok["mp3_duration_ok"] is True
