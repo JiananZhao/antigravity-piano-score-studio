@@ -1567,6 +1567,68 @@ def _load_pedal_spans_for_eval(
     return spans
 
 
+def _probe_audio_duration_sec(audio_path: Path) -> float | None:
+    """Return audio duration in seconds via soundfile.info(), falling back to ffprobe."""
+    if not audio_path.is_file():
+        return None
+    try:
+        import soundfile as sf
+
+        info = sf.info(str(audio_path))
+        if info.frames > 0 and info.samplerate > 0:
+            return float(info.frames) / float(info.samplerate)
+    except Exception:
+        pass
+    import shutil
+    import subprocess
+
+    ffprobe_exe = shutil.which("ffprobe")
+    if ffprobe_exe:
+        try:
+            proc = subprocess.run(
+                [
+                    ffprobe_exe,
+                    "-v", "error",
+                    "-show_entries", "format=duration",
+                    "-of", "default=noprint_wrappers=1:nokey=1",
+                    str(audio_path),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                val = float(proc.stdout.strip())
+                if val > 0:
+                    return val
+        except Exception:
+            pass
+    return None
+
+
+def check_mp3_wav_duration_match(
+    wav_path: Path,
+    mp3_path: Path | None,
+    max_diff_sec: float = 1.5,
+) -> dict:
+    """Verify sibling MP3 deliverable duration matches WAV within `max_diff_sec` when MP3 exists."""
+    if mp3_path is None or not mp3_path.is_file():
+        return {"mp3_present": False, "mp3_duration_ok": True, "mp3_dur_sec": None, "wav_dur_sec": None}
+    wav_dur = _probe_audio_duration_sec(wav_path)
+    mp3_dur = _probe_audio_duration_sec(mp3_path)
+    ok = (
+        wav_dur is not None
+        and mp3_dur is not None
+        and abs(mp3_dur - wav_dur) <= max_diff_sec
+    )
+    return {
+        "mp3_present": True,
+        "mp3_duration_ok": bool(ok),
+        "mp3_dur_sec": round(mp3_dur, 2) if mp3_dur is not None else None,
+        "wav_dur_sec": round(wav_dur, 2) if wav_dur is not None else None,
+    }
+
+
 def main() -> None:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -1852,6 +1914,8 @@ def main() -> None:
     xml_ok = Path(args.xml).is_file() and Path(args.xml).stat().st_size > 200
     midi_ok = Path(args.midi).is_file() and Path(args.midi).stat().st_size > 100
     cal_wav_ok = Path(args.cal_audio).is_file() and Path(args.cal_audio).stat().st_size > 1000
+    cal_mp3_path = Path(args.cal_audio).with_suffix(".mp3") if cal_wav_ok else None
+    mp3_dur_check = check_mp3_wav_duration_match(Path(args.cal_audio), cal_mp3_path)
     plan_ok = Path(args.dynamics_plan).is_file() and Path(args.dynamics_csv).is_file()
     ab_ok = bool(args.ab_dir) and Path(args.ab_dir).is_dir() and any(Path(args.ab_dir).glob("AB_*.wav"))
 
@@ -1935,9 +1999,20 @@ def main() -> None:
         "s4_r1_static_dynamics": (evaluate_s4_r1_static_dynamics(placeholder_only, rh_med, lh_med, lh_max, unclosed_wedges, eval_rubric=dyn_rubric), {"rh_med": rh_med, "lh_med": lh_med, "lh_max": lh_max, "unclosed_wedges": unclosed_wedges}),
         "s4_r2_acoustic_match": (evaluate_s4_r2_acoustic_match(nan_inf, pk_db, tail_snr, env_corr), {"nan_inf": nan_inf, "peak_dBFS": round(pk_db, 2), "tail_snr_dB": round(tail_snr, 1), "envelope_corr_r": round(env_corr, 3), "median_lh_err_dB": round(med_lh_err, 2), "median_rh_err_dB": round(med_rh_err, 2), "band_20_150_pct_diff": round(band_150_diff, 2)}),
         "s5_deliverables_complete": (
-            "PASS" if ((pdf_ok or args.skip_pdf) and xml_ok and midi_ok and cal_wav_ok and ab_ok)
-            else ("WARN" if ((pdf_ok or args.skip_pdf) and xml_ok and midi_ok and cal_wav_ok) else "FAIL"),
-            {"pdf_ok": pdf_ok, "pdf_skipped": bool(args.skip_pdf), "xml_ok": xml_ok, "midi_ok": midi_ok, "cal_wav_ok": cal_wav_ok, "ab_excerpts_ok": ab_ok},
+            "FAIL" if (mp3_dur_check["mp3_present"] and not mp3_dur_check["mp3_duration_ok"])
+            else (
+                "PASS" if ((pdf_ok or args.skip_pdf) and xml_ok and midi_ok and cal_wav_ok and ab_ok)
+                else ("WARN" if ((pdf_ok or args.skip_pdf) and xml_ok and midi_ok and cal_wav_ok) else "FAIL")
+            ),
+            {
+                "pdf_ok": pdf_ok,
+                "pdf_skipped": bool(args.skip_pdf),
+                "xml_ok": xml_ok,
+                "midi_ok": midi_ok,
+                "cal_wav_ok": cal_wav_ok,
+                "ab_excerpts_ok": ab_ok,
+                **mp3_dur_check,
+            },
         ),
     }
 
