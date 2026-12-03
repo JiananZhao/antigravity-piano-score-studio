@@ -2178,6 +2178,8 @@ def reconcile_cross_bar_ties(
 
             v1 = _prune_orphan_stops(v1, 0)
             v2_list = _prune_orphan_stops(v2_list, 1)
+            if not v1 and v2_list and not any(seg.tie_stop for ev in v2_list for seg in ev.segs):
+                v1, v2_list = v2_list, []
             v2 = v2_list if v2_list else None
             bar_voices[(b, staff)] = (v1, v2)
 
@@ -2975,9 +2977,12 @@ def main() -> None:
                         ET.SubElement(odir_s, "staff").text = str(disp_st)
 
             v1_atoms, v2_atoms = bar_atoms_cache[(b, staff)]
-            write_atoms(v1_atoms, v_id1, "up" if v2_atoms else None)
-            if v2_atoms:
-                ET.SubElement(ET.SubElement(m_el, "backup"), "duration").text = str(bar_len)
+            if v1_atoms:
+                write_atoms(v1_atoms, v_id1, "up" if v2_atoms else None)
+                if v2_atoms:
+                    ET.SubElement(ET.SubElement(m_el, "backup"), "duration").text = str(bar_len)
+                    write_atoms(v2_atoms, v_id2, "down")
+            elif v2_atoms:
                 write_atoms(v2_atoms, v_id2, "down")
 
         emit_staff(rh_v1, rh_v2, 1, 1, 2)
