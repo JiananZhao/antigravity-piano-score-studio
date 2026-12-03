@@ -186,25 +186,26 @@ def test_e3_cross_staff_dp_avoids_same_onset_collision_with_rh_chord(tmp_path: P
     )
     assert chosen_collide[1] == 2, f"Same-onset 2nd/unison collision with RH must block cross-staff, got {chosen_collide}"
 
-    # Full Stage 3 test: LH plays A3 (beat 1), then G4+G5 / D5+G5 (beats 2-3) while RH plays A5/C6/A6, then C3 (beat 4).
-    # Stage 3 must prefer switching Staff 2 to Treble clef for beats 2-3 rather than dumping LH into Staff 1!
+    # Full Stage 3 test (PR-E8 barline-only >=2-bar clef policy):
+    # Bar 1: LH in bass register; Bars 2-3: LH plays G4+G5 / D5+G5 while RH plays A5/C6/A6; Bar 4: LH returns to C3.
+    # Stage 3 must switch Staff 2 to Treble clef at the Bar 2 barline rather than dumping LH into Staff 1!
     tuples = [
-        # RH high chords on Staff 1
-        (0, 4, 81, 75), (0, 4, 84, 75), (0, 4, 88, 75),
-        (4, 4, 81, 80), (4, 4, 84, 80), (4, 4, 93, 80),
-        (8, 4, 83, 80), (8, 4, 86, 80), (8, 4, 95, 80),
-        (12, 4, 76, 75), (12, 4, 79, 75),
-        # LH rising into G4+G5 / D5+G5 on beats 2-3 then returning to C3 on beat 4
-        (0, 4, 57, 70),
-        (4, 4, 67, 72), (4, 4, 79, 72),
-        (8, 4, 74, 72), (8, 4, 79, 72),
-        (12, 4, 48, 74),
+        # Bar 1: Bass LH + Treble RH
+        (0, 16, 48, 72), (0, 16, 76, 75), (0, 16, 79, 75),
+        # Bar 2: LH high accompaniment G4+G5 / D5+G5 under RH A5/C6/A6
+        (16, 8, 67, 72), (16, 8, 79, 72), (16, 8, 81, 80), (16, 8, 84, 80), (16, 8, 93, 80),
+        (24, 8, 74, 72), (24, 8, 79, 72), (24, 8, 83, 80), (24, 8, 86, 80), (24, 8, 95, 80),
+        # Bar 3: LH stays in high treble register (>= 2 bars)
+        (32, 8, 67, 72), (32, 8, 79, 72), (32, 8, 81, 80), (32, 8, 84, 80), (32, 8, 93, 80),
+        (40, 8, 74, 72), (40, 8, 79, 72), (40, 8, 83, 80), (40, 8, 86, 80), (40, 8, 95, 80),
+        # Bar 4: LH returns to bass C3
+        (48, 16, 48, 74), (48, 16, 76, 75), (48, 16, 79, 75),
     ]
     mid_p = tmp_path / "lh_rh_collide.mid"
     wav_p = tmp_path / "silence.wav"
     xml_p = tmp_path / "lh_rh_collide.musicxml"
     _write_score_midi(mid_p, tuples, bpm=64.0)
-    sf.write(str(wav_p), np.zeros((4000 * 6, 2), dtype=np.float32), 4000, subtype="PCM_16")
+    sf.write(str(wav_p), np.zeros((4000 * 20, 2), dtype=np.float32), 4000, subtype="PCM_16")
 
     monkeypatch.setattr(sys, "argv", [
         "stage3_engrave_study_score.py",
@@ -217,12 +218,12 @@ def test_e3_cross_staff_dp_avoids_same_onset_collision_with_rh_chord(tmp_path: P
     root = ET.parse(xml_p).getroot()
     led = egr.evaluate_ledger_lines_and_octave_shifts(root)
     assert led["notes_gt3_ledger_lines"] == 0, f"Expected 0 excess ledger notes, got {led}"
-    # Verify Staff 2 switched to Treble clef instead of dumping colliding LH notes onto Staff 1
-    m1 = root.find(".//part/measure[@number='1']")
-    assert m1 is not None
-    s2_clefs = [c.findtext("sign") for c in m1.findall(".//attributes/clef") if c.attrib.get("number") == "2"]
-    assert "G" in s2_clefs, f"Expected native Staff 2 Treble clef switch instead of colliding cross-staff, got {s2_clefs}"
-    lh_on_s1 = sum(1 for n in m1.findall("note") if n.find("rest") is None and n.findtext("voice") in ("5", "6") and n.findtext("staff") == "1")
+    # Verify Staff 2 switched to Treble clef at Bar 2 barline instead of dumping colliding LH notes onto Staff 1
+    m2 = root.find(".//part/measure[@number='2']")
+    assert m2 is not None
+    s2_clefs = [c.findtext("sign") for c in m2.findall(".//attributes/clef") if c.attrib.get("number") == "2"]
+    assert "G" in s2_clefs, f"Expected native Staff 2 Treble clef switch at Bar 2 barline, got {s2_clefs}"
+    lh_on_s1 = sum(1 for n in root.findall(".//part/measure/note") if n.find("rest") is None and n.findtext("voice") in ("5", "6") and n.findtext("staff") == "1")
     assert lh_on_s1 == 0, f"Expected 0 colliding LH notes on Staff 1, got {lh_on_s1}"
 
 
@@ -352,7 +353,8 @@ def test_e3_lake_real_midi_bar43_bar53_54_and_pedal_anchors(tmp_path: Path) -> N
         1 for n in root.findall(".//part/measure/note")
         if n.find("rest") is None and n.findtext("voice") in ("5", "6") and n.findtext("staff") == "1"
     )
-    assert lh_s1_total <= 20, f"Expected low LH cross-staff count with collision-aware DP, got {lh_s1_total}"
+    # PR-E8 barline-only clefs eliminate mid-bar clef switches in Bars 4/43 via clean cross-staff notes
+    assert lh_s1_total <= 25, f"Expected low LH cross-staff count with collision-aware DP, got {lh_s1_total}"
 
     # Zero excess ledger lines & zero unclosed octave shifts
     led_eval = egr.evaluate_ledger_lines_and_octave_shifts(root)

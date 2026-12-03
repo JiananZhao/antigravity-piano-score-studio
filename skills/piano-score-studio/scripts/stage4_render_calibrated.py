@@ -450,27 +450,103 @@ def apply_natural_hall_reverb(
     return dry_gain * sig + wet_mix * wet
 
 
-def export_mp3_from_wav(wav_path: Path, mp3_path: Path, bitrate: str = "320k") -> Path | None:
-    """Convert rendered WAV deliverable to high-quality MP3 via ffmpeg when available."""
+def _audio_duration_sec(audio_path: Path) -> float | None:
+    """Return audio duration in seconds via soundfile.info(), falling back to ffprobe."""
+    if not audio_path.is_file():
+        return None
+    try:
+        info = sf.info(str(audio_path))
+        if info.frames > 0 and info.samplerate > 0:
+            return float(info.frames) / float(info.samplerate)
+    except Exception:
+        pass
+    ffprobe_exe = shutil.which("ffprobe")
+    if ffprobe_exe:
+        try:
+            proc = subprocess.run(
+                [
+                    ffprobe_exe,
+                    "-v", "error",
+                    "-show_entries", "format=duration",
+                    "-of", "default=noprint_wrappers=1:nokey=1",
+                    str(audio_path),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                val = float(proc.stdout.strip())
+                if val > 0:
+                    return val
+        except Exception:
+            pass
+    return None
+
+
+def export_mp3_from_wav(
+    wav_path: Path,
+    mp3_path: Path,
+    bitrate: str = "320k",
+    max_dur_diff_sec: float = 1.5,
+) -> Path | None:
+    """Convert rendered WAV deliverable to high-quality MP3 via ffmpeg with duration verification."""
     ffmpeg_exe = shutil.which("ffmpeg")
     if not ffmpeg_exe or not wav_path.is_file():
         return None
-    cmd = [
-        ffmpeg_exe,
-        "-y",
-        "-i", str(wav_path),
-        "-codec:a", "libmp3lame",
-        "-b:a", bitrate,
-        str(mp3_path),
-    ]
-    try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
-    except subprocess.TimeoutExpired:
-        print(f"[WARN] ffmpeg MP3 export timed out for {wav_path.name}; skipping MP3.")
-        return None
-    if proc.returncode == 0 and mp3_path.is_file() and mp3_path.stat().st_size > 0:
+    wav_dur = _audio_duration_sec(wav_path)
+
+    def _run_encode(src_wav: Path) -> tuple[bool, float | None, int]:
+        cmd = [
+            ffmpeg_exe,
+            "-y",
+            "-i", str(src_wav),
+            "-vn",
+            "-codec:a", "libmp3lame",
+            "-b:a", bitrate,
+            str(mp3_path),
+        ]
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+        except subprocess.TimeoutExpired:
+            print(f"[WARN] ffmpeg MP3 export timed out for {src_wav.name}; skipping MP3.")
+            return False, None, -1
+        if proc.returncode != 0 or not mp3_path.is_file() or mp3_path.stat().st_size == 0:
+            return False, None, int(proc.returncode)
+        mp3_dur = _audio_duration_sec(mp3_path)
+        if wav_dur is not None and mp3_dur is not None and abs(mp3_dur - wav_dur) > max_dur_diff_sec:
+            return False, mp3_dur, int(proc.returncode)
+        return True, mp3_dur, int(proc.returncode)
+
+    ok, mp3_dur, rc = _run_encode(wav_path)
+    if ok:
         return mp3_path
-    print(f"[WARN] ffmpeg MP3 export failed (code={proc.returncode}); keeping WAV deliverable only.")
+
+    # Retry once via clean PCM_16 intermediate WAV if 24-bit WAV transcoding truncated or failed
+    if wav_dur is not None and mp3_dur is not None:
+        print(
+            f"[WARN] MP3 duration mismatch ({mp3_dur:.2f}s vs WAV {wav_dur:.2f}s); "
+            f"retrying via PCM_16 intermediate..."
+        )
+    else:
+        print(f"[WARN] ffmpeg MP3 export failed (code={rc}); retrying via PCM_16 intermediate...")
+
+    tmp_wav = mp3_path.with_suffix(".tmp_pcm16.wav")
+    try:
+        data, sr = sf.read(str(wav_path), dtype="float32")
+        sf.write(str(tmp_wav), data, sr, subtype="PCM_16")
+        ok2, mp3_dur2, rc2 = _run_encode(tmp_wav)
+        if ok2:
+            return mp3_path
+        print(
+            f"[WARN] MP3 export retry failed (code={rc2}, mp3_dur={mp3_dur2}, wav_dur={wav_dur}); "
+            f"removing corrupt MP3 and keeping WAV deliverable only."
+        )
+    except Exception as exc:
+        print(f"[WARN] PCM_16 fallback failed ({exc}); keeping WAV deliverable only.")
+    finally:
+        tmp_wav.unlink(missing_ok=True)
+    mp3_path.unlink(missing_ok=True)
     return None
 
 

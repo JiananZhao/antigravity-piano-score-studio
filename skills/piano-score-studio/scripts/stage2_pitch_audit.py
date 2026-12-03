@@ -124,14 +124,15 @@ def parse_midi_onsets(
     out: list[dict] = []
     for tr_idx, track in enumerate(mid.tracks):
         abs_tick = 0
+        active: dict[int, list[dict]] = {}
         for msg in track:
             abs_tick += msg.time
+            score_q = (abs_tick / float(tpb)) - pickup_offset_q
+            if tempo_map is not None:
+                t_cur = float(tempo_map.q_to_sec(score_q))
+            else:
+                t_cur = float(first_downbeat) + score_q * q_sec
             if msg.type == "note_on" and msg.velocity > 0:
-                score_q = (abs_tick / float(tpb)) - pickup_offset_q
-                if tempo_map is not None:
-                    t_on = float(tempo_map.q_to_sec(score_q))
-                else:
-                    t_on = float(first_downbeat) + score_q * q_sec
                 if score_q < -1e-6:
                     measure = 0
                     beat = ((score_q + bar_quarters) / beat_quarters) + 1.0
@@ -141,14 +142,22 @@ def parse_midi_onsets(
                 staff = 1 if int(msg.note) >= 60 else 2
                 if len(mid.tracks) >= 3 and tr_idx in (1, 2):
                     staff = tr_idx
-                out.append({
+                entry = {
                     "measure": measure,
                     "beat": round(max(1.0, beat), 3),
-                    "t_on": t_on,
+                    "t_on": t_cur,
+                    "dur_sec": None,
                     "midi": int(msg.note),
                     "name": f"{PC_NAMES[int(msg.note) % 12]}{int(msg.note) // 12 - 1}",
                     "staff": staff,
-                })
+                }
+                out.append(entry)
+                active.setdefault(int(msg.note), []).append(entry)
+            elif msg.type == "note_off" or (msg.type == "note_on" and msg.velocity == 0):
+                stack = active.get(int(msg.note))
+                if stack:
+                    entry = stack.pop(0)
+                    entry["dur_sec"] = round(max(0.0, t_cur - float(entry["t_on"])), 4)
     out.sort(key=lambda n: (n["t_on"], n["midi"]))
     return out
 
@@ -201,6 +210,10 @@ def audit_extreme_register_outliers(
     ghost_og_db: float = 3.0,
     weak_snr_db: float = 10.0,
     overtone_f0_gap_db: float = 12.0,
+    isolated_high_min_midi: int = 93,
+    isolated_high_max_dur_sec: float = 0.08,
+    isolated_high_neighbor_window_sec: float = 2.0,
+    isolated_high_neighbor_min_midi: int = 84,
 ) -> tuple[list[dict], list[dict]]:
     """PR-C: Acoustic-evidence audit for isolated extreme-register outliers (no hardcoded pitch ceiling).
 
@@ -229,11 +242,34 @@ def audit_extreme_register_outliers(
         midi = int(n["midi"])
         is_high_out = midi > (p90 + isolation_semitones)
         is_low_out = midi < (p10 - isolation_semitones)
-        if not (is_high_out or is_low_out):
+        t_on = float(n["t_on"])
+        note_dur = n.get("raw_dur_sec")
+        if note_dur is None:
+            note_dur = n.get("dur_sec")
+        high_neighbors_2s = sum(
+            1
+            for k in range(n_tot)
+            if k != idx
+            and abs(float(notes[k]["t_on"]) - t_on) <= isolated_high_neighbor_window_sec
+            and int(notes[k]["midi"]) >= isolated_high_neighbor_min_midi
+        )
+        time_local_pitches = [
+            int(notes[k]["midi"])
+            for k in range(n_tot)
+            if k != idx and abs(float(notes[k]["t_on"]) - t_on) <= isolated_high_neighbor_window_sec
+        ]
+        isolated_high_glitch = (
+            midi >= isolated_high_min_midi
+            and note_dur is not None
+            and float(note_dur) <= isolated_high_max_dur_sec
+            and high_neighbors_2s == 0
+            and bool(time_local_pitches)
+            and (midi - max(time_local_pitches)) >= 18
+        )
+        if not (is_high_out or is_low_out or isolated_high_glitch):
             continue
 
         # Must be genuinely isolated in time+pitch (not part of a real high/low melodic phrase or chord)
-        t_on = float(n["t_on"])
         has_pitch_neighbor = any(
             k != idx
             and abs(float(notes[k]["t_on"]) - t_on) <= neighbor_window_sec
@@ -268,10 +304,9 @@ def audit_extreme_register_outliers(
         overtone_ghost = overtone_of is not None and (
             (float(overtone_of.get("f0_db", -80.0)) - f0_db) >= overtone_f0_gap_db or og_db < (ghost_og_db + 3.0)
         )
-        # PR-C2 safe deletion policy: only delete when explicitly explained as an overtone of a
-        # simultaneous stronger lower note; weak non-overtone outliers are flagged without deletion
-        # so genuinely soft (pp) high-register notes are never lost.
-        if overtone_ghost:
+        # PR-C2 / PR-E8 safe deletion policy: delete when explained as an overtone of a simultaneous
+        # stronger lower note OR an ultra-short completely isolated extreme-high harmonic glitch.
+        if overtone_ghost or isolated_high_glitch:
             verdict = "CONFIRMED_REGISTER_GHOST"
         elif weak_acoustic:
             verdict = "SUSPECT_WEAK_OUTLIER"
@@ -287,10 +322,12 @@ def audit_extreme_register_outliers(
             "direction": "high" if is_high_out else "low",
             "local_p90": round(p90, 1),
             "local_p10": round(p10, 1),
+            "dur_sec": round(float(note_dur), 4) if note_dur is not None else None,
+            "high_neighbors_2s": int(high_neighbors_2s),
             "f0_db": f0_db,
             "snr_db": snr_db,
             "og_db": og_db,
-            "overtone_of": overtone_of.get("name") if overtone_of else None,
+            "overtone_of": overtone_of.get("name") if overtone_of else ("isolated_high_glitch" if isolated_high_glitch else None),
             "verdict": verdict,
         }
         outliers.append(item)
@@ -333,13 +370,21 @@ def match_raw_onset_times(
             sec += mido.tick2second(target_tick - cur_tk, tpb, cur_tempo)
         return sec
 
-    raw_by_pitch: dict[int, list[float]] = {}
+    raw_by_pitch: dict[int, list[list]] = {}
     for tr in mid.tracks:
         tk = 0
+        active_raw: dict[int, list[list]] = {}
         for msg in tr:
             tk += msg.time
             if msg.type == "note_on" and msg.velocity > 0:
-                raw_by_pitch.setdefault(int(msg.note), []).append(tick_to_sec(tk))
+                pair = [tick_to_sec(tk), None]
+                raw_by_pitch.setdefault(int(msg.note), []).append(pair)
+                active_raw.setdefault(int(msg.note), []).append(pair)
+            elif msg.type == "note_off" or (msg.type == "note_on" and msg.velocity == 0):
+                stack = active_raw.get(int(msg.note))
+                if stack:
+                    pair = stack.pop(0)
+                    pair[1] = round(max(0.0, tick_to_sec(tk) - float(pair[0])), 4)
 
     matched = 0
     for n in notes:
@@ -347,9 +392,11 @@ def match_raw_onset_times(
         if not cands:
             continue
         t_q = float(n["t_on"])
-        best_t = min(cands, key=lambda t_r: abs(t_r - t_q))
-        if abs(best_t - t_q) <= max_shift_sec:
-            n["t_eval"] = float(best_t)
+        best_pair = min(cands, key=lambda pr: abs(pr[0] - t_q))
+        if abs(best_pair[0] - t_q) <= max_shift_sec:
+            n["t_eval"] = float(best_pair[0])
+            if best_pair[1] is not None:
+                n["raw_dur_sec"] = float(best_pair[1])
             matched += 1
     return matched
 

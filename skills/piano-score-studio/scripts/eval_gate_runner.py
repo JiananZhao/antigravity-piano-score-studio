@@ -951,6 +951,90 @@ def evaluate_sustain_ratio(
     }
 
 
+
+def evaluate_problematic_clef_changes(root: ET.Element, min_hold_bars: int = 2) -> dict:
+    """PR-E8: Count only problematic clef changes:
+    1) Mid-bar clef changes (appearing after at least one <note> inside a measure), and
+    2) Short-lived barline clef switches held for fewer than `min_hold_bars` measures.
+    Valid barline clef switches held >= `min_hold_bars` (e.g. LH treble clef for Bars 5-8) count as 0.
+    """
+    measures = root.findall(".//part/measure")
+    mid_bar_changes = 0
+    short_flickers = 0
+    total_changes = 0
+    active_clef: dict[str, str] = {}
+    clef_start_idx: dict[str, int] = {}
+    clef_is_initial: dict[str, bool] = {}
+
+    for m_idx, m in enumerate(measures):
+        seen_note = False
+        for el in list(m):
+            if el.tag == "note":
+                seen_note = True
+            elif el.tag == "attributes":
+                for cl in el.findall("clef"):
+                    st = (cl.attrib.get("number") or "1").strip()
+                    sign = (cl.findtext("sign") or "").strip()
+                    if not sign:
+                        continue
+                    if st not in active_clef:
+                        active_clef[st] = sign
+                        clef_start_idx[st] = m_idx
+                        clef_is_initial[st] = True
+                        continue
+                    if sign == active_clef[st]:
+                        continue
+                    total_changes += 1
+                    if seen_note:
+                        mid_bar_changes += 1
+                    else:
+                        if not clef_is_initial.get(st, True):
+                            held_bars = m_idx - clef_start_idx.get(st, m_idx)
+                            if held_bars < int(min_hold_bars):
+                                short_flickers += 1
+                    active_clef[st] = sign
+                    clef_start_idx[st] = m_idx
+                    clef_is_initial[st] = False
+
+    problematic = mid_bar_changes + short_flickers
+    return {
+        "problematic_clef_changes": problematic,
+        "mid_bar_clef_changes": mid_bar_changes,
+        "short_clef_flickers": short_flickers,
+        "total_clef_changes": total_changes,
+    }
+
+def evaluate_max_voices_per_hand(root: ET.Element) -> int:
+    """Count maximum simultaneous voices per hand across all measures.
+
+    When grand-staff hand voice numbering is present (RH voices 1-4, LH voices 5-8),
+    voices are grouped by hand rather than `<staff>` so cross-staff notes (e.g. LH voice 5
+    rendered on Staff 1) do not trigger false 3-voice failures, while a genuine 3rd voice on
+    either hand (e.g. RH voices 1/2/3 or LH voices 5/6/7) still fails strictly.
+    """
+    measures = root.findall(".//part/measure")
+    if not measures:
+        return 1
+    has_lh_voices = any(
+        (v.text or "").strip().isdigit() and int((v.text or "").strip()) >= 5
+        for v in root.findall(".//part/measure/note/voice")
+    )
+    max_v = 1
+    for m in measures:
+        vh1, vh2 = set(), set()
+        for el in m.findall("note"):
+            v_str = (el.findtext("voice") or "1").strip()
+            st_str = (el.findtext("staff") or "1").strip()
+            if has_lh_voices:
+                v_int = int(v_str) if v_str.isdigit() else 1
+                hand = 2 if v_int >= 5 else 1
+            else:
+                hand = 2 if st_str == "2" else 1
+            (vh1 if hand == 1 else vh2).add(v_str)
+        max_v = max(max_v, len(vh1), len(vh2))
+    return max_v
+
+
 def count_spurious_16_32_notes(root: ET.Element, selected_grid: int) -> int:
     """Count spurious 16th/32nd notes in MusicXML.
 
@@ -1483,6 +1567,68 @@ def _load_pedal_spans_for_eval(
     return spans
 
 
+def _probe_audio_duration_sec(audio_path: Path) -> float | None:
+    """Return audio duration in seconds via soundfile.info(), falling back to ffprobe."""
+    if not audio_path.is_file():
+        return None
+    try:
+        import soundfile as sf
+
+        info = sf.info(str(audio_path))
+        if info.frames > 0 and info.samplerate > 0:
+            return float(info.frames) / float(info.samplerate)
+    except Exception:
+        pass
+    import shutil
+    import subprocess
+
+    ffprobe_exe = shutil.which("ffprobe")
+    if ffprobe_exe:
+        try:
+            proc = subprocess.run(
+                [
+                    ffprobe_exe,
+                    "-v", "error",
+                    "-show_entries", "format=duration",
+                    "-of", "default=noprint_wrappers=1:nokey=1",
+                    str(audio_path),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                val = float(proc.stdout.strip())
+                if val > 0:
+                    return val
+        except Exception:
+            pass
+    return None
+
+
+def check_mp3_wav_duration_match(
+    wav_path: Path,
+    mp3_path: Path | None,
+    max_diff_sec: float = 1.5,
+) -> dict:
+    """Verify sibling MP3 deliverable duration matches WAV within `max_diff_sec` when MP3 exists."""
+    if mp3_path is None or not mp3_path.is_file():
+        return {"mp3_present": False, "mp3_duration_ok": True, "mp3_dur_sec": None, "wav_dur_sec": None}
+    wav_dur = _probe_audio_duration_sec(wav_path)
+    mp3_dur = _probe_audio_duration_sec(mp3_path)
+    ok = (
+        wav_dur is not None
+        and mp3_dur is not None
+        and abs(mp3_dur - wav_dur) <= max_diff_sec
+    )
+    return {
+        "mp3_present": True,
+        "mp3_duration_ok": bool(ok),
+        "mp3_dur_sec": round(mp3_dur, 2) if mp3_dur is not None else None,
+        "wav_dur_sec": round(wav_dur, 2) if wav_dur is not None else None,
+    }
+
+
 def main() -> None:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -1540,8 +1686,8 @@ def main() -> None:
     beat_type = int(root.findtext(".//attributes/time/beat-type", "4"))
     full_bar_units = (args.beats_per_bar * divisions * 4) // beat_type
     beat_units = max(1, (divisions * 4) // beat_type)
-    clefs = root.findall(".//clef")
-    mid_clef_changes = max(0, len(clefs) - 2)
+    clef_eval = evaluate_problematic_clef_changes(root, min_hold_bars=2)
+    mid_clef_changes = int(clef_eval["problematic_clef_changes"])
     visible_rests = sum(1 for n in root.findall(".//note") if n.find("rest") is not None and n.attrib.get("print-object") != "no")
     types = Counter(el.text for el in root.findall(".//note/type"))
     selected_grid = int((stage1_cal.get("calibration") or {}).get("grid", 2))
@@ -1549,7 +1695,7 @@ def main() -> None:
     total_syms = max(1, sum(types.values()))
     spurious_pct = 100.0 * spurious_16_32 / total_syms
 
-    max_voices_per_hand = 1
+    max_voices_per_hand = evaluate_max_voices_per_hand(root)
     dur_errors = 0
     pickup_aligned = True
     pickup_exceeds_half_bar_xml = False
@@ -1604,7 +1750,7 @@ def main() -> None:
         for (st_k, v_k, on_k), grp in chords.items():
             all_chords[(m_num, st_k, v_k, on_k)] = grp
 
-        max_voices_per_hand = max(max_voices_per_hand, len(vh1), len(vh2))
+        # max_voices_per_hand is computed by hand via evaluate_max_voices_per_hand(root)
         if is_pickup:
             uniq = set(vdur.values())
             max_pickup_units = max(1, full_bar_units // 2)
@@ -1768,6 +1914,8 @@ def main() -> None:
     xml_ok = Path(args.xml).is_file() and Path(args.xml).stat().st_size > 200
     midi_ok = Path(args.midi).is_file() and Path(args.midi).stat().st_size > 100
     cal_wav_ok = Path(args.cal_audio).is_file() and Path(args.cal_audio).stat().st_size > 1000
+    cal_mp3_path = Path(args.cal_audio).with_suffix(".mp3") if cal_wav_ok else None
+    mp3_dur_check = check_mp3_wav_duration_match(Path(args.cal_audio), cal_mp3_path)
     plan_ok = Path(args.dynamics_plan).is_file() and Path(args.dynamics_csv).is_file()
     ab_ok = bool(args.ab_dir) and Path(args.ab_dir).is_dir() and any(Path(args.ab_dir).glob("AB_*.wav"))
 
@@ -1793,7 +1941,7 @@ def main() -> None:
         "s1_grid_cleanliness": ("PASS" if spurious_pct < s1_sp16_pass else ("WARN" if spurious_pct <= s1_sp16_warn else "FAIL"), {"spurious_16_32_pct": round(spurious_pct, 2)}),
         "s2_clash_ghost_audit": ("PASS" if pitch_audit["confirmed_ghost_count"] == 0 else "FAIL", {"confirmed_ghosts": pitch_audit["confirmed_ghost_count"]}),
         "s2_out_of_scale_verify": ("PASS" if pitch_audit["out_of_scale_checked_pct"] == 100.0 else "FAIL", {"oos_count": pitch_audit["out_of_scale_count"], "weak_oos": pitch_audit["weak_out_of_scale_count"]}),
-        "s3_r1_clefs_voices": ("PASS" if (mid_clef_changes <= s3_clef_pass and max_voices_per_hand <= 2) else ("WARN" if mid_clef_changes <= max(4, s3_clef_pass + 2) and max_voices_per_hand <= 2 else "FAIL"), {"mid_clef_changes": mid_clef_changes, "max_voices_per_hand": max_voices_per_hand}),
+        "s3_r1_clefs_voices": ("PASS" if (mid_clef_changes <= s3_clef_pass and max_voices_per_hand <= 2) else ("WARN" if mid_clef_changes <= max(4, s3_clef_pass + 2) and max_voices_per_hand <= 2 else "FAIL"), {"mid_clef_changes": mid_clef_changes, "mid_bar_clef_changes": clef_eval["mid_bar_clef_changes"], "short_clef_flickers": clef_eval["short_clef_flickers"], "total_clef_changes": clef_eval["total_clef_changes"], "max_voices_per_hand": max_voices_per_hand}),
         "s3_r1_rests_durations": (
             s3_rests_status,
             {
@@ -1851,9 +1999,20 @@ def main() -> None:
         "s4_r1_static_dynamics": (evaluate_s4_r1_static_dynamics(placeholder_only, rh_med, lh_med, lh_max, unclosed_wedges, eval_rubric=dyn_rubric), {"rh_med": rh_med, "lh_med": lh_med, "lh_max": lh_max, "unclosed_wedges": unclosed_wedges}),
         "s4_r2_acoustic_match": (evaluate_s4_r2_acoustic_match(nan_inf, pk_db, tail_snr, env_corr), {"nan_inf": nan_inf, "peak_dBFS": round(pk_db, 2), "tail_snr_dB": round(tail_snr, 1), "envelope_corr_r": round(env_corr, 3), "median_lh_err_dB": round(med_lh_err, 2), "median_rh_err_dB": round(med_rh_err, 2), "band_20_150_pct_diff": round(band_150_diff, 2)}),
         "s5_deliverables_complete": (
-            "PASS" if ((pdf_ok or args.skip_pdf) and xml_ok and midi_ok and cal_wav_ok and ab_ok)
-            else ("WARN" if ((pdf_ok or args.skip_pdf) and xml_ok and midi_ok and cal_wav_ok) else "FAIL"),
-            {"pdf_ok": pdf_ok, "pdf_skipped": bool(args.skip_pdf), "xml_ok": xml_ok, "midi_ok": midi_ok, "cal_wav_ok": cal_wav_ok, "ab_excerpts_ok": ab_ok},
+            "FAIL" if (mp3_dur_check["mp3_present"] and not mp3_dur_check["mp3_duration_ok"])
+            else (
+                "PASS" if ((pdf_ok or args.skip_pdf) and xml_ok and midi_ok and cal_wav_ok and ab_ok)
+                else ("WARN" if ((pdf_ok or args.skip_pdf) and xml_ok and midi_ok and cal_wav_ok) else "FAIL")
+            ),
+            {
+                "pdf_ok": pdf_ok,
+                "pdf_skipped": bool(args.skip_pdf),
+                "xml_ok": xml_ok,
+                "midi_ok": midi_ok,
+                "cal_wav_ok": cal_wav_ok,
+                "ab_excerpts_ok": ab_ok,
+                **mp3_dur_check,
+            },
         ),
     }
 
