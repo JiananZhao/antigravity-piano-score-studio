@@ -27,7 +27,12 @@
   "dynamics": {
     "pedal_style": "romantic_rubato",
     "target_rh_lh_diff_db": 2.5,
-    "lh_ceiling_vel": 100
+    "lh_ceiling_vel": 100,
+    "rh_ceiling_vel": 102,
+    "high_register_start_midi": 81,
+    "high_register_vel_cap": 88,
+    "high_register_max_rise_vel": 12,
+    "high_phrase_spike_limit": 16
   },
   "eval_rubric": {
     "s1_min_circular_r_pass": 0.5,
