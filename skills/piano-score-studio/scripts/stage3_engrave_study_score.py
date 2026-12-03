@@ -2079,6 +2079,13 @@ def reconcile_cross_bar_ties(
             same_span_ev.segs.append(seg)
             same_span_ev.segs.sort(key=lambda s: s.pitch)
         else:
+            # Never split a lone 1-slot (16th/32nd) segment into an isolated voice event
+            # where it would become an unbeamed spurious short note.
+            if ev.dur <= 1 and not any(
+                dev.slot + dev.dur == ev.slot or ev.slot + ev.dur == dev.slot
+                for dev in dst_list
+            ):
+                return False
             dst_list.append(ChordEvent(slot=ev.slot, dur=ev.dur, segs=[seg]))
             dst_list.sort(key=lambda e: e.slot)
         ev.segs.remove(seg)
