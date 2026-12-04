@@ -30,9 +30,12 @@
     "lh_ceiling_vel": 90,
     "rh_ceiling_vel": 94,
     "high_register_start_midi": 72,
-    "high_register_vel_cap": 74,
+    "high_register_vel_cap": 72,
+    "high_register_ramp_semitones": 4,
     "high_register_max_rise_vel": 8,
-    "high_phrase_spike_limit": 10
+    "high_phrase_spike_limit": 10,
+    "melody_phrase_spike_start_midi": 60,
+    "melody_phrase_spike_limit": 10
   },
   "eval_rubric": {
     "s1_min_circular_r_pass": 0.7,
