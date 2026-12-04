@@ -27,11 +27,12 @@ from stage3_engrave_study_score import (
 
 def test_pr37_enforce_tie_locked_cross_staff_prevents_mid_tie_staff_switch() -> None:
     """Bar 59 LH voice 5 G4 tie_start on staff 2 -> Bar 60 tie_stop moved to staff 1 must lock back to staff 2."""
+    # RenderedAtom.pitches schema from build_voice_atoms: (midi, tie_stop, tie_start, arpeggiate)
     # Bar 59: staff 2 voice 5 starts a tie on G4 (MIDI 67)
-    a59 = RenderedAtom(slot=12, dur=4, type_str="quarter", dotted=False, is_rest=False, print_object=True, pitches=[(67, True, False)])
+    a59 = RenderedAtom(slot=12, dur=4, type_str="quarter", dotted=False, is_rest=False, print_object=True, pitches=[(67, False, True, False)])
     # Bar 60: staff 2 voice 5 continues tie on G4, plus a following untied note
-    a60_tie = RenderedAtom(slot=0, dur=4, type_str="quarter", dotted=False, is_rest=False, print_object=True, pitches=[(67, False, True)])
-    a60_next = RenderedAtom(slot=4, dur=4, type_str="quarter", dotted=False, is_rest=False, print_object=True, pitches=[(69, False, False)])
+    a60_tie = RenderedAtom(slot=0, dur=4, type_str="quarter", dotted=False, is_rest=False, print_object=True, pitches=[(67, True, False, False)])
+    a60_next = RenderedAtom(slot=4, dur=4, type_str="quarter", dotted=False, is_rest=False, print_object=True, pitches=[(69, False, False, False)])
 
     bar_atoms_cache = {
         (59, 1): ([], []),
