@@ -35,7 +35,13 @@
     "high_register_max_rise_vel": 8,
     "high_phrase_spike_limit": 10,
     "melody_phrase_spike_start_midi": 60,
-    "melody_phrase_spike_limit": 10
+    "melody_phrase_spike_limit": 10,
+    "bass_register_end_midi": 52,
+    "bass_register_vel_cap": 78,
+    "bass_register_ramp_semitones": 6,
+    "bass_phrase_spike_limit": 10,
+    "arpeggio_shaping": true,
+    "phrase_arch_strength": 0.06
   },
   "eval_rubric": {
     "s1_min_circular_r_pass": 0.7,
