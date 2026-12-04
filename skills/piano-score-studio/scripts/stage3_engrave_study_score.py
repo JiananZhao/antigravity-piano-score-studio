@@ -2048,6 +2048,46 @@ def resolve_cross_hand_same_pitch_overlaps_bars(
                 break
     return fixed
 
+def enforce_tie_locked_cross_staff(
+    bar_atoms_cache: dict[tuple[int, int], tuple[list[RenderedAtom], list[RenderedAtom]]],
+    bar_display_staff: dict[tuple[int, int, int], int],
+    start_bar: int,
+    max_bar: int,
+) -> int:
+    """Lock bar_display_staff across every active tie chain so no tied note switches <staff> mid-tie."""
+    locked = 0
+    for st_native, v1_id, v2_id in ((1, 1, 2), (2, 5, 6)):
+        for v_idx, v_id in ((0, v1_id), (1, v2_id)):
+            open_tie_staff: dict[int, int] = {}
+            for b in range(start_bar, max_bar + 1):
+                pair = bar_atoms_cache.get((b, st_native))
+                if not pair:
+                    continue
+                atoms_list = pair[v_idx]
+                for a_idx, at in enumerate(atoms_list):
+                    if at.is_rest or not at.pitches:
+                        continue
+                    key = (b, v_id, a_idx)
+                    disp_st = bar_display_staff.get(key, st_native)
+                    locked_st: int | None = None
+                    for p_tup in at.pitches:
+                        p_midi, t_stop = p_tup[0], p_tup[1]
+                        if t_stop and p_midi in open_tie_staff:
+                            locked_st = open_tie_staff[p_midi]
+                            break
+                    if locked_st is not None and disp_st != locked_st:
+                        bar_display_staff[key] = locked_st
+                        disp_st = locked_st
+                        locked += 1
+                    for p_tup in at.pitches:
+                        p_midi, t_stop, t_start = p_tup[0], p_tup[1], p_tup[2]
+                        if t_stop and not t_start:
+                            open_tie_staff.pop(p_midi, None)
+                        if t_start:
+                            open_tie_staff[p_midi] = disp_st
+    return locked
+
+
 def reconcile_cross_bar_ties(
     bar_voices: dict[tuple[int, int], tuple[list[ChordEvent], list[ChordEvent] | None]],
     start_bar: int,
@@ -2664,6 +2704,11 @@ def main() -> None:
         )
         for key_bva, disp_st in zip(voice_item_keys[(st_native, v_id)], chosen_st):
             bar_display_staff[key_bva] = disp_st
+
+    # Pass 2b: Tie-locked cross-staff invariant — a tied note chain must never switch <staff>
+    # mid-tie (otherwise eval_gate_runner's (staff, pitch) tie matcher & engraving renderers see
+    # an unclosed tie_start on the old staff and an orphan tie_stop on the new staff).
+    enforce_tie_locked_cross_staff(bar_atoms_cache, bar_display_staff, start_bar, max_bar)
 
     # Pass 3: Collect real pitched note onsets on Staff 1 & Staff 2 for renderer-safe pedal anchoring,
     #         tied-note spans for tie-locked 8va/8vb planning, and precise V2 conflict flags per bar & staff.

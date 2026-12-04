@@ -52,6 +52,7 @@ from pedal_and_velocity import (
     fuse_transkun_velocities,
     load_confirmed_ghosts_from_audit,
     read_midi_pedal_events,
+    stabilize_repedal_sustain_catch,
     read_midi_performance_events,
     read_midi_soft_pedal_events,
     read_midi_soft_pedal_spans,
@@ -773,14 +774,22 @@ def main() -> None:
     pedal_release_t = max(t_end + 0.15, last_real_cc64_t, orig_sound_end - 0.5)
     render_total_samples = int(round((max(t_end, orig_sound_end) + 4.0) * rate))
 
+    repedal_ext, repedal_trim = 0, 0
+    if len(real_pedals) >= 2 and pedal_style != "dry_articulated":
+        repedal_ext, repedal_trim = stabilize_repedal_sustain_catch(notes, real_pedals, rate=rate)
     render_notes = _build_render_notes(notes)
     if len(real_pedals) >= 2:
         controllers = real_pedals + [
             {"sample": max(0, int(round(pedal_release_t * rate))), "channel": 1, "controller": 64, "value": 0}
         ]
+        repedal_tag = (
+            f", re-pedal catch: trimmed {repedal_trim} gaps / extended {repedal_ext} starved notes"
+            if (repedal_ext or repedal_trim)
+            else ""
+        )
         print(
             f"Stage 4 Pedaling: using {len(real_pedals)} real CC64 events from {Path(args.transkun_midi).name} "
-            f"(final release @ {pedal_release_t:.2f}s)"
+            f"(final release @ {pedal_release_t:.2f}s{repedal_tag})"
         )
     else:
         controllers = compute_dynamic_pedal_events(

@@ -151,6 +151,101 @@ def read_midi_pedal_events(midi_path: Path, rate: int = 48000) -> list[dict]:
     return events if has_press else []
 
 
+def stabilize_repedal_sustain_catch(
+    notes: Sequence[dict],
+    real_pedals: list[dict],
+    rate: int = 48000,
+    max_repedal_gap_sec: float = 0.35,
+    min_clear_sec: float = 0.045,
+    catch_margin_sec: float = 0.05,
+    pre_gap_window_sec: float = 0.05,
+) -> tuple[int, int]:
+    """Prevent neural-transcribed CC64 re-pedal gaps from choking accented downbeat notes.
+
+    Neural piano transcribers (e.g. Transkun) frequently predict 100-250ms CC64-UP->DOWN
+    re-pedal windows alongside short 40-100ms key-hold durations on downbeat chords. When a
+    note releases before CC64=127 arrives, the sampler's damper immediately cuts its sustain
+    tail. For short re-pedal gaps (<= max_repedal_gap_sec):
+      1. Tighten overly wide syncopated re-pedal gaps once new downbeat notes have struck,
+         preserving at least min_clear_sec (45ms) to clear prior harmony cleanly.
+      2. Extend starved notes attacking in [t_up - pre_gap_window_sec, t_down] so their
+         note_off crosses t_down + catch_margin_sec (capped before any same-pitch re-attack).
+
+    Mutates `notes` and `real_pedals` in place. Returns `(extended_notes, trimmed_gaps)`.
+    """
+    if not notes or len(real_pedals) < 2:
+        return 0, 0
+    cc64_indices = [
+        i for i, c in enumerate(real_pedals)
+        if int(c.get("controller", 64)) == 64
+    ]
+    if len(cc64_indices) < 2:
+        return 0, 0
+    cc64_indices.sort(key=lambda i: int(real_pedals[i]["sample"]))
+
+    # Extract UP (<64) -> DOWN (>=64) re-pedal gaps
+    gaps: list[tuple[int, float, int, float]] = []
+    up_idx: int | None = None
+    up_t: float = 0.0
+    for idx in cc64_indices:
+        val = int(real_pedals[idx]["value"])
+        t = float(real_pedals[idx]["sample"]) / float(rate)
+        if val < 64:
+            if up_idx is None:
+                up_idx = idx
+                up_t = t
+        else:
+            if up_idx is not None:
+                if 0.0 < (t - up_t) <= float(max_repedal_gap_sec):
+                    gaps.append((up_idx, up_t, idx, t))
+                up_idx = None
+    if not gaps:
+        return 0, 0
+
+    # Pre-index next onset of the same pitch to avoid overlapping re-attacks
+    by_pitch: dict[int, list[tuple[float, int]]] = {}
+    for ni, n in enumerate(notes):
+        by_pitch.setdefault(int(n["pitch"]), []).append((float(n["st"]), ni))
+    next_same_pitch_st: dict[int, float] = {}
+    for plist in by_pitch.values():
+        plist.sort(key=lambda x: x[0])
+        for k in range(len(plist) - 1):
+            next_same_pitch_st[plist[k][1]] = plist[k + 1][0]
+
+    trimmed_gaps = 0
+    extended_notes = 0
+    for _up_idx, t_up, down_idx, t_down in gaps:
+        # 1. Tighten syncopated re-pedal DOWN timestamp if new notes already struck inside the gap
+        in_gap_onsets = [
+            float(n["st"]) for n in notes
+            if t_up <= float(n["st"]) <= t_down
+        ]
+        t_down_eff = t_down
+        if in_gap_onsets:
+            first_new_st = min(in_gap_onsets)
+            desired_down = max(t_up + float(min_clear_sec), first_new_st + 0.030)
+            if desired_down < t_down - 0.005:
+                t_down_eff = desired_down
+                real_pedals[down_idx]["sample"] = max(0, int(round(t_down_eff * rate)))
+                trimmed_gaps += 1
+
+        # 2. Extend notes starting near/inside the gap that release before CC64=127 catches them
+        target_et = t_down_eff + float(catch_margin_sec)
+        for ni, n in enumerate(notes):
+            st = float(n["st"])
+            et = float(n["et"])
+            if (t_up - float(pre_gap_window_sec)) <= st <= t_down_eff and et < target_et:
+                cap_et = target_et
+                nxt = next_same_pitch_st.get(ni)
+                if nxt is not None:
+                    cap_et = min(cap_et, nxt - 0.015)
+                if cap_et > et + 1e-4:
+                    n["et"] = cap_et
+                    extended_notes += 1
+
+    return extended_notes, trimmed_gaps
+
+
 def read_midi_soft_pedal_events(midi_path: Path, rate: int = 48000) -> list[dict]:
     """Read raw CC67 (una corda / soft pedal) controller events from a performance MIDI."""
     import mido
