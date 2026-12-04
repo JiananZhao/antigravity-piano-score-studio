@@ -45,6 +45,7 @@ from audio_match import (
 )
 from pedal_and_velocity import (
     align_microtiming_to_transkun,
+    apply_phrase_expression_and_contrast,
     build_performance_notes_from_raw_midi,
     calibrate_chord_voicing_from_audio,
     closed_loop_velocity_calibration,
@@ -52,6 +53,8 @@ from pedal_and_velocity import (
     fuse_transkun_velocities,
     load_confirmed_ghosts_from_audit,
     read_midi_pedal_events,
+    resolve_expressiveness_controls,
+    shape_arpeggio_clusters,
     stabilize_repedal_sustain_catch,
     suppress_repedal_double_triggers,
     read_midi_performance_events,
@@ -570,6 +573,10 @@ def main() -> None:
     ap.add_argument("--pitch-audit", default=None, help="Optional Stage 2 pitch_audit.json for confirmed ghost removal on raw performance MIDI")
     ap.add_argument("--match-eq", default="on", choices=("on", "off"), help="Apply smooth 1/3-octave match EQ toward original timbre")
     ap.add_argument("--eq-strength", type=float, default=0.7, help="Match EQ strength (0.0..1.0; raised to 0.85 when CC67 soft-pedal ratio >= 0.3)")
+    ap.add_argument("--touch-softness", type=float, default=0.0, help="User macro knob (-1.0 crisper .. +1.0 softer/warmer touch)")
+    ap.add_argument("--dynamic-contrast", type=float, default=0.0, help="User macro knob (-1.0 flatter .. +1.0 wider dynamic contrast & phrase breathing)")
+    ap.add_argument("--bass-warmth", type=float, default=0.0, help="User macro knob (-1.0 punchier .. +1.0 warmer/tamed bass register)")
+    ap.add_argument("--pedal-clarity", type=float, default=0.0, help="User macro knob (-1.0 lush/wetter .. +1.0 cleaner/drier pedal & hall)")
     ap.add_argument("--config", default=None)
     ap.add_argument("--out-dir", required=True)
     args = ap.parse_args()
@@ -651,39 +658,26 @@ def main() -> None:
     profile = load_style_profile(args.style_profile) if args.style_profile else None
     dyn_cfg = (profile or {}).get("dynamics", {})
     pedal_style = str(dyn_cfg.get("pedal_style", "legato_harmonic"))
-    rh_ceiling_vel = int(dyn_cfg.get("rh_ceiling_vel", 94))
-    lh_ceiling_vel = int(dyn_cfg.get("lh_ceiling_vel", 90))
-    high_register_start_midi = (
-        int(dyn_cfg["high_register_start_midi"])
-        if dyn_cfg.get("high_register_start_midi") is not None
-        else None
+    expr = resolve_expressiveness_controls(
+        dyn_cfg,
+        touch_softness=args.touch_softness,
+        dynamic_contrast=args.dynamic_contrast,
+        bass_warmth=args.bass_warmth,
+        pedal_clarity=args.pedal_clarity,
     )
-    high_register_vel_cap = (
-        int(dyn_cfg["high_register_vel_cap"])
-        if dyn_cfg.get("high_register_vel_cap") is not None
-        else None
-    )
-    high_register_max_rise_vel = (
-        int(dyn_cfg["high_register_max_rise_vel"])
-        if dyn_cfg.get("high_register_max_rise_vel") is not None
-        else None
-    )
-    high_phrase_spike_limit = (
-        int(dyn_cfg["high_phrase_spike_limit"])
-        if dyn_cfg.get("high_phrase_spike_limit") is not None
-        else None
-    )
-    high_register_ramp_semitones = int(dyn_cfg.get("high_register_ramp_semitones", 8))
-    melody_phrase_spike_start_midi = (
-        int(dyn_cfg["melody_phrase_spike_start_midi"])
-        if dyn_cfg.get("melody_phrase_spike_start_midi") is not None
-        else None
-    )
-    melody_phrase_spike_limit = (
-        int(dyn_cfg["melody_phrase_spike_limit"])
-        if dyn_cfg.get("melody_phrase_spike_limit") is not None
-        else None
-    )
+    rh_ceiling_vel = int(expr["rh_ceiling_vel"])
+    lh_ceiling_vel = int(expr["lh_ceiling_vel"])
+    high_register_start_midi = expr["high_register_start_midi"]
+    high_register_vel_cap = expr["high_register_vel_cap"]
+    high_register_max_rise_vel = expr["high_register_max_rise_vel"]
+    high_phrase_spike_limit = expr["high_phrase_spike_limit"]
+    high_register_ramp_semitones = int(expr["high_register_ramp_semitones"])
+    melody_phrase_spike_start_midi = expr["melody_phrase_spike_start_midi"]
+    melody_phrase_spike_limit = expr["melody_phrase_spike_limit"]
+    bass_register_end_midi = expr["bass_register_end_midi"]
+    bass_register_vel_cap = expr["bass_register_vel_cap"]
+    bass_register_ramp_semitones = int(expr["bass_register_ramp_semitones"])
+    bass_phrase_spike_limit = expr["bass_phrase_spike_limit"]
 
     used_raw_perf_source = False
     if args.transkun_midi and Path(args.transkun_midi).is_file():
@@ -702,6 +696,9 @@ def main() -> None:
                 high_register_start_midi=high_register_start_midi,
                 high_register_vel_cap=high_register_vel_cap,
                 high_register_ramp_semitones=high_register_ramp_semitones,
+                bass_register_end_midi=bass_register_end_midi,
+                bass_register_vel_cap=bass_register_vel_cap,
+                bass_register_ramp_semitones=bass_register_ramp_semitones,
             )
             if perf_notes:
                 notes = perf_notes
@@ -789,11 +786,31 @@ def main() -> None:
 
     repedal_ext, repedal_trim, repedal_dbl = 0, 0, 0
     if len(real_pedals) >= 2 and pedal_style != "dry_articulated":
-        repedal_dbl = suppress_repedal_double_triggers(notes, real_pedals, rate=rate)
+        repedal_dbl = suppress_repedal_double_triggers(
+            notes,
+            real_pedals,
+            rate=rate,
+            catch_margin_sec=float(expr["repedal_catch_margin_sec"]),
+        )
         if repedal_dbl:
             rh_all = [n for n in notes if n["staff"] == 1]
             lh_all = [n for n in notes if n["staff"] == 2]
-        repedal_ext, repedal_trim = stabilize_repedal_sustain_catch(notes, real_pedals, rate=rate)
+        repedal_ext, repedal_trim = stabilize_repedal_sustain_catch(
+            notes,
+            real_pedals,
+            rate=rate,
+            min_clear_sec=float(expr["repedal_min_clear_sec"]),
+            catch_margin_sec=float(expr["repedal_catch_margin_sec"]),
+        )
+    arp_clusters, arp_notes = 0, 0
+    if expr["arpeggio_shaping_enabled"]:
+        arp_clusters, arp_notes = shape_arpeggio_clusters(
+            notes,
+            rh_cap=rh_ceiling_vel,
+            lh_cap=min(90, lh_ceiling_vel),
+        )
+        if arp_clusters:
+            print(f"Stage 4 Arpeggio Micro-Expression: shaped {arp_clusters} rolled-chord cluster(s) ({arp_notes} notes)")
     render_notes = _build_render_notes(notes)
     if len(real_pedals) >= 2:
         controllers = real_pedals + [
@@ -830,6 +847,7 @@ def main() -> None:
 
     effective_lh_cap = min(90, lh_ceiling_vel)
     adj_cnt = 0
+    phrase_expr_adj = 0
     med_err_db = 0.0
     with tempfile.TemporaryDirectory() as tmpd:
         raw_wav = Path(tmpd) / "raw_pass1.wav"
@@ -850,17 +868,40 @@ def main() -> None:
             high_register_ramp_semitones=high_register_ramp_semitones,
             melody_phrase_spike_start_midi=melody_phrase_spike_start_midi,
             melody_phrase_spike_limit=melody_phrase_spike_limit,
+            bass_register_end_midi=bass_register_end_midi,
+            bass_register_vel_cap=bass_register_vel_cap,
+            bass_register_ramp_semitones=bass_register_ramp_semitones,
+            bass_phrase_spike_limit=bass_phrase_spike_limit,
         )
-        if adj_cnt > 0:
+        phrase_expr_adj = apply_phrase_expression_and_contrast(
+            notes,
+            dynamic_gamma=float(expr["dynamic_gamma"]),
+            phrase_arch_strength=float(expr["phrase_arch_strength"]),
+            touch_softness=float(expr["touch_softness"]),
+            rh_cap=rh_ceiling_vel,
+            lh_cap=effective_lh_cap,
+            high_register_start_midi=high_register_start_midi,
+            high_register_vel_cap=high_register_vel_cap,
+            high_register_ramp_semitones=high_register_ramp_semitones,
+            bass_register_end_midi=bass_register_end_midi,
+            bass_register_vel_cap=bass_register_vel_cap,
+            bass_register_ramp_semitones=bass_register_ramp_semitones,
+        )
+        if adj_cnt > 0 or phrase_expr_adj > 0:
             hi_tag = (
                 f"/RH_hi={high_register_vel_cap}@MIDI>={high_register_start_midi}"
                 if (high_register_start_midi is not None and high_register_vel_cap is not None)
                 else ""
             )
+            lo_tag = (
+                f"/LH_lo={bass_register_vel_cap}@MIDI<={bass_register_end_midi}"
+                if (bass_register_end_midi is not None and bass_register_vel_cap is not None)
+                else ""
+            )
             print(
                 f"Stage 4 Closed-Loop Stereo Acoustic Calibration: adjusted {adj_cnt}/{len(notes)} notes "
-                f"(Pass-1 median |err|={med_err_db:.2f} dB, caps RH={rh_ceiling_vel}{hi_tag}/LH={effective_lh_cap}); "
-                f"rendering Pass 2..."
+                f"(Pass-1 median |err|={med_err_db:.2f} dB, phrase_expr={phrase_expr_adj}, "
+                f"caps RH={rh_ceiling_vel}{hi_tag}/LH={effective_lh_cap}{lo_tag}); rendering Pass 2..."
             )
             render_notes = _build_render_notes(notes)
             export_midi(render_notes, controllers, rate, args.bpm, args.beats_per_bar, beat_type, args.key_fifths, mid_out, tempo_map=tmap)
@@ -931,6 +972,8 @@ def main() -> None:
         cc64_down_ratio=cc64_down_ratio,
         pedal_style=pedal_style,
     )
+    if abs(float(expr["reverb_wet_scale"]) - 1.0) >= 1e-4:
+        reverb_wet = float(np.clip(reverb_wet * float(expr["reverb_wet_scale"]), 0.0, 0.55))
     print(
         f"Stage 4 Decoupled Reverb: rt60={rt60_used:.2f}s ({rt60_source}, win={n_release_windows}), "
         f"wet={reverb_wet:.2f} (C50 orig={c50_orig_db:.2f} dry={c50_dry_db:.2f} rend={c50_render_db:.2f} dB, "
@@ -1013,12 +1056,19 @@ def main() -> None:
     rh_vels = [int(n.get("calc_vel", 64)) for n in notes if int(n.get("staff", 1)) == 1]
     lh_vels = [int(n.get("calc_vel", 64)) for n in notes if int(n.get("staff", 1)) == 2]
     c5_vels = [int(n.get("calc_vel", 64)) for n in notes if int(n["pitch"]) == 72]
+    bass_vels = [int(n.get("calc_vel", 64)) for n in notes if int(n.get("staff", 1)) == 2 and int(n["pitch"]) <= (bass_register_end_midi or 52)]
     report = {
         "vel_max_rh": max(rh_vels) if rh_vels else 0,
         "vel_max_lh": max(lh_vels) if lh_vels else 0,
+        "bass_vel_max": max(bass_vels) if bass_vels else None,
         "n_vel_ge_110": sum(1 for n in notes if int(n.get("calc_vel", 64)) >= 110),
         "c5_vel_median": float(np.median(c5_vels)) if c5_vels else None,
         "c5_vel_max": max(c5_vels) if c5_vels else None,
+        "expressiveness_controls": expr["knobs"],
+        "repedal_double_triggers_merged": int(repedal_dbl),
+        "arpeggio_clusters_shaped": int(arp_clusters),
+        "arpeggio_notes_shaped": int(arp_notes),
+        "phrase_expr_adjusted": int(phrase_expr_adj),
         "closed_loop_adjusted": int(adj_cnt),
         "closed_loop_med_err_db": round(float(med_err_db), 3),
         "lufs_orig": round(float(lufs_orig), 3),
