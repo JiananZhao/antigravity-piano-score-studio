@@ -452,6 +452,64 @@ def load_confirmed_ghosts_from_audit(pitch_audit_path: Path | None) -> list[tupl
     return ghosts
 
 
+def effective_rh_velocity_cap(
+    pitch: int,
+    rh_cap: int = 94,
+    high_register_start_midi: int | None = None,
+    high_register_vel_cap: int | None = None,
+    ramp_semitones: int = 8,
+) -> int:
+    """Compute a smooth pitch-dependent RH velocity ceiling to prevent harsh upper-register sample layers."""
+    base_cap = int(rh_cap)
+    if high_register_start_midi is None or high_register_vel_cap is None:
+        return base_cap
+    hi_cap = min(base_cap, int(high_register_vel_cap))
+    start_midi = int(high_register_start_midi)
+    if int(pitch) <= start_midi or hi_cap >= base_cap:
+        return base_cap
+    span = max(1, int(ramp_semitones))
+    frac = min(1.0, float(int(pitch) - start_midi) / float(span))
+    return int(round(base_cap - frac * (base_cap - hi_cap)))
+
+
+def clamp_high_register_phrase_spikes(
+    notes: Sequence[dict],
+    high_register_start_midi: int | None = None,
+    phrase_spike_limit: int | None = None,
+    window_sec: float = 1.5,
+    min_vel: int = 10,
+) -> int:
+    """Clamp isolated upper-register RH velocity spikes relative to the local melodic phrase median."""
+    if high_register_start_midi is None or phrase_spike_limit is None or int(phrase_spike_limit) <= 0:
+        return 0
+    rh_entries = [
+        (i, float(n["st"]), int(n.get("calc_vel", 64)), int(n["pitch"]))
+        for i, n in enumerate(notes)
+        if int(n.get("staff", 1)) == 1
+    ]
+    if len(rh_entries) < 3:
+        return 0
+    start_midi = int(high_register_start_midi)
+    limit = float(phrase_spike_limit)
+    clamped = 0
+    for idx, st, cur_v, pitch in rh_entries:
+        if pitch < start_midi:
+            continue
+        nbr_vels = [
+            ov for oidx, ost, ov, _ in rh_entries
+            if oidx != idx and abs(ost - st) <= window_sec
+        ]
+        if len(nbr_vels) < 2:
+            continue
+        local_med = float(np.median(nbr_vels))
+        max_allowed = max(int(min_vel), int(round(local_med + limit)))
+        if cur_v > max_allowed:
+            notes[idx]["calc_vel"] = max_allowed
+            notes[idx]["phrase_spike_clamped"] = True
+            clamped += 1
+    return clamped
+
+
 def build_performance_notes_from_raw_midi(
     raw_events: Sequence[tuple[float, float, int, int]],
     xml_notes: Sequence[dict],
@@ -461,6 +519,8 @@ def build_performance_notes_from_raw_midi(
     max_bar: int = 1,
     rh_cap: int = 94,
     lh_cap: int = 90,
+    high_register_start_midi: int | None = None,
+    high_register_vel_cap: int | None = None,
 ) -> tuple[list[dict], int]:
     """Build Stage 4 performance notes directly from raw TransKun MIDI (`score_raw.mid`).
 
@@ -545,7 +605,7 @@ def build_performance_notes_from_raw_midi(
                 "pitch": p,
                 "staff": staff,
                 "arpeggiate": False,
-                "calc_vel": int(np.clip(int(vel), 10, rh_cap if staff == 1 else lh_cap)),
+                "calc_vel": int(np.clip(int(vel), 10, effective_rh_velocity_cap(p, rh_cap, high_register_start_midi, high_register_vel_cap) if staff == 1 else lh_cap)),
                 "timing_aligned_transkun": True,
                 "vel_fused_transkun": True,
                 "source_raw_midi": True,
@@ -582,6 +642,10 @@ def closed_loop_velocity_calibration(
     lh_cap: int = 90,
     min_vel: int = 10,
     max_rise_vel: int = 16,
+    high_register_start_midi: int | None = None,
+    high_register_vel_cap: int | None = None,
+    high_register_max_rise_vel: int | None = None,
+    high_phrase_spike_limit: int | None = None,
 ) -> tuple[int, float]:
     """Closed-loop Render-Measure-Correct per-note velocity calibration.
 
@@ -693,15 +757,38 @@ def closed_loop_velocity_calibration(
 
             corr_db = float(np.clip(damping * err_db, -max_corr_db, max_corr_db))
             cur_v = int(n.get("calc_vel", 64))
-            staff_cap = int(rh_cap) if int(n.get("staff", 1)) == 1 else int(lh_cap)
+            is_rh = int(n.get("staff", 1)) == 1
+            staff_cap = (
+                effective_rh_velocity_cap(p, rh_cap, high_register_start_midi, high_register_vel_cap)
+                if is_rh
+                else int(lh_cap)
+            )
+            eff_max_rise = (
+                int(high_register_max_rise_vel)
+                if (
+                    is_rh
+                    and high_register_start_midi is not None
+                    and high_register_max_rise_vel is not None
+                    and p >= int(high_register_start_midi)
+                )
+                else int(max_rise_vel)
+            )
             raw_new_v = int(round(cur_v * (10.0 ** (-corr_db / vel_db_per_decade))))
-            if raw_new_v > cur_v + int(max_rise_vel):
-                raw_new_v = cur_v + int(max_rise_vel)
+            if raw_new_v > cur_v + eff_max_rise:
+                raw_new_v = cur_v + eff_max_rise
             new_v = int(np.clip(raw_new_v, int(min_vel), staff_cap))
             if new_v != cur_v:
                 n["calc_vel"] = new_v
                 n["closed_loop_calibrated"] = True
                 adjusted += 1
+
+    if high_register_start_midi is not None and high_phrase_spike_limit is not None:
+        adjusted += clamp_high_register_phrase_spikes(
+            notes,
+            high_register_start_midi=high_register_start_midi,
+            phrase_spike_limit=high_phrase_spike_limit,
+            min_vel=int(min_vel),
+        )
 
     med_err = float(np.median(abs_errs)) if abs_errs else 0.0
     return adjusted, med_err

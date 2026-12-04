@@ -27,7 +27,12 @@
   "dynamics": {
     "pedal_style": "dry_articulated",
     "target_rh_lh_diff_db": 0.5,
-    "lh_ceiling_vel": 105
+    "lh_ceiling_vel": 105,
+    "rh_ceiling_vel": 98,
+    "high_register_start_midi": 81,
+    "high_register_vel_cap": 86,
+    "high_register_max_rise_vel": 12,
+    "high_phrase_spike_limit": 16
   },
   "eval_rubric": {
     "s1_min_circular_r_pass": 0.65,

@@ -649,7 +649,28 @@ def main() -> None:
     profile = load_style_profile(args.style_profile) if args.style_profile else None
     dyn_cfg = (profile or {}).get("dynamics", {})
     pedal_style = str(dyn_cfg.get("pedal_style", "legato_harmonic"))
+    rh_ceiling_vel = int(dyn_cfg.get("rh_ceiling_vel", 94))
     lh_ceiling_vel = int(dyn_cfg.get("lh_ceiling_vel", 90))
+    high_register_start_midi = (
+        int(dyn_cfg["high_register_start_midi"])
+        if dyn_cfg.get("high_register_start_midi") is not None
+        else None
+    )
+    high_register_vel_cap = (
+        int(dyn_cfg["high_register_vel_cap"])
+        if dyn_cfg.get("high_register_vel_cap") is not None
+        else None
+    )
+    high_register_max_rise_vel = (
+        int(dyn_cfg["high_register_max_rise_vel"])
+        if dyn_cfg.get("high_register_max_rise_vel") is not None
+        else None
+    )
+    high_phrase_spike_limit = (
+        int(dyn_cfg["high_phrase_spike_limit"])
+        if dyn_cfg.get("high_phrase_spike_limit") is not None
+        else None
+    )
 
     used_raw_perf_source = False
     if args.transkun_midi and Path(args.transkun_midi).is_file():
@@ -663,8 +684,10 @@ def main() -> None:
                 tempo_map=tmap,
                 confirmed_ghosts=confirmed_ghosts,
                 max_bar=max_bar,
-                rh_cap=94,
+                rh_cap=rh_ceiling_vel,
                 lh_cap=min(90, lh_ceiling_vel),
+                high_register_start_midi=high_register_start_midi,
+                high_register_vel_cap=high_register_vel_cap,
             )
             if perf_notes:
                 notes = perf_notes
@@ -787,12 +810,28 @@ def main() -> None:
         render_with_sfizz_or_native(plugin_root, cfg, render_notes, controllers, mid_out, raw_wav, rate, render_total_samples)
         sig_2d, sr = sf.read(str(raw_wav), dtype="float64", always_2d=True)
         adj_cnt, med_err_db = closed_loop_velocity_calibration(
-            notes, orig_d, sr_orig, sig_2d, sr, rh_cap=94, lh_cap=effective_lh_cap
+            notes,
+            orig_d,
+            sr_orig,
+            sig_2d,
+            sr,
+            rh_cap=rh_ceiling_vel,
+            lh_cap=effective_lh_cap,
+            high_register_start_midi=high_register_start_midi,
+            high_register_vel_cap=high_register_vel_cap,
+            high_register_max_rise_vel=high_register_max_rise_vel,
+            high_phrase_spike_limit=high_phrase_spike_limit,
         )
         if adj_cnt > 0:
+            hi_tag = (
+                f"/RH_hi={high_register_vel_cap}@MIDI>={high_register_start_midi}"
+                if (high_register_start_midi is not None and high_register_vel_cap is not None)
+                else ""
+            )
             print(
                 f"Stage 4 Closed-Loop Stereo Acoustic Calibration: adjusted {adj_cnt}/{len(notes)} notes "
-                f"(Pass-1 median |err|={med_err_db:.2f} dB, caps RH=94/LH={effective_lh_cap}); rendering Pass 2..."
+                f"(Pass-1 median |err|={med_err_db:.2f} dB, caps RH={rh_ceiling_vel}{hi_tag}/LH={effective_lh_cap}); "
+                f"rendering Pass 2..."
             )
             render_notes = _build_render_notes(notes)
             export_midi(render_notes, controllers, rate, args.bpm, args.beats_per_bar, beat_type, args.key_fifths, mid_out, tempo_map=tmap)

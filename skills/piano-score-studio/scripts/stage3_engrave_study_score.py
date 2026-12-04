@@ -2055,26 +2055,118 @@ def reconcile_cross_bar_ties(
     bar_slots: int,
     pickup_start: int,
 ) -> None:
-    """Guarantee zero orphaned cross-bar tie_start/tie_stop pairs after per-bar simplification."""
+    """Guarantee zero orphaned or cross-voice cross-bar tie_start/tie_stop pairs."""
+
+    def _try_move_seg_between_voices(
+        src_list: list[ChordEvent],
+        dst_list: list[ChordEvent],
+        ev: ChordEvent,
+        seg: BarSegment,
+        allow_empty_src: bool,
+    ) -> bool:
+        if not allow_empty_src and len(src_list) == 1 and len(ev.segs) == 1:
+            return False
+        same_span_ev: ChordEvent | None = None
+        for dev in dst_list:
+            if dev.slot == ev.slot and dev.dur == ev.dur:
+                if any(ds.pitch == seg.pitch for ds in dev.segs):
+                    return False
+                same_span_ev = dev
+                break
+            if not (dev.slot + dev.dur <= ev.slot or ev.slot + ev.dur <= dev.slot):
+                return False
+        if same_span_ev is not None:
+            same_span_ev.segs.append(seg)
+            same_span_ev.segs.sort(key=lambda s: s.pitch)
+        else:
+            # Never split a lone 1-slot (16th/32nd) segment into an isolated voice event
+            # where it would become an unbeamed spurious short note.
+            if ev.dur <= 1 and not any(
+                dev.slot + dev.dur == ev.slot or ev.slot + ev.dur == dev.slot
+                for dev in dst_list
+            ):
+                return False
+            dst_list.append(ChordEvent(slot=ev.slot, dur=ev.dur, segs=[seg]))
+            dst_list.sort(key=lambda e: e.slot)
+        ev.segs.remove(seg)
+        if not ev.segs:
+            src_list.remove(ev)
+        return True
+
     for staff in (1, 2):
-        prev_outgoing: set[int] = set()
+        # Track outgoing ties strictly per (voice_idx, pitch) where voice_idx 0=v1, 1=v2
+        prev_outgoing: set[tuple[int, int]] = set()
         for b in range(start_bar, max_bar + 1):
             bar_len = (bar_slots - pickup_start) if b == 0 else bar_slots
-            v1, v2 = bar_voices.get((b, staff), ([], None))
-            all_evs = list(v1) + (list(v2) if v2 else [])
+            v1_raw, v2_raw = bar_voices.get((b, staff), ([], None))
+            v1: list[ChordEvent] = list(v1_raw)
+            v2_list: list[ChordEvent] = list(v2_raw) if v2_raw else []
 
-            # 1. Prune any orphan tie_stop segment not backed by an actual outgoing tie_start from bar b-1
+            # 0. Cross-voice alignment: if bar b has a tie_stop at slot 0 in cur_v_idx whose
+            #    pitch has an outgoing tie_start in the opposite voice of bar b-1, align voices
+            #    (either moving bar b's tie_stop to prev_v_idx, or moving bar b-1's tie_start
+            #    to cur_v_idx when free/mergeable without breaking chained ties or emptying v1).
+            if b > start_bar and prev_outgoing:
+                prev_bar_len = (bar_slots - pickup_start) if (b - 1) == 0 else bar_slots
+                for cur_v_idx in (0, 1):
+                    src_list = v1 if cur_v_idx == 0 else v2_list
+                    dst_list = v2_list if cur_v_idx == 0 else v1
+                    opp_v_idx = 1 - cur_v_idx
+                    for ev in list(src_list):
+                        if ev.slot != 0:
+                            continue
+                        for seg in list(ev.segs):
+                            if not seg.tie_stop:
+                                continue
+                            if (cur_v_idx, seg.pitch) in prev_outgoing:
+                                continue
+                            if (opp_v_idx, seg.pitch) not in prev_outgoing:
+                                continue
+                            # Option (a): move bar b's tie_stop segment into opp_v_idx
+                            if _try_move_seg_between_voices(
+                                src_list, dst_list, ev, seg, allow_empty_src=(cur_v_idx == 1)
+                            ):
+                                continue
+                            # Option (b): move bar b-1's outgoing tie_start into cur_v_idx
+                            pv1_raw, pv2_raw = bar_voices.get((b - 1, staff), ([], None))
+                            pv1 = list(pv1_raw)
+                            pv2_list = list(pv2_raw) if pv2_raw else []
+                            p_src = pv1 if opp_v_idx == 0 else pv2_list
+                            p_dst = pv2_list if opp_v_idx == 0 else pv1
+                            moved_prev = False
+                            for pev in list(p_src):
+                                if pev.slot + pev.dur != prev_bar_len:
+                                    continue
+                                for pseg in list(pev.segs):
+                                    if (
+                                        pseg.pitch == seg.pitch
+                                        and pseg.tie_start
+                                        and not pseg.tie_stop
+                                    ):
+                                        if _try_move_seg_between_voices(
+                                            p_src, p_dst, pev, pseg, allow_empty_src=(opp_v_idx == 1)
+                                        ):
+                                            moved_prev = True
+                                            break
+                                if moved_prev:
+                                    break
+                            if moved_prev:
+                                bar_voices[(b - 1, staff)] = (pv1, pv2_list if pv2_list else None)
+                                prev_outgoing.discard((opp_v_idx, seg.pitch))
+                                prev_outgoing.add((cur_v_idx, seg.pitch))
+
+            # 1. Prune any orphan or still-cross-voice tie_stop not backed by same-voice outgoing tie_start
             #    (Never strip tie_stop=False, which would fabricate a phantom re-struck note!)
-            matched_incoming: set[int] = set()
+            matched_incoming: set[tuple[int, int]] = set()
 
-            def _prune_orphan_stops(ev_list: list[ChordEvent]) -> list[ChordEvent]:
+            def _prune_orphan_stops(ev_list: list[ChordEvent], v_idx: int) -> list[ChordEvent]:
                 cleaned: list[ChordEvent] = []
                 for ev in ev_list:
                     kept_segs: list[BarSegment] = []
                     for seg in ev.segs:
                         if seg.tie_stop:
-                            if ev.slot == 0 and seg.pitch in prev_outgoing:
-                                matched_incoming.add(seg.pitch)
+                            if ev.slot == 0 and (v_idx, seg.pitch) in prev_outgoing:
+                                matched_incoming.add((v_idx, seg.pitch))
                                 kept_segs.append(seg)
                             # else: drop orphan continuation tail rather than turning it into a new attack
                         else:
@@ -2084,31 +2176,33 @@ def reconcile_cross_bar_ties(
                         cleaned.append(ev)
                 return cleaned
 
-            v1 = _prune_orphan_stops(list(v1))
-            v2 = _prune_orphan_stops(list(v2)) if v2 else None
-            if v2 is not None and not v2:
-                v2 = None
+            v1 = _prune_orphan_stops(v1, 0)
+            v2_list = _prune_orphan_stops(v2_list, 1)
+            if not v1 and v2_list and not any(seg.tie_stop for ev in v2_list for seg in ev.segs):
+                v1, v2_list = v2_list, []
+            v2 = v2_list if v2_list else None
             bar_voices[(b, staff)] = (v1, v2)
-            all_evs = list(v1) + (list(v2) if v2 else [])
 
-            # 2. If bar b-1 emitted a tie_start whose pitch vanished in bar b, clear it retroactively
+            # 2. If bar b-1 emitted a tie_start whose (voice, pitch) vanished in bar b, clear it retroactively
             unmatched_prev = prev_outgoing - matched_incoming
             if unmatched_prev and b > start_bar:
                 pv1, pv2 = bar_voices.get((b - 1, staff), ([], None))
-                for pev in list(pv1) + (list(pv2) if pv2 else []):
-                    for pseg in pev.segs:
-                        if pseg.pitch in unmatched_prev and pseg.tie_start:
-                            pseg.tie_start = False
+                for pv_idx, pev_list in ((0, list(pv1)), (1, list(pv2) if pv2 else [])):
+                    for pev in pev_list:
+                        for pseg in pev.segs:
+                            if (pv_idx, pseg.pitch) in unmatched_prev and pseg.tie_start:
+                                pseg.tie_start = False
 
-            # 3. Record pitches that genuinely reach bar_len with tie_start=True
-            cur_outgoing: set[int] = set()
-            for ev in all_evs:
-                reaches_end = (ev.slot + ev.dur == bar_len)
-                for seg in ev.segs:
-                    if seg.tie_start and not reaches_end:
-                        seg.tie_start = False
-                    elif seg.tie_start and reaches_end:
-                        cur_outgoing.add(seg.pitch)
+            # 3. Record (voice_idx, pitch) pairs that genuinely reach bar_len with tie_start=True
+            cur_outgoing: set[tuple[int, int]] = set()
+            for v_idx, ev_list in ((0, v1), (1, v2 if v2 else [])):
+                for ev in ev_list:
+                    reaches_end = (ev.slot + ev.dur == bar_len)
+                    for seg in ev.segs:
+                        if seg.tie_start and not reaches_end:
+                            seg.tie_start = False
+                        elif seg.tie_start and reaches_end:
+                            cur_outgoing.add((v_idx, seg.pitch))
             prev_outgoing = cur_outgoing
 
         # 4. Final bar cannot have outgoing tie_start
@@ -2883,9 +2977,12 @@ def main() -> None:
                         ET.SubElement(odir_s, "staff").text = str(disp_st)
 
             v1_atoms, v2_atoms = bar_atoms_cache[(b, staff)]
-            write_atoms(v1_atoms, v_id1, "up" if v2_atoms else None)
-            if v2_atoms:
-                ET.SubElement(ET.SubElement(m_el, "backup"), "duration").text = str(bar_len)
+            if v1_atoms:
+                write_atoms(v1_atoms, v_id1, "up" if v2_atoms else None)
+                if v2_atoms:
+                    ET.SubElement(ET.SubElement(m_el, "backup"), "duration").text = str(bar_len)
+                    write_atoms(v2_atoms, v_id2, "down")
+            elif v2_atoms:
                 write_atoms(v2_atoms, v_id2, "down")
 
         emit_staff(rh_v1, rh_v2, 1, 1, 2)
