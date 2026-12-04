@@ -729,6 +729,11 @@ def main() -> None:
     ap.add_argument("--skip-pdf", action="store_true", help="Skip MuseScore PDF export (MusicXML only)")
     ap.add_argument("--skip-render", action="store_true", help="Skip Stage 4 Salamander audio render & Stage 5 A/B")
     ap.add_argument("--resume", action="store_true", help="Resume from existing project_manifest.json in --out-dir")
+    ap.add_argument("--rerender-stage4", action="store_true", help="With --resume, force re-running Stage 4 audio render & Stage 5 without re-running Stages 0-3")
+    ap.add_argument("--touch-softness", type=float, default=0.0, help="Stage 4 macro knob (-1.0 crisper .. +1.0 softer/warmer touch)")
+    ap.add_argument("--dynamic-contrast", type=float, default=0.0, help="Stage 4 macro knob (-1.0 flatter .. +1.0 wider dynamic contrast & phrase breathing)")
+    ap.add_argument("--bass-warmth", type=float, default=0.0, help="Stage 4 macro knob (-1.0 punchier .. +1.0 warmer/tamed bass register)")
+    ap.add_argument("--pedal-clarity", type=float, default=0.0, help="Stage 4 macro knob (-1.0 lush/wetter .. +1.0 cleaner/drier pedal & hall)")
     ap.add_argument("--auto-repair", action="store_true", help="Run 1 bounded local bar_overrides repair pass if Eval Gate flags repairable bar issues")
     args = ap.parse_args()
 
@@ -941,7 +946,7 @@ def main() -> None:
     # Stage 4.2-4.4: Calibrated Salamander Grand Piano Render
     cal_mid = deliverables_dir / f"{song_name}_Full_Calibrated_Salamander.mid"
     cal_wav = deliverables_dir / f"{song_name}_Full_Calibrated_Salamander.wav"
-    if not (args.resume and is_stage_done(manifest, "stage4_render_audio") and cal_wav.is_file()):
+    if args.rerender_stage4 or not (args.resume and is_stage_done(manifest, "stage4_render_audio") and cal_wav.is_file()):
         s4_cmd = [
             py,
             str(SCRIPTS_DIR / "stage4_render_calibrated.py"),
@@ -972,6 +977,18 @@ def main() -> None:
             s4_cmd.extend(["--pitch-audit", str(pitch_audit_json)])
         if args.config:
             s4_cmd.extend(["--config", args.config])
+        s4_cmd.extend([
+            "--touch-softness", str(args.touch_softness),
+            "--dynamic-contrast", str(args.dynamic_contrast),
+            "--bass-warmth", str(args.bass_warmth),
+            "--pedal-clarity", str(args.pedal_clarity),
+        ])
+        manifest["expressiveness"] = {
+            "touch_softness": float(args.touch_softness),
+            "dynamic_contrast": float(args.dynamic_contrast),
+            "bass_warmth": float(args.bass_warmth),
+            "pedal_clarity": float(args.pedal_clarity),
+        }
         _run_step("Stage 4: Calibrated Salamander Render", s4_cmd)
         manifest["artifacts"]["calibrated_mid"] = str(cal_mid)
         manifest["artifacts"]["calibrated_wav"] = str(cal_wav)
@@ -984,7 +1001,7 @@ def main() -> None:
     # Stage 5: A/B Excerpts + Eval Gate Runner
     ab_dir = deliverables_dir / "ab_excerpts"
     eval_json = deliverables_dir / "eval_report.json"
-    if not (args.resume and is_stage_done(manifest, "stage5_ab_and_eval") and eval_json.is_file()):
+    if args.rerender_stage4 or not (args.resume and is_stage_done(manifest, "stage5_ab_and_eval") and eval_json.is_file()):
         _run_step(
             "Stage 5.1: A/B Comparison Excerpts",
             [
