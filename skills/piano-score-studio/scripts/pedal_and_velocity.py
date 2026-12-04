@@ -246,6 +246,89 @@ def stabilize_repedal_sustain_catch(
     return extended_notes, trimmed_gaps
 
 
+def suppress_repedal_double_triggers(
+    notes: list[dict],
+    real_pedals: Sequence[dict],
+    rate: int = 48000,
+    max_dt_sec: float = 0.125,
+    max_repedal_gap_sec: float = 0.35,
+    trill_guard_sec: float = 0.16,
+    catch_margin_sec: float = 0.05,
+) -> int:
+    """Merge neural-transcribed same-pitch double-triggers straddling a CC64 re-pedal gap.
+
+    Neural piano transcribers occasionally split a single sustained note into two
+    same-pitch onsets <=125ms apart across a CC64 UP->DOWN re-pedal window, producing
+    an audible stutter. Merging the redundant second onset into the first (while
+    preserving genuine rapid repeated-note passages via `trill_guard_sec`) restores
+    smooth legato continuity. Mutates `notes` in place and returns removed count.
+    """
+    if len(notes) < 2 or len(real_pedals) < 2:
+        return 0
+    cc64_events = sorted(
+        (
+            (float(c["sample"]) / float(rate), int(c["value"]))
+            for c in real_pedals
+            if int(c.get("controller", 64)) == 64
+        ),
+        key=lambda x: x[0],
+    )
+    gaps: list[tuple[float, float]] = []
+    up_t: float | None = None
+    for t, val in cc64_events:
+        if val < 64:
+            if up_t is None:
+                up_t = t
+        else:
+            if up_t is not None:
+                if 0.0 < (t - up_t) <= float(max_repedal_gap_sec):
+                    gaps.append((up_t, t))
+                up_t = None
+    if not gaps:
+        return 0
+
+    by_pitch: dict[int, list[int]] = {}
+    for idx, n in enumerate(notes):
+        by_pitch.setdefault(int(n["pitch"]), []).append(idx)
+
+    to_remove: set[int] = set()
+    for idxs in by_pitch.values():
+        if len(idxs) < 2:
+            continue
+        idxs.sort(key=lambda i: float(notes[i]["st"]))
+        k = 0
+        while k < len(idxs) - 1:
+            i1, i2 = idxs[k], idxs[k + 1]
+            n1, n2 = notes[i1], notes[i2]
+            st1, st2 = float(n1["st"]), float(n2["st"])
+            dt = st2 - st1
+            if 0.0 < dt <= float(max_dt_sec):
+                # Guard against genuine rapid repeated-note passages (3+ consecutive hits)
+                has_prev_rapid = k > 0 and (st1 - float(notes[idxs[k - 1]]["st"])) <= float(trill_guard_sec)
+                has_next_rapid = (k + 2 < len(idxs)) and (float(notes[idxs[k + 2]]["st"]) - st2) <= float(trill_guard_sec)
+                if not (has_prev_rapid or has_next_rapid):
+                    matched_gap = None
+                    for t_up, t_down in gaps:
+                        if (t_up - 0.06) <= st1 <= (t_down + 0.02) and (t_up - 0.01) <= st2 <= (t_down + 0.04):
+                            matched_gap = (t_up, t_down)
+                            break
+                    if matched_gap is not None:
+                        _, t_down = matched_gap
+                        n1["et"] = max(float(n1["et"]), float(n2["et"]), t_down + float(catch_margin_sec))
+                        v1 = int(n1.get("calc_vel", 64))
+                        v2 = int(n2.get("calc_vel", 64))
+                        n1["calc_vel"] = int(round(0.6 * v1 + 0.4 * v2))
+                        n1["repedal_double_merged"] = True
+                        to_remove.add(i2)
+                        k += 2
+                        continue
+            k += 1
+
+    if to_remove:
+        notes[:] = [n for idx, n in enumerate(notes) if idx not in to_remove]
+    return len(to_remove)
+
+
 def read_midi_soft_pedal_events(midi_path: Path, rate: int = 48000) -> list[dict]:
     """Read raw CC67 (una corda / soft pedal) controller events from a performance MIDI."""
     import mido
@@ -616,6 +699,7 @@ def build_performance_notes_from_raw_midi(
     lh_cap: int = 90,
     high_register_start_midi: int | None = None,
     high_register_vel_cap: int | None = None,
+    high_register_ramp_semitones: int = 8,
 ) -> tuple[list[dict], int]:
     """Build Stage 4 performance notes directly from raw TransKun MIDI (`score_raw.mid`).
 
@@ -700,7 +784,7 @@ def build_performance_notes_from_raw_midi(
                 "pitch": p,
                 "staff": staff,
                 "arpeggiate": False,
-                "calc_vel": int(np.clip(int(vel), 10, effective_rh_velocity_cap(p, rh_cap, high_register_start_midi, high_register_vel_cap) if staff == 1 else lh_cap)),
+                "calc_vel": int(np.clip(int(vel), 10, effective_rh_velocity_cap(p, rh_cap, high_register_start_midi, high_register_vel_cap, ramp_semitones=high_register_ramp_semitones) if staff == 1 else lh_cap)),
                 "timing_aligned_transkun": True,
                 "vel_fused_transkun": True,
                 "source_raw_midi": True,
@@ -741,6 +825,9 @@ def closed_loop_velocity_calibration(
     high_register_vel_cap: int | None = None,
     high_register_max_rise_vel: int | None = None,
     high_phrase_spike_limit: int | None = None,
+    high_register_ramp_semitones: int = 8,
+    melody_phrase_spike_start_midi: int | None = None,
+    melody_phrase_spike_limit: int | None = None,
 ) -> tuple[int, float]:
     """Closed-loop Render-Measure-Correct per-note velocity calibration.
 
@@ -854,7 +941,7 @@ def closed_loop_velocity_calibration(
             cur_v = int(n.get("calc_vel", 64))
             is_rh = int(n.get("staff", 1)) == 1
             staff_cap = (
-                effective_rh_velocity_cap(p, rh_cap, high_register_start_midi, high_register_vel_cap)
+                effective_rh_velocity_cap(p, rh_cap, high_register_start_midi, high_register_vel_cap, ramp_semitones=high_register_ramp_semitones)
                 if is_rh
                 else int(lh_cap)
             )
@@ -877,6 +964,13 @@ def closed_loop_velocity_calibration(
                 n["closed_loop_calibrated"] = True
                 adjusted += 1
 
+    if melody_phrase_spike_start_midi is not None and melody_phrase_spike_limit is not None:
+        adjusted += clamp_high_register_phrase_spikes(
+            notes,
+            high_register_start_midi=melody_phrase_spike_start_midi,
+            phrase_spike_limit=melody_phrase_spike_limit,
+            min_vel=int(min_vel),
+        )
     if high_register_start_midi is not None and high_phrase_spike_limit is not None:
         adjusted += clamp_high_register_phrase_spikes(
             notes,

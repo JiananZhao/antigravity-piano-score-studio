@@ -53,6 +53,7 @@ from pedal_and_velocity import (
     load_confirmed_ghosts_from_audit,
     read_midi_pedal_events,
     stabilize_repedal_sustain_catch,
+    suppress_repedal_double_triggers,
     read_midi_performance_events,
     read_midi_soft_pedal_events,
     read_midi_soft_pedal_spans,
@@ -672,6 +673,17 @@ def main() -> None:
         if dyn_cfg.get("high_phrase_spike_limit") is not None
         else None
     )
+    high_register_ramp_semitones = int(dyn_cfg.get("high_register_ramp_semitones", 8))
+    melody_phrase_spike_start_midi = (
+        int(dyn_cfg["melody_phrase_spike_start_midi"])
+        if dyn_cfg.get("melody_phrase_spike_start_midi") is not None
+        else None
+    )
+    melody_phrase_spike_limit = (
+        int(dyn_cfg["melody_phrase_spike_limit"])
+        if dyn_cfg.get("melody_phrase_spike_limit") is not None
+        else None
+    )
 
     used_raw_perf_source = False
     if args.transkun_midi and Path(args.transkun_midi).is_file():
@@ -689,6 +701,7 @@ def main() -> None:
                 lh_cap=min(90, lh_ceiling_vel),
                 high_register_start_midi=high_register_start_midi,
                 high_register_vel_cap=high_register_vel_cap,
+                high_register_ramp_semitones=high_register_ramp_semitones,
             )
             if perf_notes:
                 notes = perf_notes
@@ -774,8 +787,12 @@ def main() -> None:
     pedal_release_t = max(t_end + 0.15, last_real_cc64_t, orig_sound_end - 0.5)
     render_total_samples = int(round((max(t_end, orig_sound_end) + 4.0) * rate))
 
-    repedal_ext, repedal_trim = 0, 0
+    repedal_ext, repedal_trim, repedal_dbl = 0, 0, 0
     if len(real_pedals) >= 2 and pedal_style != "dry_articulated":
+        repedal_dbl = suppress_repedal_double_triggers(notes, real_pedals, rate=rate)
+        if repedal_dbl:
+            rh_all = [n for n in notes if n["staff"] == 1]
+            lh_all = [n for n in notes if n["staff"] == 2]
         repedal_ext, repedal_trim = stabilize_repedal_sustain_catch(notes, real_pedals, rate=rate)
     render_notes = _build_render_notes(notes)
     if len(real_pedals) >= 2:
@@ -783,8 +800,8 @@ def main() -> None:
             {"sample": max(0, int(round(pedal_release_t * rate))), "channel": 1, "controller": 64, "value": 0}
         ]
         repedal_tag = (
-            f", re-pedal catch: trimmed {repedal_trim} gaps / extended {repedal_ext} starved notes"
-            if (repedal_ext or repedal_trim)
+            f", re-pedal catch: trimmed {repedal_trim} gaps / extended {repedal_ext} starved notes / merged {repedal_dbl} double-triggers"
+            if (repedal_ext or repedal_trim or repedal_dbl)
             else ""
         )
         print(
@@ -830,6 +847,9 @@ def main() -> None:
             high_register_vel_cap=high_register_vel_cap,
             high_register_max_rise_vel=high_register_max_rise_vel,
             high_phrase_spike_limit=high_phrase_spike_limit,
+            high_register_ramp_semitones=high_register_ramp_semitones,
+            melody_phrase_spike_start_midi=melody_phrase_spike_start_midi,
+            melody_phrase_spike_limit=melody_phrase_spike_limit,
         )
         if adj_cnt > 0:
             hi_tag = (

@@ -2320,28 +2320,87 @@ def build_voice_atoms(
     covered = {s for oe in (other or []) for s in range(oe.slot, oe.slot + oe.dur)}
     atoms: list[RenderedAtom] = []
     cur = 0
-    for ev in events:
+    for ev_idx, ev in enumerate(events):
+        eff_dur = ev.dur
+        if divisions == 4:
+            next_slot = events[ev_idx + 1].slot if (ev_idx + 1 < len(events)) else bar_len
+            prev_end = (events[ev_idx - 1].slot + events[ev_idx - 1].dur) if ev_idx > 0 else -1
+            has_out_tie = any(s.tie_start for s in ev.segs)
+            if (not has_out_tie) and ev.slot % 2 == 0 and (ev.slot + eff_dur) < next_slot:
+                # Rule S3-A: absorb trailing 16th tie before a rest (e.g., dur=5 -> 6 dotted quarter)
+                if eff_dur >= 3 and eff_dur % 2 == 1 and ((ev.slot + eff_dur) % beat_slots != 0):
+                    eff_dur += 1
+                # Rule S3-B: extend isolated even-slot 16th note followed by rest to an 8th note
+                elif eff_dur == 1 and prev_end < ev.slot and (ev.slot + 2) <= next_slot:
+                    eff_dur = 2
         if ev.slot > cur:
             for ps, pd, pt, pdot, ptup in split_duration(cur, ev.slot - cur, True, divisions, beat_slots):
                 hide = hide_all_rests or (other is not None and all(s in covered for s in range(ps, ps + pd)))
                 atoms.append(RenderedAtom(ps, pd, pt, pdot, True, not hide, [], tuplet=ptup))
-        pieces = split_duration(ev.slot, ev.dur, False, divisions, beat_slots)
+        pieces = split_duration(ev.slot, eff_dur, False, divisions, beat_slots)
         for idx, (ps, pd, pt, pdot, ptup) in enumerate(pieces):
             is_f, is_l = (idx == 0), (idx == len(pieces) - 1)
             ev_span = (max(s.pitch for s in ev.segs) - min(s.pitch for s in ev.segs)) if len(ev.segs) >= 2 else 0
             plist = []
             for seg in ev.segs:
                 t_stop = seg.tie_stop if is_f else True
-                t_start = True if not is_l else (seg.tie_start if ev.slot + ev.dur == bar_len else False)
+                t_start = True if not is_l else (seg.tie_start if ev.slot + eff_dur == bar_len else False)
                 plist.append((seg.pitch, t_stop, t_start, (seg.arpeggiate or ev_span > 12) and is_f))
             atoms.append(RenderedAtom(ps, pd, pt, pdot, False, True, plist, tuplet=ptup))
-        cur = ev.slot + ev.dur
+        cur = ev.slot + eff_dur
     if cur < bar_len:
         for ps, pd, pt, pdot, ptup in split_duration(cur, bar_len - cur, True, divisions, beat_slots):
             hide = hide_all_rests or (other is not None and all(s in covered for s in range(ps, ps + pd)))
             atoms.append(RenderedAtom(ps, pd, pt, pdot, True, not hide, [], tuplet=ptup))
 
     beamable = {"eighth", "16th"}
+    if divisions == 4 and beam_group_slots >= 4 and len(atoms) >= 2:
+        # Rule S3-C: when an isolated odd-slot 16th is immediately followed by a quarter (dur=4)
+        # inside the same beam group (e.g., 6/8 beat: 16th-rest, 16th, quarter), split the quarter
+        # into two tied eighths so the 16th beams cleanly across the beat.
+        rebuilt_atoms: list[RenderedAtom] = []
+        i_at = 0
+        while i_at < len(atoms):
+            at = atoms[i_at]
+            rebuilt_atoms.append(at)
+            if (
+                (not at.is_rest)
+                and at.type_str == "16th"
+                and at.dur == 1
+                and (at.slot % 2 == 1)
+                and (i_at + 1 < len(atoms))
+            ):
+                prev_at = rebuilt_atoms[-2] if len(rebuilt_atoms) >= 2 else None
+                has_beamable_prev = (
+                    prev_at is not None
+                    and (not prev_at.is_rest)
+                    and (prev_at.type_str in beamable)
+                    and (prev_at.slot // beam_group_slots == at.slot // beam_group_slots)
+                    and (prev_at.slot + prev_at.dur == at.slot)
+                )
+                nxt = atoms[i_at + 1]
+                same_grp = (
+                    (nxt.slot // beam_group_slots == at.slot // beam_group_slots)
+                    and ((nxt.slot + nxt.dur - 1) // beam_group_slots == at.slot // beam_group_slots)
+                )
+                if (
+                    (not has_beamable_prev)
+                    and (not nxt.is_rest)
+                    and nxt.type_str == "quarter"
+                    and nxt.dur == 4
+                    and (not nxt.dotted)
+                    and nxt.tuplet is None
+                    and nxt.slot == at.slot + 1
+                    and same_grp
+                ):
+                    p1 = [(p, t_stop, True, arp) for (p, t_stop, _t_start, arp) in nxt.pitches]
+                    p2 = [(p, True, t_start, False) for (p, _t_stop, t_start, _arp) in nxt.pitches]
+                    rebuilt_atoms.append(RenderedAtom(nxt.slot, 2, "eighth", False, False, True, p1))
+                    rebuilt_atoms.append(RenderedAtom(nxt.slot + 2, 2, "eighth", False, False, True, p2))
+                    i_at += 2
+                    continue
+            i_at += 1
+        atoms = rebuilt_atoms
     run: list[RenderedAtom] = []
 
     def flush_run() -> None:
