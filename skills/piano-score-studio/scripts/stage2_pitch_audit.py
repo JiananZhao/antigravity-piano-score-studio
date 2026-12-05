@@ -962,27 +962,58 @@ def recover_audio_guided_trills(
             )
         return rec_notes, contrast_db
 
-    # --- Case A: Stuck long note (>= 200ms) immediately following rapid 1-2st alternation ---
-    for i in range(2, len(melody)):
+    # --- Case A: Stuck long note (>= 200ms) following >=2 leading 1-2st alternating notes (gap <= 250ms) ---
+    stuck_gap_limit = max(0.250, float(seed_max_gap_sec) + 0.105)
+    for i in range(1, len(melody)):
         n_cur = melody[i]
         if n_cur["dur_sec"] < float(stuck_long_min_dur_sec):
             continue
         n_prev1 = melody[i - 1]
-        n_prev2 = melody[i - 2]
-        if (n_cur["t_on"] - n_prev1["t_on"]) > float(seed_max_gap_sec) + 0.08:
+        gap_prev1 = n_cur["t_on"] - n_prev1["t_on"]
+        if gap_prev1 <= 0.025 or gap_prev1 > stuck_gap_limit:
             continue
-        if (n_prev1["t_on"] - n_prev2["t_on"]) > float(seed_max_gap_sec):
-            continue
-        if n_prev1["dur_sec"] > 0.160 or n_prev2["dur_sec"] > 0.160:
-            continue
-        dp1 = abs(n_cur["midi"] - n_prev1["midi"])
-        dp2 = abs(n_prev1["midi"] - n_prev2["midi"])
-        if not (1 <= dp1 <= 2 and dp1 == dp2 and n_cur["midi"] == n_prev2["midi"]):
+        if n_prev1["dur_sec"] > 0.180:
             continue
 
-        p_main = min(n_cur["midi"], n_prev1["midi"])
-        p_aux = max(n_cur["midi"], n_prev1["midi"])
-        t_s = n_cur["t_on"]
+        dp1 = abs(n_cur["midi"] - n_prev1["midi"])
+        pair_pitches: tuple[int, int] | None = None
+        base_vel = int(round(0.5 * (n_prev1["vel"] + n_cur["vel"])))
+        start_pitch = n_cur["midi"]
+
+        if 1 <= dp1 <= 2:
+            # Matches both 3-note seed (p -> q -> p_stuck) and 2-note leading pair (q -> p_stuck)
+            pair_pitches = (min(n_cur["midi"], n_prev1["midi"]), max(n_cur["midi"], n_prev1["midi"]))
+            if i >= 2:
+                n_prev2 = melody[i - 2]
+                if (
+                    n_prev2["midi"] == n_cur["midi"]
+                    and (n_prev1["t_on"] - n_prev2["t_on"]) <= float(seed_max_gap_sec) + 0.035
+                    and n_prev2["dur_sec"] <= 0.180
+                ):
+                    base_vel = int(round(0.5 * (n_prev1["vel"] + n_prev2["vel"])))
+        elif dp1 == 0 and i >= 2:
+            # Also handle p -> q -> [missing p in <=250ms gap] -> q_stuck
+            n_prev2 = melody[i - 2]
+            dp2 = abs(n_prev1["midi"] - n_prev2["midi"])
+            if (
+                1 <= dp2 <= 2
+                and (n_prev1["t_on"] - n_prev2["t_on"]) <= float(seed_max_gap_sec) + 0.035
+                and n_prev2["dur_sec"] <= 0.180
+            ):
+                pair_pitches = (min(n_prev1["midi"], n_prev2["midi"]), max(n_prev1["midi"], n_prev2["midi"]))
+                base_vel = int(round(0.5 * (n_prev1["vel"] + n_prev2["vel"])))
+                start_pitch = n_prev2["midi"] if gap_prev1 > 0.110 else n_cur["midi"]
+
+        if pair_pitches is None:
+            continue
+
+        p_main, p_aux = pair_pitches
+        # If there is a >110ms pre-stuck gap after n_prev1, include it in STFT recovery so the
+        # reconstructed trill forms a single continuous alternating run for Stage 3 <trill-mark/>.
+        if gap_prev1 > 0.110:
+            t_s = n_prev1["t_on"] + min(max(n_prev1["dur_sec"], 0.045), 0.065)
+        else:
+            t_s = n_cur["t_on"]
         t_e = n_cur["t_on"] + n_cur["dur_sec"]
         # Do not overrun next melody note (preserves closing turn / next phrase)
         if i + 1 < len(melody):
@@ -992,7 +1023,6 @@ def recover_audio_guided_trills(
 
         times, env_m, snr_m = _narrowband_pitch_envelope_db(audio, sr, t_s, t_e, p_main)
         _, env_a, snr_a = _narrowband_pitch_envelope_db(audio, sr, t_s, t_e, p_aux)
-        base_vel = int(round(0.5 * (n_prev1["vel"] + n_prev2["vel"])))
         rec_notes, contrast_db = _extract_alternating_onsets(
             times,
             env_m,
@@ -1001,7 +1031,7 @@ def recover_audio_guided_trills(
             snr_a,
             p_main,
             p_aux,
-            start_pitch=n_cur["midi"],
+            start_pitch=start_pitch,
             t_win_start=t_s,
             t_win_end=t_e,
             base_vel=base_vel,

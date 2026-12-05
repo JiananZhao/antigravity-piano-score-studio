@@ -270,6 +270,131 @@ def test_rh_voicing_polish_reduces_forte_inversion_without_overshoot():
     assert top_v > inner_v, f"Top melody ({top_v}) must lead inner chord tone ({inner_v}) after gentle ducking"
 
 
+
+
+def test_trill_recovery_splits_stuck_long_note_after_2note_pair_and_212ms_gap():
+    """PR #42 follow-up: 2-note leading 1-2st pair + <=250ms gap + >=200ms stuck note splits on >=3 STFT peaks."""
+    sr = 22050
+    # 6 alternating Bb5 (82) <-> C6 (84) oscillations spanning 0.24s .. 1.12s
+    events = [
+        (0.24, 0.09, 82),
+        (0.35, 0.09, 84),
+        (0.47, 0.09, 82),
+        (0.58, 0.09, 84),
+        (0.70, 0.09, 82),
+        (0.81, 0.09, 84),
+        (0.93, 0.09, 82),
+        (1.04, 0.09, 84),
+    ]
+    t_arr = np.arange(int(sr * 1.4), dtype=np.float64) / sr
+    audio_trill = np.zeros_like(t_arr)
+    for t0, dur, midi in events:
+        audio_trill += _synth_piano_tone(sr, t_arr, t0, dur, midi, amp=0.35)
+    # TransKun emitted only 2 leading notes (Bb5 -> C6), then a 212ms gap, then a 560ms stuck Bb5
+    notes = [
+        {"t_on": 0.242, "dur_sec": 0.095, "midi": 82, "vel": 68, "measure": 40},
+        {"t_on": 0.356, "dur_sec": 0.095, "midi": 84, "vel": 70, "measure": 40},
+        {"t_on": 0.568, "dur_sec": 0.560, "midi": 82, "vel": 66, "measure": 40},
+    ]
+    spans, total_rec = s2.recover_audio_guided_trills(notes, audio_trill, sr)
+    assert total_rec >= 4, f"Expected >=4 recovered trill notes across gap+stuck note, got spans={spans}, total={total_rec}"
+    assert len(spans) == 1 and spans[0]["mode"] == "split_stuck_long_note"
+    rec = spans[0]["recovered_notes"]
+    pitches_rec = {n["midi"] for n in rec}
+    assert pitches_rec == {82, 84}, f"Expected both Bb5 & C6 recovered, got {pitches_rec}"
+
+    # Verify Stage 3 condenses the combined leading + recovered alternating run into <trill-mark/>
+    # Simulate 16th-note grid (divisions=4, 1 slot = 0.11s)
+    raw_run = [
+        s3.RawNote(start_slot=idx, dur=1, pitch=(82 if idx % 2 == 0 else 84), hand=1)
+        for idx in range(6)
+    ]
+    condensed = s3.condense_trill_runs_to_ornaments(raw_run, divisions=4)
+    assert condensed == 1 and any(n.trill_mark for n in raw_run)
+
+    # Negative check: 2-note pair + genuine sustained long note (no oscillation) must NOT split
+    audio_sustained = np.zeros_like(t_arr)
+    for t0, dur, midi in [(0.24, 0.09, 82), (0.35, 0.09, 84), (0.56, 0.58, 82)]:
+        audio_sustained += _synth_piano_tone(sr, t_arr, t0, dur, midi, amp=0.35)
+    spans_no, total_no = s2.recover_audio_guided_trills(notes, audio_sustained, sr)
+    assert total_no == 0 and len(spans_no) == 0, f"Genuine sustained note must not be split, got {spans_no}"
+
+
+def test_plan_score_octave_shifts_15ma_for_g7_and_eval_zero_excess_ledgers():
+    """PR #42 follow-up: Extreme treble G7 (MIDI 103) upgrades 8va -> 15ma cleanly so notes_gt3_ledger_lines == 0."""
+    import xml.etree.ElementTree as ET
+    import eval_gate_runner as egr
+
+    pc_table = s3.SHARP_PC_SPELLING
+    # Bar 214 sequence: G6(91) -> B6(95) -> G7(103) -> G7(103) -> F#7(102) -> D6(86)
+    pitches_seq = [91, 95, 103, 103, 102, 86]
+    tl = [
+        (214, 1, idx, [p], "G", (False, False), (False, False))
+        for idx, p in enumerate(pitches_seq)
+    ]
+    starts, stops = s3.plan_score_octave_shifts(tl, pc_table)
+    assert starts.get((214, 1, 0)) == "down"
+    assert stops.get((214, 1, 1)) == "stop"
+    assert starts.get((214, 1, 2)) == "down15"
+    assert stops.get((214, 1, 3)) == "stop15"
+    assert starts.get((214, 1, 4)) == "down"
+    assert len(starts) == len(stops), f"Unclosed octave shifts: starts={starts}, stops={stops}"
+
+    # Build minimal MusicXML mirroring stage3 emission and validate with eval_gate_runner
+    root = ET.Element("score-partwise")
+    part = ET.SubElement(root, "part", id="P1")
+    meas = ET.SubElement(part, "measure", number="214")
+    attr = ET.SubElement(meas, "attributes")
+    c1 = ET.SubElement(attr, "clef", number="1")
+    ET.SubElement(c1, "sign").text = "G"
+    ET.SubElement(c1, "line").text = "2"
+
+    for idx, midi in enumerate(pitches_seq):
+        akey = (214, 1, idx)
+        if akey in starts:
+            otok = starts[akey]
+            otype = "down" if otok.startswith("down") else "up"
+            osize = "15" if otok.endswith("15") else "8"
+            odir = ET.SubElement(meas, "direction", placement="above")
+            ET.SubElement(ET.SubElement(odir, "direction-type"), "octave-shift", type=otype, size=osize)
+            ET.SubElement(odir, "staff").text = "1"
+        n = ET.SubElement(meas, "note")
+        step, alter = pc_table[midi % 12]
+        pe = ET.SubElement(n, "pitch")
+        ET.SubElement(pe, "step").text = step
+        if alter != 0:
+            ET.SubElement(pe, "alter").text = str(alter)
+        ET.SubElement(pe, "octave").text = str((midi // 12) - 1)
+        ET.SubElement(n, "duration").text = "1"
+        ET.SubElement(n, "voice").text = "1"
+        ET.SubElement(n, "staff").text = "1"
+        if akey in stops:
+            stok = stops[akey]
+            osize = "15" if stok.endswith("15") else "8"
+            odir_s = ET.SubElement(meas, "direction", placement="above")
+            ET.SubElement(ET.SubElement(odir_s, "direction-type"), "octave-shift", type="stop", size=osize)
+            ET.SubElement(odir_s, "staff").text = "1"
+
+    ev = egr.evaluate_ledger_lines_and_octave_shifts(root)
+    assert ev["notes_gt3_ledger_lines"] == 0, f"Expected 0 excess ledger lines for G7 under 15ma, got {ev}"
+    assert ev["unclosed_octave_shifts"] == 0, f"Expected 0 unclosed octave shifts, got {ev}"
+
+
+def test_rh_voicing_polish_ducks_inner_even_when_top_lift_blocked():
+    """PR #42 follow-up: Forte RH inner tone still ducks gently when top note was closed-loop attenuated."""
+    notes = [
+        {"st": 2.0, "et": 2.4, "pitch": 81, "staff": 1, "measure": 20, "raw_vel": 64, "calc_vel": 60, "closed_loop_delta_vel": -18},
+        {"st": 2.0, "et": 2.4, "pitch": 74, "staff": 1, "measure": 20, "raw_vel": 72, "calc_vel": 72, "closed_loop_delta_vel": -2},
+    ]
+    adj = pv.enforce_top_voice_voicing_floor(notes)
+    assert adj >= 1
+    assert notes[0]["calc_vel"] == 60, "Closed-loop attenuated top note must NOT be lifted"
+    assert notes[1]["calc_vel"] < notes[0]["calc_vel"], (
+        f"Protruding inner tone ({notes[1]['calc_vel']}) must duck below top note ({notes[0]['calc_vel']})"
+    )
+    assert notes[1].get("inner_voicing_ducked") is True
+
+
 if __name__ == "__main__":
     tests = [
         test_high_pulse_ghost_flags_weak_f0_ghost_while_keeping_genuine_climax,
@@ -282,6 +407,9 @@ if __name__ == "__main__":
         test_plan_score_octave_shifts_covers_extreme_notes_on_both_clefs_and_ties,
         test_build_voice_atoms_s3ab_never_creates_cross_hand_same_pitch_overlap,
         test_rh_voicing_polish_reduces_forte_inversion_without_overshoot,
+        test_trill_recovery_splits_stuck_long_note_after_2note_pair_and_212ms_gap,
+        test_plan_score_octave_shifts_15ma_for_g7_and_eval_zero_excess_ledgers,
+        test_rh_voicing_polish_ducks_inner_even_when_top_lift_blocked,
     ]
     for fn in tests:
         fn()
