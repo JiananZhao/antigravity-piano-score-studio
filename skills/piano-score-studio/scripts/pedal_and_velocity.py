@@ -703,7 +703,47 @@ def load_confirmed_ghosts_from_audit(pitch_audit_path: Path | None) -> list[tupl
                 ghosts.append((float(item["t_on"]), int(item["weaker_midi"])))
             except (KeyError, TypeError, ValueError):
                 continue
+    for item in data.get("high_pulse_ghosts", []):
+        if item.get("verdict") == "CONFIRMED_HIGH_PULSE_GHOST":
+            try:
+                ghosts.append((float(item["t_on"]), int(item["weaker_midi"])))
+            except (KeyError, TypeError, ValueError):
+                continue
     return ghosts
+
+
+def load_suspect_weak_notes_from_audit(pitch_audit_path: Path | None) -> list[tuple[float, int]]:
+    """Return `(t_on, midi_pitch)` pairs flagged as weak/suspect in Stage 2 pitch_audit.json."""
+    if pitch_audit_path is None or not pitch_audit_path.is_file():
+        return []
+    import json
+
+    try:
+        data = json.loads(pitch_audit_path.read_text(encoding="utf-8"))
+    except Exception:
+        return []
+    suspects: list[tuple[float, int]] = []
+    for item in data.get("register_outliers", []):
+        if item.get("verdict") in ("SUSPECT_WEAK_OUTLIER", "CONFIRMED_REGISTER_GHOST"):
+            try:
+                suspects.append((float(item["t_on"]), int(item["weaker_midi"])))
+            except (KeyError, TypeError, ValueError):
+                continue
+    for item in data.get("high_pulse_ghosts", []):
+        try:
+            suspects.append((float(item["t_on"]), int(item["weaker_midi"])))
+        except (KeyError, TypeError, ValueError):
+            continue
+    th = data.get("thresholds") or {}
+    weak_snr = float(th.get("weak_oos_snr_db", 12.0))
+    weak_og = float(th.get("ghost_og_db", 3.0))
+    for item in data.get("out_of_scale_notes", []):
+        try:
+            if float(item.get("snr_db", 99.0)) < weak_snr or float(item.get("og_db", 99.0)) < weak_og:
+                suspects.append((float(item["t_on"]), int(item["midi"])))
+        except (KeyError, TypeError, ValueError):
+            continue
+    return suspects
 
 
 def effective_rh_velocity_cap(
@@ -1242,6 +1282,7 @@ def build_performance_notes_from_raw_midi(
                 "pitch": p,
                 "staff": staff,
                 "arpeggiate": False,
+                "raw_vel": int(vel),
                 "calc_vel": int(np.clip(int(vel), 10, effective_rh_velocity_cap(p, rh_cap, high_register_start_midi, high_register_vel_cap, ramp_semitones=high_register_ramp_semitones) if staff == 1 else effective_lh_velocity_cap(p, lh_cap, bass_register_end_midi, bass_register_vel_cap, ramp_semitones=bass_register_ramp_semitones))),
                 "timing_aligned_transkun": True,
                 "vel_fused_transkun": True,
@@ -1391,7 +1432,7 @@ def closed_loop_velocity_calibration(
             p = int(n["pitch"])
             orig_db = _pitch_db(sp_o, fs_o, sr_orig, p, chord_pitches)
             rend_db = _pitch_db(sp_r, fs_r, sr_rend, p, chord_pitches)
-            if max(orig_db, rend_db) < -55.0:
+            if max(orig_db, rend_db) < -68.0:
                 continue
             if sp_o_pre is not None:
                 pre_db = _pitch_db(sp_o_pre, fs_o, sr_orig, p, chord_pitches)
@@ -1417,6 +1458,7 @@ def closed_loop_velocity_calibration(
         err_db = raw_err_db - zone_bias_db[z]
         abs_errs.append(abs(err_db))
         if abs(err_db) <= deadband_db:
+            n["closed_loop_delta_vel"] = 0
             continue
 
         corr_db = float(np.clip(damping * err_db, -max_corr_db, max_corr_db))
@@ -1447,10 +1489,42 @@ def closed_loop_velocity_calibration(
         elif (not is_rh) and p <= 48 and orig_db > -25.0 and cur_v >= 68:
             raw_new_v = max(raw_new_v, cur_v - 12)
         new_v = int(np.clip(raw_new_v, int(min_vel), staff_cap))
+        n["closed_loop_delta_vel"] = int(new_v - cur_v)
         if new_v != cur_v:
             n["calc_vel"] = new_v
             n["closed_loop_calibrated"] = True
             adjusted += 1
+
+    # PR #41 Quiet-passage (pp / outro) local RMS alignment:
+    # For passages where original local loudness <= -32 dBFS (e.g. pp outros), allow
+    # deeper downward velocity attenuation (down to min_vel=8) so Salamander plays
+    # genuine soft layers instead of sticking +5..+6 dB too loud.
+    for cl in clusters:
+        t_win = min(float(x["st"]) for x in cl)
+        t_end_w = min(t_last, t_win + 1.5)
+        io0, io1 = int(t_win * sr_orig), int(t_end_w * sr_orig)
+        ir0, ir1 = int(t_win * sr_rend), int(t_end_w * sr_rend)
+        if (io1 - io0) < 256 or (ir1 - ir0) < 256:
+            continue
+        o_rms2 = float(np.mean(orig_2d[io0:io1] ** 2))
+        r_rms2 = float(np.mean(rend_2d[ir0:ir1] ** 2))
+        if o_rms2 <= 1e-12 or r_rms2 <= 1e-12:
+            continue
+        o_loc_db = 10.0 * float(np.log10(o_rms2))
+        r_loc_db = 10.0 * float(np.log10(r_rms2))
+        if -62.0 <= o_loc_db <= -32.0:
+            excess_db = (r_loc_db - o_loc_db) - global_diff_db
+            if excess_db > 1.5:
+                pp_corr_db = min(excess_db * 0.85, 12.0)
+                scale = 10.0 ** (-pp_corr_db / 22.0)
+                for n in cl:
+                    cur_v = int(n.get("calc_vel", 64))
+                    new_v = int(np.clip(round(cur_v * scale), 8, cur_v))
+                    if new_v < cur_v:
+                        n["calc_vel"] = new_v
+                        n["closed_loop_delta_vel"] = int(n.get("closed_loop_delta_vel", 0)) + (new_v - cur_v)
+                        n["quiet_passage_attenuated"] = True
+                        adjusted += 1
 
     if melody_phrase_spike_start_midi is not None and melody_phrase_spike_limit is not None:
         adjusted += clamp_high_register_phrase_spikes(
@@ -1483,21 +1557,35 @@ def enforce_top_voice_voicing_floor(
     chord_window_sec: float = 0.035,
     min_top_lead_rh: int = 4,
     min_inner_vel_trigger: int = 45,
+    min_raw_vel: int = 68,
+    min_closed_loop_delta: int = -10,
+    max_single_lift: int = 16,
+    max_above_raw_vel: int = 8,
     rh_cap: int = 98,
     lh_cap: int = 90,
     high_register_start_midi: int | None = None,
     high_register_vel_cap: int | None = None,
     high_register_ramp_semitones: int = 6,
 ) -> int:
-    """PR #41: Prevent voicing inversion in simultaneous chords.
+    """PR #41: Evidence-gated voicing floor preventing climax inversion without overshoot.
 
-    Within each same-hand simultaneous chord (`delta_t <= chord_window_sec`), ensures
-    the top melody note (highest pitch in RH) is never quieter than inner accompaniment
-    notes by enforcing `vel_top >= max(vel_inner) + min_top_lead_rh` (bounded by staff cap).
-    Returns number of notes raised.
+    Raises the top melody note in a simultaneous chord ONLY when:
+      1. `raw_vel >= min_raw_vel` (never force-lifts genuinely soft high notes).
+      2. Closed-loop acoustic calibration did not strongly attenuate this note or
+         its measure's high register (`closed_loop_delta_vel > min_closed_loop_delta`)
+         and it is not in a quiet `pp` passage.
+      3. Single lift is bounded by `<= max_single_lift` (+16) and final velocity
+         never exceeds `raw_vel + max_above_raw_vel` (+8) or staff cap.
     """
     if not notes:
         return 0
+
+    # Pre-compute per-measure high-register median closed-loop delta to respect band attenuation
+    meas_hi_deltas: dict[int, list[int]] = {}
+    for n in notes:
+        if "closed_loop_delta_vel" in n and int(n["pitch"]) >= 72:
+            meas_hi_deltas.setdefault(int(n.get("measure", 0)), []).append(int(n["closed_loop_delta_vel"]))
+    meas_hi_med = {m: float(np.median(ds)) for m, ds in meas_hi_deltas.items() if ds}
 
     adjusted = 0
     for staff_id in (1, 2):
@@ -1519,6 +1607,18 @@ def enforce_top_voice_voicing_floor(
             if len(cl) < 2:
                 continue
             top_n = max(cl, key=lambda x: int(x["pitch"]))
+            if top_n.get("quiet_passage_attenuated"):
+                continue
+            raw_v = int(top_n.get("raw_vel", top_n.get("calc_vel", 64)))
+            if raw_v < int(min_raw_vel):
+                continue
+            cl_delta = int(top_n.get("closed_loop_delta_vel", 0))
+            if cl_delta <= int(min_closed_loop_delta):
+                continue
+            m_num = int(top_n.get("measure", 0))
+            if int(top_n["pitch"]) >= 72 and m_num in meas_hi_med and meas_hi_med[m_num] <= float(min_closed_loop_delta):
+                continue
+
             inner_vels = [int(x.get("calc_vel", 64)) for x in cl if x is not top_n]
             if not inner_vels:
                 continue
@@ -1537,8 +1637,13 @@ def enforce_top_voice_voicing_floor(
                 if staff_id == 1
                 else int(lh_cap)
             )
-            target_v = min(cap, max_inner + lead)
             cur_v = int(top_n.get("calc_vel", 64))
+            target_v = min(
+                cap,
+                max_inner + lead,
+                cur_v + int(max_single_lift),
+                raw_v + int(max_above_raw_vel),
+            )
             if cur_v < target_v:
                 top_n["calc_vel"] = int(target_v)
                 top_n["top_voice_floored"] = True
@@ -1552,18 +1657,22 @@ def bridge_short_strong_notes_across_pedal_gaps(
     controllers: list[dict],
     rate: int = 48000,
     min_vel: int = 55,
+    min_raw_vel: int = 62,
     short_dur_sec: float = 0.100,
     target_min_dur_sec: float = 0.110,
     pedal_gap_window_sec: float = 0.120,
     next_same_pitch_margin_sec: float = 0.120,
     catch_overlap_sec: float = 0.025,
+    suspect_weak_notes: Sequence[tuple[float, int]] = (),
+    suspect_high_min_midi: int = 72,
+    suspect_tol_sec: float = 0.15,
 ) -> int:
-    """PR #41: Anti-starve pedal-gap bridge for short strong notes.
+    """PR #41: Evidence-gated anti-starve pedal-gap bridge for short strong notes.
 
-    Extends strong notes (`vel >= min_vel`, `dur < short_dur_sec`) whose release falls
-    into a CC64 pedal-up gap (or right before a pedal lift) so the piano damper does
-    not choke the string at 50 ms before body resonance develops. Never overlaps the
-    next same-pitch onset (keeps a 15 ms re-strike clearance).
+    Extends strong notes (`vel >= min_vel`, `raw_vel >= min_raw_vel`, `dur < short_dur_sec`)
+    whose release falls into a CC64 pedal-up gap so the piano damper does not choke
+    the string at 50 ms before body resonance develops. Skips weak raw-MIDI notes and
+    high-register notes (`>= C5`) flagged as suspect weak fundamental in pitch_audit.
     """
     if not notes:
         return 0
@@ -1593,6 +1702,10 @@ def bridge_short_strong_notes_across_pedal_gaps(
                 return True
         return False
 
+    suspect_by_pitch: dict[int, list[float]] = {}
+    for s_t, s_p in suspect_weak_notes:
+        suspect_by_pitch.setdefault(int(s_p), []).append(float(s_t))
+
     by_pitch: dict[int, list[dict]] = {}
     for n in notes:
         by_pitch.setdefault(int(n["pitch"]), []).append(n)
@@ -1603,12 +1716,18 @@ def bridge_short_strong_notes_across_pedal_gaps(
     for plist in by_pitch.values():
         for idx, n in enumerate(plist):
             vel = int(n.get("calc_vel", 64))
-            if vel < int(min_vel):
+            raw_v = int(n.get("raw_vel", vel))
+            if vel < int(min_vel) or raw_v < int(min_raw_vel):
                 continue
             st = float(n["st"])
             et = float(n["et"])
             if (et - st) >= float(short_dur_sec) - 1e-6:
                 continue
+            pitch = int(n["pitch"])
+            if pitch >= int(suspect_high_min_midi):
+                s_times = suspect_by_pitch.get(pitch)
+                if s_times and any(abs(st - s_t) <= float(suspect_tol_sec) for s_t in s_times):
+                    continue
             if _pedal_covers_safely(et):
                 continue
 
