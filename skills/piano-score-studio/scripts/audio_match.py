@@ -336,7 +336,11 @@ def apply_eq_fft(
     if n_samples == 0 or len(band_freqs) == 0:
         return arr[:, 0].copy() if was_1d else arr.copy()
 
-    n_fft = 1 << (n_samples - 1).bit_length()
+    # Symmetric zero-padding prevents circular wrap-around of the non-causal zero-phase EQ
+    # kernel (which otherwise leaks track-ending tail energy back into t=0.0s).
+    pad = min(n_samples, max(2048, int(round(0.25 * float(sr)))))
+    padded_len = n_samples + 2 * pad
+    n_fft = 1 << (padded_len - 1).bit_length()
     freqs = np.fft.rfftfreq(n_fft, 1.0 / float(sr))
     log_bands = np.log2(np.maximum(np.asarray(band_freqs, dtype=np.float64), 1.0))
     log_freqs = np.log2(np.maximum(freqs, 1.0))
@@ -346,8 +350,9 @@ def apply_eq_fft(
 
     out = np.empty_like(arr)
     for ch in range(n_ch):
-        sp = np.fft.rfft(arr[:, ch], n=n_fft)
-        out[:, ch] = np.fft.irfft(sp * gain_lin, n=n_fft)[:n_samples]
+        padded = np.pad(arr[:, ch], (pad, pad), mode="constant")
+        sp = np.fft.rfft(padded, n=n_fft)
+        out[:, ch] = np.fft.irfft(sp * gain_lin, n=n_fft)[pad : pad + n_samples]
     return out[:, 0] if was_1d else out
 
 

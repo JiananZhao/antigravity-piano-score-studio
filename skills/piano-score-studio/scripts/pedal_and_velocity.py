@@ -385,6 +385,82 @@ def read_midi_soft_pedal_spans(midi_path: Path) -> list[tuple[float, float]]:
     return spans
 
 
+def sanitize_soft_pedal_events(
+    soft_events: Sequence[dict],
+    soft_spans: Sequence[tuple[float, float]],
+    notes: Sequence[dict],
+    orig_dur_sec: float,
+    rate: int = 48000,
+    min_span_sec: float = 0.35,
+    max_plausible_vel: float = 74.0,
+    global_ratio_threshold: float = 0.50,
+    global_vel_threshold: float = 62.0,
+) -> tuple[list[dict], list[tuple[float, float]], dict]:
+    """Filter out false-positive neural CC67 (una corda) hallucinations.
+
+    Neural piano transcribers can confuse warm/dark recording EQ with una-corda pedaling,
+    causing rapid mid-phrase timbre flickering or >50% CC67 coverage during energetic allegros.
+    This guard:
+      1. Suppresses all CC67 events if raw coverage >= `global_ratio_threshold` while the piece's
+         overall median note velocity >= `global_vel_threshold` (recording-EQ false positive).
+      2. Drops ultra-short micro-flicker spans (< `min_span_sec`).
+      3. Drops individual spans whose active notes have median velocity > `max_plausible_vel`.
+    """
+    dur_sec = max(float(orig_dur_sec), 1e-3)
+    raw_spans = [(float(a), float(b)) for a, b in soft_spans if float(b) > float(a)]
+    raw_ratio = float(sum(b - a for a, b in raw_spans) / dur_sec)
+    if not raw_spans or not soft_events:
+        return list(soft_events), raw_spans, {
+            "raw_spans": len(raw_spans),
+            "kept_spans": len(raw_spans),
+            "dropped_spans": 0,
+            "raw_soft_ratio": round(raw_ratio, 4),
+            "clean_soft_ratio": round(raw_ratio, 4),
+            "global_suppressed": False,
+        }
+
+    all_vels = [float(n.get("calc_vel", 64)) for n in notes]
+    piece_med_vel = float(np.median(all_vels)) if all_vels else 0.0
+    if raw_ratio >= float(global_ratio_threshold) and piece_med_vel >= float(global_vel_threshold):
+        return [], [], {
+            "raw_spans": len(raw_spans),
+            "kept_spans": 0,
+            "dropped_spans": len(raw_spans),
+            "raw_soft_ratio": round(raw_ratio, 4),
+            "clean_soft_ratio": 0.0,
+            "global_suppressed": True,
+            "piece_median_vel": round(piece_med_vel, 2),
+        }
+
+    kept_spans: list[tuple[float, float]] = []
+    for a, b in raw_spans:
+        if (b - a) < float(min_span_sec):
+            continue
+        span_vels = [
+            float(n.get("calc_vel", 64))
+            for n in notes
+            if float(n["st"]) < b and float(n["et"]) > a
+        ]
+        if span_vels and float(np.median(span_vels)) > float(max_plausible_vel):
+            continue
+        kept_spans.append((a, b))
+
+    clean_events: list[dict] = []
+    for a, b in kept_spans:
+        clean_events.append({"sample": max(0, int(round(a * rate))), "channel": 1, "controller": 67, "value": 127})
+        clean_events.append({"sample": max(0, int(round(b * rate))), "channel": 1, "controller": 67, "value": 0})
+    clean_ratio = float(sum(b - a for a, b in kept_spans) / dur_sec)
+    return clean_events, kept_spans, {
+        "raw_spans": len(raw_spans),
+        "kept_spans": len(kept_spans),
+        "dropped_spans": len(raw_spans) - len(kept_spans),
+        "raw_soft_ratio": round(raw_ratio, 4),
+        "clean_soft_ratio": round(clean_ratio, 4),
+        "global_suppressed": False,
+        "piece_median_vel": round(piece_med_vel, 2),
+    }
+
+
 def read_midi_velocity_events(midi_path: Path) -> list[tuple[float, int, int]]:
     """Read (start_sec, pitch, velocity) tuples from a MIDI file using its tempo map."""
     return [(st, p, v) for st, _, p, v in read_midi_performance_events(midi_path)]
@@ -855,11 +931,18 @@ def shape_arpeggio_clusters(
     rh_cap: int = 94,
     lh_cap: int = 90,
     min_vel: int = 10,
+    require_chord_overlap: bool = True,
+    min_tail_overlap_sec: float = 0.020,
+    min_mean_step_semitones: float = 2.5,
 ) -> tuple[int, int]:
     """Smooth micro-timing jitter and shape natural velocity arcs across rolled-chord / arpeggio clusters.
 
     Detects strictly monotonic (ascending or descending) runs of >= `min_notes` distinct pitches
     with consecutive inter-onset gaps in `[min_dt_sec, max_dt_sec]` and total span <= `max_span_sec`.
+    When `require_chord_overlap=True` (default), also verifies that the cluster behaves physically like
+    a rolled chord (earlier notes sustain past the final onset by >= `min_tail_overlap_sec` and average
+    pitch spacing >= `min_mean_step_semitones`), preventing false-positive warping of fast classical
+    melodic scale runs and ornaments.
     Anchors the first and last note onsets (zero phrase drift), gently de-jitters internal roll timing,
     softens protruding inner passing tones, and lets the top melody note emerge cleanly.
 
@@ -901,7 +984,19 @@ def shape_arpeggio_clusters(
             t0 = float(notes[run[0]]["st"])
             t1 = float(notes[run[-1]]["st"])
             span = t1 - t0
-            if span >= float(min_dt_sec) * (m - 1) * 0.75:
+            is_rolled_chord = True
+            if require_chord_overlap:
+                steps = [abs(int(notes[run[k + 1]]["pitch"]) - int(notes[run[k]]["pitch"])) for k in range(m - 1)]
+                mean_step = sum(steps) / float(max(1, len(steps)))
+                first_held = float(notes[run[0]]["et"]) >= t1 + float(min_tail_overlap_sec)
+                held_cnt = sum(1 for k in range(m - 1) if float(notes[run[k]]["et"]) >= t1 + float(min_tail_overlap_sec))
+                if (
+                    mean_step < float(min_mean_step_semitones)
+                    or not first_held
+                    or (held_cnt / float(m - 1)) < 0.5
+                ):
+                    is_rolled_chord = False
+            if is_rolled_chord and span >= float(min_dt_sec) * (m - 1) * 0.75:
                 # 1. Smooth internal roll timing while keeping first & last onsets anchored
                 if timing_smooth > 0.0 and m >= 3:
                     for k in range(1, m - 1):
