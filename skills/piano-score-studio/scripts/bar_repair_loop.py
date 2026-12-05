@@ -107,6 +107,7 @@ def propose_bar_repairs(
             m_num = int(m.attrib.get("number", "1"))
             cur, last_on = 0, 0
             chords: dict[tuple[str, str, int], list[tuple[int, bool]]] = {}
+            staff_onsets: dict[tuple[str, int], list[int]] = {}
             for el in m:
                 if el.tag == "backup":
                     cur -= int(el.findtext("duration", "0"))
@@ -126,18 +127,23 @@ def propose_bar_repairs(
                         midi_p = (int(p.findtext("octave")) + 1) * 12 + STEP_MAP[p.findtext("step")] + int(p.findtext("alter", "0"))
                         has_arp = el.find(".//notations/arpeggiate") is not None
                         chords.setdefault((st, v, on), []).append((midi_p, has_arp))
-            for (st, _, _), grp in chords.items():
+                        staff_onsets.setdefault((st, on), []).append(midi_p)
+            for (st, _, on), grp in chords.items():
                 if len(grp) >= 2:
                     pitches = sorted(x[0] for x in grp)
                     if (pitches[-1] - pitches[0]) > 12 and not any(x[1] for x in grp):
+                        target_st = "2" if st == "1" else "1"
+                        moved_p = pitches[0] if st == "1" else pitches[-1]
+                        opp_pitches = staff_onsets.get((target_st, on), [])
+                        new_opp = opp_pitches + [moved_p]
+                        # Guard: never propose force_hand if it creates an impossible >16st cross-voice span
+                        if len(new_opp) >= 2 and (max(new_opp) - min(new_opp)) > 16:
+                            continue
                         b_key = str(m_num)
                         entry = proposals.setdefault(b_key, {"reason": []})
                         fh = entry.setdefault("force_hand", {})
-                        # Move extreme note to opposite staff to relieve span > 12st
-                        if st == "1":
-                            fh[str(pitches[0])] = 2
-                        else:
-                            fh[str(pitches[-1])] = 1
+                        fh[str(moved_p)] = int(target_st)
+                        staff_onsets.setdefault((target_st, on), []).append(moved_p)
                         entry["reason"].append(f"wide_span_gt12:staff{st}")
 
     # 3. If eval_report flags high visible rests, disable gap-bridging suppression or enable bridging locally

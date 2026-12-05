@@ -29,17 +29,17 @@
     "target_rh_lh_diff_db": 2.5,
     "lh_ceiling_vel": 96,
     "rh_ceiling_vel": 98,
-    "high_register_start_midi": 76,
-    "high_register_vel_cap": 86,
+    "high_register_start_midi": 82,
+    "high_register_vel_cap": 94,
     "high_register_ramp_semitones": 6,
     "high_register_max_rise_vel": 12,
-    "high_phrase_spike_limit": 14,
+    "high_phrase_spike_limit": 18,
     "melody_phrase_spike_start_midi": 64,
-    "melody_phrase_spike_limit": 14,
+    "melody_phrase_spike_limit": 18,
     "bass_register_end_midi": 48,
-    "bass_register_vel_cap": 86,
+    "bass_register_vel_cap": 92,
     "bass_register_ramp_semitones": 6,
-    "bass_phrase_spike_limit": 14
+    "bass_phrase_spike_limit": 18
   },
   "eval_rubric": {
     "s1_min_circular_r_pass": 0.5,
