@@ -1029,23 +1029,53 @@ def plan_score_octave_shifts(
 
     n = len(norm_tl)
     need_8va = [False] * n
+    need_15ma = [False] * n
     need_8vb = [False] * n
+    need_15mb = [False] * n
     can_hold_8va = [False] * n
+    can_hold_15ma = [False] * n
     can_hold_8vb = [False] * n
+    can_hold_15mb = [False] * n
 
     for i, (_, _, _, pitches, csign, _, _, _) in enumerate(norm_tl):
         if not pitches:
             continue
+        need_15ma[i] = (
+            any(count_ledger_lines(p, pc_table, csign, octave_shift_diatonic=-7)[0] > 3 for p in pitches)
+            and all(count_ledger_lines(p, pc_table, csign, octave_shift_diatonic=-14)[1] <= 3 for p in pitches)
+        )
         need_8va[i] = (
-            any(count_ledger_lines(p, pc_table, csign)[0] > 3 for p in pitches)
+            not need_15ma[i]
+            and any(count_ledger_lines(p, pc_table, csign)[0] > 3 for p in pitches)
             and all(count_ledger_lines(p, pc_table, csign, octave_shift_diatonic=-7)[1] <= 3 for p in pitches)
         )
         can_hold_8va[i] = all(count_ledger_lines(p, pc_table, csign, octave_shift_diatonic=-7)[1] <= 2 for p in pitches)
+        can_hold_15ma[i] = all(count_ledger_lines(p, pc_table, csign, octave_shift_diatonic=-14)[1] <= 2 for p in pitches)
+        need_15mb[i] = (
+            any(count_ledger_lines(p, pc_table, csign, octave_shift_diatonic=7)[0] < -3 for p in pitches)
+            and all(count_ledger_lines(p, pc_table, csign, octave_shift_diatonic=14)[1] <= 3 for p in pitches)
+        )
         need_8vb[i] = (
-            any(count_ledger_lines(p, pc_table, csign)[0] < -3 for p in pitches)
+            not need_15mb[i]
+            and any(count_ledger_lines(p, pc_table, csign)[0] < -3 for p in pitches)
             and all(count_ledger_lines(p, pc_table, csign, octave_shift_diatonic=7)[1] <= 3 for p in pitches)
         )
         can_hold_8vb[i] = all(count_ledger_lines(p, pc_table, csign, octave_shift_diatonic=7)[1] <= 2 for p in pitches)
+        can_hold_15mb[i] = all(count_ledger_lines(p, pc_table, csign, octave_shift_diatonic=14)[1] <= 2 for p in pitches)
+
+    def _stop_tok(st: str) -> str:
+        return "stop15" if st.endswith("15") else "stop"
+
+    def _start_needed(idx: int) -> str | None:
+        if need_15ma[idx]:
+            return "down15"
+        if need_8va[idx]:
+            return "down"
+        if need_15mb[idx]:
+            return "up15"
+        if need_8vb[idx]:
+            return "up"
+        return None
 
     active: str | None = None
     last_key: tuple[int, int, int] | None = None
@@ -1053,57 +1083,87 @@ def plan_score_octave_shifts(
 
     for i, (b, v_id, a_idx, pitches, csign, has_v2_conflict, in_tie_span, is_tie_stop) in enumerate(norm_tl):
         key = (b, v_id, a_idx)
-        # Only break a cross-bar 8va/8vb bracket when V2 actually conflicts AND we are not mid-tie
+        # Only break a cross-bar 8va/8vb/15ma/15mb bracket when V2 actually conflicts AND we are not mid-tie
         if isinstance(has_v2_conflict, tuple):
-            v2_blocks_active = (has_v2_conflict[0] if active == "down" else has_v2_conflict[1])
+            v2_blocks_active = (has_v2_conflict[0] if (active or "").startswith("down") else has_v2_conflict[1])
         else:
             v2_blocks_active = bool(has_v2_conflict)
         if active is not None and last_bar is not None and b != last_bar and v2_blocks_active and not in_tie_span:
             if last_key is not None:
-                stops[last_key] = "stop"
+                stops[last_key] = _stop_tok(active)
             active = None
 
         if active is None:
-            if need_8va[i]:
-                starts[key] = "down"
-                active = "down"
-            elif need_8vb[i]:
-                starts[key] = "up"
-                active = "up"
+            nxt = _start_needed(i)
+            if nxt is not None:
+                starts[key] = nxt
+                active = nxt
         elif active == "down":
             upcoming_8va = any(need_8va[j] for j in range(i + 1, min(n, i + 7)))
             stay = (
                 need_8va[i]
                 or (in_tie_span and all(count_ledger_lines(p, pc_table, csign, octave_shift_diatonic=-7)[1] <= 3 for p in pitches))
-                or (can_hold_8va[i] and (upcoming_8va or any(count_ledger_lines(p, pc_table, csign)[0] >= 2 for p in pitches)))
+                or (not need_15ma[i] and can_hold_8va[i] and (upcoming_8va or any(count_ledger_lines(p, pc_table, csign)[0] >= 2 for p in pitches)))
             )
             if not stay:
                 if last_key is not None:
-                    stops[last_key] = "stop"
+                    stops[last_key] = _stop_tok(active)
                 active = None
-                if need_8vb[i]:
-                    starts[key] = "up"
-                    active = "up"
+                nxt = _start_needed(i)
+                if nxt is not None:
+                    starts[key] = nxt
+                    active = nxt
+        elif active == "down15":
+            upcoming_15ma = any(need_15ma[j] for j in range(i + 1, min(n, i + 7)))
+            stay = (
+                need_15ma[i]
+                or (in_tie_span and all(count_ledger_lines(p, pc_table, csign, octave_shift_diatonic=-14)[1] <= 3 for p in pitches))
+                or (can_hold_15ma[i] and upcoming_15ma)
+            )
+            if not stay:
+                if last_key is not None:
+                    stops[last_key] = _stop_tok(active)
+                active = None
+                nxt = _start_needed(i)
+                if nxt is not None:
+                    starts[key] = nxt
+                    active = nxt
         elif active == "up":
             upcoming_8vb = any(need_8vb[j] for j in range(i + 1, min(n, i + 7)))
             stay = (
                 need_8vb[i]
                 or (in_tie_span and all(count_ledger_lines(p, pc_table, csign, octave_shift_diatonic=7)[1] <= 3 for p in pitches))
-                or (can_hold_8vb[i] and (upcoming_8vb or any(count_ledger_lines(p, pc_table, csign)[0] <= -2 for p in pitches)))
+                or (not need_15mb[i] and can_hold_8vb[i] and (upcoming_8vb or any(count_ledger_lines(p, pc_table, csign)[0] <= -2 for p in pitches)))
             )
             if not stay:
                 if last_key is not None:
-                    stops[last_key] = "stop"
+                    stops[last_key] = _stop_tok(active)
                 active = None
-                if need_8va[i]:
-                    starts[key] = "down"
-                    active = "down"
+                nxt = _start_needed(i)
+                if nxt is not None:
+                    starts[key] = nxt
+                    active = nxt
+        elif active == "up15":
+            upcoming_15mb = any(need_15mb[j] for j in range(i + 1, min(n, i + 7)))
+            stay = (
+                need_15mb[i]
+                or (in_tie_span and all(count_ledger_lines(p, pc_table, csign, octave_shift_diatonic=14)[1] <= 3 for p in pitches))
+                or (can_hold_15mb[i] and upcoming_15mb)
+            )
+            if not stay:
+                if last_key is not None:
+                    stops[last_key] = _stop_tok(active)
+                active = None
+                nxt = _start_needed(i)
+                if nxt is not None:
+                    starts[key] = nxt
+                    active = nxt
 
         last_key = key
         last_bar = b
 
     if active is not None and last_key is not None:
-        stops[last_key] = "stop"
+        stops[last_key] = _stop_tok(active)
 
     return starts, stops
 
@@ -3208,9 +3268,11 @@ def main() -> None:
                                     ET.SubElement(dp, "staff").text = str(int(p_staff))
                                     emitted_inline_peds += 1
                     if akey in oct_starts_all:
-                        otype = oct_starts_all[akey]
+                        otok = oct_starts_all[akey]
+                        otype = "down" if otok.startswith("down") else "up"
+                        osize = "15" if otok.endswith("15") else "8"
                         odir = ET.SubElement(m_el, "direction", placement=("above" if otype == "down" else "below"))
-                        ET.SubElement(ET.SubElement(odir, "direction-type"), "octave-shift", type=otype, size="8")
+                        ET.SubElement(ET.SubElement(odir, "direction-type"), "octave-shift", type=otype, size=osize)
                         ET.SubElement(odir, "staff").text = str(disp_st)
                     if at.is_rest:
                         n = ET.SubElement(m_el, "note")
@@ -3292,8 +3354,10 @@ def main() -> None:
                                     elif emit_wavy in ("start", "stop"):
                                         ET.SubElement(orns, "wavy-line", type=emit_wavy, number="1")
                     if akey in oct_stops_all:
+                        stok = oct_stops_all[akey]
+                        osize = "15" if stok.endswith("15") else "8"
                         odir_s = ET.SubElement(m_el, "direction", placement="above")
-                        ET.SubElement(ET.SubElement(odir_s, "direction-type"), "octave-shift", type="stop", size="8")
+                        ET.SubElement(ET.SubElement(odir_s, "direction-type"), "octave-shift", type="stop", size=osize)
                         ET.SubElement(odir_s, "staff").text = str(disp_st)
 
             v1_atoms, v2_atoms = bar_atoms_cache[(b, staff)]
