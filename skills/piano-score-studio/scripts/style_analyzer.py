@@ -304,14 +304,17 @@ def classify_style_profile(dna: dict) -> tuple[str, float, dict[str, float], str
     chrom = float(dna.get("chromaticism_rate", 0.0))
     poly = float(dna.get("polyphony_independence", 0.0))
     swing = float(dna.get("swing_ratio", 1.0))
+    notes_per_beat = float(dna.get("mean_notes_per_beat", 0.0))
 
     scores: dict[str, float] = {}
 
     # 1. Jazz / Groove: swing ratio, chromatic extensions, off-beat syncopation
+    # Straight-eighth pieces (swing <= 1.10) such as 6/8 classical allegros get damped syncopation credit.
+    jazz_syncop_w = 1.5 if swing > 1.10 else 0.75
     s_jazz = (
         2.6 * max(0.0, min(1.0, (swing - 1.18) / 0.55))
         + 1.8 * max(0.0, min(1.0, (chrom - 0.12) / 0.22))
-        + 1.5 * max(0.0, min(1.0, (syncop - 0.35) / 0.35))
+        + jazz_syncop_w * max(0.0, min(1.0, (syncop - 0.35) / 0.35))
         - 0.6 * max(0.0, min(1.0, (tempo_cv - 0.10) / 0.12))
     )
     scores["jazz_groove"] = round(float(s_jazz), 4)
@@ -326,22 +329,29 @@ def classify_style_profile(dna: dict) -> tuple[str, float, dict[str, float], str
     )
     scores["baroque_polyphonic"] = round(float(s_baroque), 4)
 
-    # 3. Classical / Romantic: rubato tempo elasticity + moderate/high subdivision or chromatic color
+    # 3. Classical / Romantic: rubato elasticity OR dense straight-rhythm virtuosic texture + chromatic color
+    straight_classical_density = (
+        0.9 * max(0.0, min(1.0, (notes_per_beat - 2.6) / 2.2))
+        if swing <= 1.18
+        else 0.0
+    )
     s_classical = (
         2.8 * max(0.0, min(1.0, (tempo_cv - 0.055) / 0.10))
-        + 0.9 * max(0.0, min(1.0, (subdiv - 0.20) / 0.45))
-        + 0.7 * max(0.0, min(1.0, (chrom - 0.06) / 0.18))
+        + 1.3 * max(0.0, min(1.0, (subdiv - 0.20) / 0.45))
+        + 1.1 * max(0.0, min(1.0, (chrom - 0.06) / 0.18))
         + 0.5 * max(0.0, min(1.0, (poly - 0.18) / 0.40))
+        + straight_classical_density
         - 1.2 * max(0.0, min(1.0, (swing - 1.25) / 0.40))
     )
     scores["classical_romantic"] = round(float(s_classical), 4)
 
-    # 4. Pop / Modern Ballad: steady tempo, diatonic, straight rhythm, homophonic (low independent counterpoint)
+    # 4. Pop / Modern Ballad: steady tempo, diatonic, straight rhythm, homophonic (low density & counterpoint)
     s_pop = (
         1.1 * max(0.0, 1.0 - tempo_cv / 0.08)
         + 1.1 * max(0.0, 1.0 - chrom / 0.16)
         + 1.0 * max(0.0, 1.0 - max(0.0, poly - 0.15) / 0.35)
         + 0.8 * max(0.0, 1.0 - max(0.0, subdiv - 0.15) / 0.45)
+        - 0.6 * max(0.0, min(1.0, (notes_per_beat - 3.2) / 2.0))
         - 1.5 * max(0.0, min(1.0, (swing - 1.22) / 0.40))
     )
     scores["pop_ballad"] = round(float(s_pop), 4)
