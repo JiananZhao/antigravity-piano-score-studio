@@ -148,6 +148,7 @@ def parse_midi_onsets(
                     "t_on": t_cur,
                     "dur_sec": None,
                     "midi": int(msg.note),
+                    "vel": int(msg.velocity),
                     "name": f"{PC_NAMES[int(msg.note) % 12]}{int(msg.note) // 12 - 1}",
                     "staff": staff,
                 }
@@ -162,18 +163,38 @@ def parse_midi_onsets(
     return out
 
 
-def harmonic_evidence(mono: np.ndarray, sr: int, t_on: float, midi: int) -> dict:
+def harmonic_evidence(audio: np.ndarray, sr: int, t_on: float, midi: int) -> dict:
+    """Compute harmonic f0/SNR/onset-gain evidence.
+
+    Accepts 1D mono or 2D `(N, C)` stereo arrays. For multi-channel audio, averages
+    per-channel FFT POWER before taking amplitude (`sqrt(mean(|FFT|^2))`), preventing
+    wide-stereo phase cancellation from corrupting ghost-note onset detection.
+    """
+    arr = np.asarray(audio, dtype=np.float64)
+    if arr.ndim == 1:
+        arr = arr[:, None]
+    n_samples, n_ch = arr.shape
     f0 = 440.0 * (2.0 ** ((midi - 69) / 12.0))
     i0 = max(0, int((t_on - 0.01) * sr))
-    i1 = min(len(mono), int((t_on + 0.14) * sr))
+    i1 = min(n_samples, int((t_on + 0.14) * sr))
     ip0 = max(0, int((t_on - 0.12) * sr))
     ip1 = max(1, int((t_on - 0.02) * sr))
-    ch, pre = mono[i0:i1], mono[ip0:ip1]
-    if len(ch) < 128:
+    ch, pre = arr[i0:i1], arr[ip0:ip1]
+    if ch.shape[0] < 128:
         return {"f0_db": -80.0, "snr_db": 0.0, "og_db": 0.0}
-    spec = np.abs(np.fft.rfft(ch * np.hanning(len(ch)), n=16384)) / (len(ch) + 1e-12)
-    wp = np.hanning(len(pre)) if len(pre) >= 64 else np.ones(max(1, len(pre)))
-    spec_pre = np.abs(np.fft.rfft(pre * wp, n=16384)) / (len(pre) + 1e-12)
+
+    def _rms_amp_spec(seg: np.ndarray) -> np.ndarray:
+        n_s = seg.shape[0]
+        w = np.hanning(n_s) if n_s >= 64 else np.ones(max(1, n_s))
+        pwr = np.zeros(16384 // 2 + 1, dtype=np.float64)
+        denom = float(n_s) + 1e-12
+        for c in range(n_ch):
+            amp = np.abs(np.fft.rfft(seg[:, c] * w, n=16384)) / denom
+            pwr += amp * amp
+        return np.sqrt(pwr / float(n_ch))
+
+    spec = _rms_amp_spec(ch)
+    spec_pre = _rms_amp_spec(pre) if pre.shape[0] >= 1 else np.zeros_like(spec)
     fs = np.fft.rfftfreq(16384, 1.0 / sr)
 
     snrs, ogs = [], []
@@ -336,6 +357,196 @@ def audit_extreme_register_outliers(
 
     return outliers, confirmed
 
+
+def is_trill_ornament_note(
+    notes: list[dict],
+    target: dict,
+    window_sec: float = 0.250,
+    max_alt_gap_sec: float = 0.140,
+) -> bool:
+    """Return True if `target` sits inside or closes a rapid semitone/whole-tone trill."""
+    t_on = float(target.get("t_eval", target["t_on"]))
+    midi = int(target["midi"])
+    staff = target.get("staff")
+    nearby: list[tuple[float, int]] = []
+    for other in notes:
+        if other is target:
+            continue
+        other_staff = other.get("staff")
+        if staff is not None and other_staff is not None and int(other_staff) != int(staff):
+            continue
+        ot = float(other.get("t_eval", other["t_on"]))
+        dt = abs(ot - t_on)
+        if dt <= float(window_sec):
+            om = int(other["midi"])
+            if (midi - 2) <= om <= (midi + 3):
+                nearby.append((ot, om))
+    if len(nearby) < 3:
+        return False
+    nearby.sort(key=lambda x: x[0])
+    # Count rapid 1-2 semitone alternations among nearby notes
+    alt_steps = 0
+    for k in range(len(nearby) - 1):
+        dt_step = nearby[k + 1][0] - nearby[k][0]
+        dp_step = abs(nearby[k + 1][1] - nearby[k][1])
+        if 0.010 <= dt_step <= float(max_alt_gap_sec) and 1 <= dp_step <= 2:
+            alt_steps += 1
+    return alt_steps >= 2
+
+
+def audit_minor2nd_clashes(
+    notes: list[dict],
+    ghost_f0_gap_db: float = 12.0,
+    ghost_og_db: float = 3.0,
+) -> tuple[list[dict], list[dict]]:
+    """Audit simultaneous minor-2nd clashes while exempting trill-closing grace/neighbor tones."""
+    by_bucket: dict[int, list[dict]] = {}
+    for n in notes:
+        by_bucket.setdefault(int(round(float(n["t_on"]) / 0.04)), []).append(n)
+
+    clashes: list[dict] = []
+    confirmed_ghosts: list[dict] = []
+    for _, grp in sorted(by_bucket.items()):
+        grp_s = sorted(grp, key=lambda x: int(x["midi"]))
+        for i in range(len(grp_s)):
+            for j in range(i + 1, len(grp_s)):
+                if int(grp_s[j]["midi"]) - int(grp_s[i]["midi"]) == 1:
+                    a, b = grp_s[i], grp_s[j]
+                    weaker, stronger = (a, b) if float(a["f0_db"]) < float(b["f0_db"]) else (b, a)
+                    gap_db = float(stronger["f0_db"]) - float(weaker["f0_db"])
+                    is_trill_grace = is_trill_ornament_note(notes, weaker)
+                    is_ghost = (not is_trill_grace) and (
+                        gap_db > float(ghost_f0_gap_db) or float(weaker["og_db"]) < float(ghost_og_db)
+                    )
+                    if is_trill_grace:
+                        verdict = "REAL_TRILL_ORNAMENT"
+                    elif is_ghost:
+                        verdict = "CONFIRMED_GHOST"
+                    else:
+                        verdict = "REAL_DISSONANCE"
+                    item = {
+                        "measure": weaker.get("measure", 0),
+                        "beat": weaker.get("beat", 1.0),
+                        "t_on": round(float(weaker["t_on"]), 4),
+                        "clash_pair": [a.get("name", str(a["midi"])), b.get("name", str(b["midi"]))],
+                        "weaker_note": weaker.get("name", str(weaker["midi"])),
+                        "weaker_midi": int(weaker["midi"]),
+                        "f0_gap_db": round(gap_db, 2),
+                        "weaker_og_db": weaker["og_db"],
+                        "verdict": verdict,
+                    }
+                    clashes.append(item)
+                    if is_ghost:
+                        confirmed_ghosts.append(item)
+    return clashes, confirmed_ghosts
+
+
+def audit_isolated_high_pulse_ghosts(
+    notes: list[dict],
+    min_midi: int = 76,
+    short_dur_sec: float = 0.055,
+    weak_og_db: float = 4.0,
+    sim_window_sec: float = 0.080,
+    sim_f0_gap_db: float = 16.0,
+    sim_weak_og_db: float = 6.0,
+    negative_og_db: float = -1.0,
+    trill_window_sec: float = 0.250,
+    trill_max_interval: int = 2,
+    climax_top_min_raw_vel: int = 78,
+) -> list[dict]:
+    """PR #41: Detect acoustically unsupported high-register hallucinated notes.
+
+    Requires ALL of:
+      1. Strong simultaneous masking gap (`sim_f0_gap_db >= 16.0` dB below a
+         simultaneous stronger note), preventing deletion of genuine notes with
+         real fundamental support (`sim_f0_gap_db <= 10`).
+      2. Not part of a trill, rapid alternation, or repeated-note figure (exempts
+         notes with repeated same-pitch or >=2 adjacent <=2st same-staff neighbors
+         within +/-250ms).
+      3. Not a strong climax chord top note (`raw_vel >= 78` and highest simultaneous pitch).
+    """
+    ghosts: list[dict] = []
+    n_tot = len(notes)
+    for idx, n in enumerate(notes):
+        midi = int(n["midi"])
+        if midi < int(min_midi):
+            continue
+        t_on = float(n.get("t_eval", n["t_on"]))
+        og_db = float(n.get("og_db", 0.0))
+        f0_db = float(n.get("f0_db", -80.0))
+        raw_vel = int(n.get("raw_vel", n.get("vel", 0)))
+        staff = n.get("staff")
+        note_dur = n.get("raw_dur_sec")
+        if note_dur is None:
+            note_dur = n.get("dur_sec")
+
+        # Strong independent acoustic onset -> always genuine
+        if og_db >= sim_weak_og_db:
+            continue
+
+        sim_max_f0 = -120.0
+        sim_max_midi = midi
+        trill_nbrs = 0
+        same_pitch_nbrs = 0
+        for k in range(max(0, idx - 24), min(n_tot, idx + 25)):
+            if k == idx:
+                continue
+            other = notes[k]
+            dt = abs(float(other.get("t_eval", other["t_on"])) - t_on)
+            if dt <= sim_window_sec:
+                sim_max_f0 = max(sim_max_f0, float(other.get("f0_db", -80.0)))
+                sim_max_midi = max(sim_max_midi, int(other["midi"]))
+            if 0.015 < dt <= trill_window_sec:
+                other_staff = other.get("staff")
+                if staff is None or other_staff is None or int(other_staff) == int(staff):
+                    dp = abs(int(other["midi"]) - midi)
+                    if dp == 0:
+                        same_pitch_nbrs += 1
+                    elif dp <= int(trill_max_interval):
+                        trill_nbrs += 1
+
+        # Exempt genuine climax chord top melody notes (e.g. Bar 68 F6 raw_vel=81)
+        if raw_vel >= int(climax_top_min_raw_vel) and midi >= sim_max_midi:
+            continue
+
+        # Exempt genuine trills, rapid neighbor alternations, and repeated-note passages
+        if same_pitch_nbrs >= 1 or trill_nbrs >= 2:
+            continue
+
+        f0_gap = sim_max_f0 - f0_db if sim_max_f0 > -110.0 else 0.0
+        # Mandatory simultaneous masking gap: never flag notes with real fundamental support
+        if f0_gap < float(sim_f0_gap_db):
+            continue
+
+        is_short_pulse = (note_dur is not None) and (float(note_dur) <= short_dur_sec)
+
+        reason = None
+        if is_short_pulse and og_db < weak_og_db:
+            reason = "short_high_pulse_weak_og"
+        elif is_short_pulse and og_db < sim_weak_og_db:
+            reason = "short_high_pulse_buried_below_melody"
+        elif og_db <= negative_og_db:
+            reason = "high_register_negative_og_ghost"
+
+        if reason is not None:
+            ghosts.append(
+                {
+                    "measure": n.get("measure", 0),
+                    "beat": n.get("beat", 1.0),
+                    "t_on": round(float(n["t_on"]), 4),
+                    "note": n.get("name", str(midi)),
+                    "weaker_midi": midi,
+                    "dur_sec": round(float(note_dur), 4) if note_dur is not None else None,
+                    "f0_db": f0_db,
+                    "og_db": og_db,
+                    "sim_f0_gap_db": round(f0_gap, 2),
+                    "reason": reason,
+                    "verdict": "CONFIRMED_HIGH_PULSE_GHOST",
+                }
+            )
+    return ghosts
+
+
 def match_raw_onset_times(
     notes: list[dict],
     raw_midi_path: Path,
@@ -377,7 +588,7 @@ def match_raw_onset_times(
         for msg in tr:
             tk += msg.time
             if msg.type == "note_on" and msg.velocity > 0:
-                pair = [tick_to_sec(tk), None]
+                pair = [tick_to_sec(tk), None, int(msg.velocity)]
                 raw_by_pitch.setdefault(int(msg.note), []).append(pair)
                 active_raw.setdefault(int(msg.note), []).append(pair)
             elif msg.type == "note_off" or (msg.type == "note_on" and msg.velocity == 0):
@@ -397,6 +608,7 @@ def match_raw_onset_times(
             n["t_eval"] = float(best_pair[0])
             if best_pair[1] is not None:
                 n["raw_dur_sec"] = float(best_pair[1])
+            n["raw_vel"] = int(best_pair[2])
             matched += 1
     return matched
 
@@ -576,38 +788,15 @@ def main() -> None:
     if args.raw_midi and Path(args.raw_midi).is_file():
         raw_onset_matched = match_raw_onset_times(notes, Path(args.raw_midi))
 
-    # Group by quantized 40ms onset buckets to detect minor-2nd clashes
-    by_bucket: dict[int, list[dict]] = {}
     for n in notes:
-        ev = harmonic_evidence(mono, sr, n.get("t_eval", n["t_on"]), n["midi"])
+        ev = harmonic_evidence(data, sr, n.get("t_eval", n["t_on"]), n["midi"])
         n.update(ev)
-        by_bucket.setdefault(int(round(n["t_on"] / 0.04)), []).append(n)
 
-    clashes = []
-    confirmed_ghosts = []
-    for _, grp in sorted(by_bucket.items()):
-        grp_s = sorted(grp, key=lambda x: x["midi"])
-        for i in range(len(grp_s)):
-            for j in range(i + 1, len(grp_s)):
-                if grp_s[j]["midi"] - grp_s[i]["midi"] == 1:
-                    a, b = grp_s[i], grp_s[j]
-                    weaker, stronger = (a, b) if a["f0_db"] < b["f0_db"] else (b, a)
-                    gap_db = stronger["f0_db"] - weaker["f0_db"]
-                    is_ghost = gap_db > ghost_f0_gap_db or weaker["og_db"] < ghost_og_db
-                    item = {
-                        "measure": weaker["measure"],
-                        "beat": weaker["beat"],
-                        "t_on": round(float(weaker["t_on"]), 4),
-                        "clash_pair": [a["name"], b["name"]],
-                        "weaker_note": weaker["name"],
-                        "weaker_midi": int(weaker["midi"]),
-                        "f0_gap_db": round(gap_db, 2),
-                        "weaker_og_db": weaker["og_db"],
-                        "verdict": "CONFIRMED_GHOST" if is_ghost else "REAL_DISSONANCE",
-                    }
-                    clashes.append(item)
-                    if is_ghost:
-                        confirmed_ghosts.append(item)
+    clashes, confirmed_ghosts = audit_minor2nd_clashes(
+        notes,
+        ghost_f0_gap_db=ghost_f0_gap_db,
+        ghost_og_db=ghost_og_db,
+    )
 
     register_outliers, confirmed_register_ghosts = audit_extreme_register_outliers(
         notes,
@@ -615,7 +804,13 @@ def main() -> None:
         weak_snr_db=min(weak_oos_snr_db, 10.0),
         overtone_f0_gap_db=ghost_f0_gap_db,
     )
-    all_confirmed_ghosts = confirmed_ghosts + confirmed_register_ghosts
+    confirmed_high_pulse_ghosts = audit_isolated_high_pulse_ghosts(notes)
+    seen_ghost_keys = {(int(g["weaker_midi"]), round(float(g["t_on"]), 3)) for g in (confirmed_ghosts + confirmed_register_ghosts)}
+    unique_high_pulse_ghosts = [
+        g for g in confirmed_high_pulse_ghosts
+        if (int(g["weaker_midi"]), round(float(g["t_on"]), 3)) not in seen_ghost_keys
+    ]
+    all_confirmed_ghosts = confirmed_ghosts + confirmed_register_ghosts + unique_high_pulse_ghosts
 
     oos_notes = [n for n in notes if (n["midi"] % 12) not in scale_pcs]
     weak_oos = [n for n in oos_notes if n["snr_db"] < weak_oos_snr_db or n["og_db"] < ghost_og_db]
@@ -649,6 +844,8 @@ def main() -> None:
         "minor2nd_clashes": clashes,
         "register_outliers": register_outliers,
         "confirmed_register_ghost_count": len(confirmed_register_ghosts),
+        "high_pulse_ghosts": unique_high_pulse_ghosts,
+        "confirmed_high_pulse_ghost_count": len(unique_high_pulse_ghosts),
         "confirmed_ghost_count_detected": len(all_confirmed_ghosts),
         "removed_ghost_notes_count": removed_ghosts,
         "confirmed_ghost_count": remaining_ghosts,

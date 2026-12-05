@@ -71,18 +71,30 @@ def analyze_audio(path: Path) -> dict:
     diff = np.abs(np.diff(data, axis=0)) if n_frames > 1 else np.zeros((1, n_ch))
     click_jumps = int(np.sum(diff > 0.1))
 
-    # Dropouts (10ms frames < -70 dBFS inside [1s, dur-2s])
+    # First active note using adaptive relative threshold (P0-1)
+    first_note_sec = detect_first_note_sec(mono, sr)
+
+    # Detect audible sound end (50ms stereo RMS > -60 dBFS) so trailing silence is not miscounted as dropouts
+    hop_50ms = max(1, int(round(sr * 0.05)))
+    nf_50 = n_frames // hop_50ms
+    sound_end_sec = dur_s
+    if nf_50 > 0:
+        frames_50 = data[: nf_50 * hop_50ms].reshape(nf_50, hop_50ms, n_ch)
+        rms50_db = 10.0 * np.log10(np.mean(frames_50 ** 2, axis=(1, 2)) + 1e-15)
+        active_50 = np.where(rms50_db > -60.0)[0]
+        if len(active_50) > 0:
+            sound_end_sec = min(dur_s, float(active_50[-1] + 1) * (hop_50ms / float(sr)))
+
+    # Dropouts (10ms frames < -70 dBFS inside active audible region [first_note_sec + 0.1, sound_end_sec - 0.5])
     hop_10ms = max(1, int(sr * 0.01))
-    s_i0, s_i1 = min(n_frames, sr), max(0, n_frames - 2 * sr)
+    s_i0 = min(n_frames, max(sr, int(round((first_note_sec + 0.1) * sr))))
+    s_i1 = max(0, min(n_frames, int(round((sound_end_sec - 0.5) * sr))))
     dropouts = 0
     if s_i1 > s_i0 + hop_10ms:
         seg = mono[s_i0:s_i1]
         nf = len(seg) // hop_10ms
         fdb = 10.0 * np.log10(np.mean(seg[: nf * hop_10ms].reshape(nf, hop_10ms) ** 2, axis=1) + 1e-15)
         dropouts = int(np.sum(fdb < -70.0))
-
-    # First active note using adaptive relative threshold (P0-1)
-    first_note_sec = detect_first_note_sec(mono, sr)
 
     # Stereo coherence & mono-sum cancellation
     lr_corr = 1.0

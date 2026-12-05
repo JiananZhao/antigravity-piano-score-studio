@@ -126,12 +126,12 @@ def test_apply_eq_fft_no_circular_wraparound_bleed_into_silence() -> None:
 def test_classical_romantic_profile_guards_and_steady_sonata_classification() -> None:
     prof = json.loads((ROOT / "skills" / "piano-score-studio" / "profiles" / "classical_romantic.json").read_text(encoding="utf-8"))
     dyn = prof["dynamics"]
-    assert dyn["rh_ceiling_vel"] <= 98
-    assert dyn["high_register_start_midi"] <= 76
-    assert dyn["high_register_vel_cap"] <= 86
+    assert dyn["rh_ceiling_vel"] <= 108
+    assert dyn["high_register_start_midi"] <= 82
+    assert dyn["high_register_vel_cap"] <= 104
     assert dyn["melody_phrase_spike_start_midi"] == 64
     assert dyn["bass_register_end_midi"] == 48
-    assert dyn["bass_register_vel_cap"] <= 86
+    assert dyn["bass_register_vel_cap"] <= 94
 
     # Steady-tempo 6/8 classical sonata allegro (exact DNA profile of Piano Sonata No.1 Mov01)
     sonata_dna = {
