@@ -46,10 +46,12 @@ from audio_match import (
 from pedal_and_velocity import (
     align_microtiming_to_transkun,
     apply_phrase_expression_and_contrast,
+    bridge_short_strong_notes_across_pedal_gaps,
     build_performance_notes_from_raw_midi,
     calibrate_chord_voicing_from_audio,
     closed_loop_velocity_calibration,
     compute_dynamic_pedal_events,
+    enforce_top_voice_voicing_floor,
     fuse_transkun_velocities,
     load_confirmed_ghosts_from_audit,
     read_midi_pedal_events,
@@ -816,6 +818,15 @@ def main() -> None:
             min_clear_sec=float(expr["repedal_min_clear_sec"]),
             catch_margin_sec=float(expr["repedal_catch_margin_sec"]),
         )
+    anti_starve_bridged = 0
+    if pedal_style != "dry_articulated":
+        anti_starve_bridged = bridge_short_strong_notes_across_pedal_gaps(
+            notes,
+            real_pedals,
+            rate=rate,
+        )
+        if anti_starve_bridged:
+            print(f"Stage 4 Anti-Starve Pedal-Gap Bridge: extended {anti_starve_bridged} short strong note(s)")
     arp_clusters, arp_notes = 0, 0
     if expr["arpeggio_shaping_enabled"]:
         arp_clusters, arp_notes = shape_arpeggio_clusters(
@@ -862,6 +873,7 @@ def main() -> None:
     effective_lh_cap = min(90, lh_ceiling_vel)
     adj_cnt = 0
     phrase_expr_adj = 0
+    top_voice_floor_adj = 0
     med_err_db = 0.0
     with tempfile.TemporaryDirectory() as tmpd:
         raw_wav = Path(tmpd) / "raw_pass1.wav"
@@ -901,7 +913,15 @@ def main() -> None:
             bass_register_vel_cap=bass_register_vel_cap,
             bass_register_ramp_semitones=bass_register_ramp_semitones,
         )
-        if adj_cnt > 0 or phrase_expr_adj > 0:
+        top_voice_floor_adj = enforce_top_voice_voicing_floor(
+            notes,
+            rh_cap=rh_ceiling_vel,
+            lh_cap=effective_lh_cap,
+            high_register_start_midi=high_register_start_midi,
+            high_register_vel_cap=high_register_vel_cap,
+            high_register_ramp_semitones=high_register_ramp_semitones,
+        )
+        if adj_cnt > 0 or phrase_expr_adj > 0 or top_voice_floor_adj > 0:
             hi_tag = (
                 f"/RH_hi={high_register_vel_cap}@MIDI>={high_register_start_midi}"
                 if (high_register_start_midi is not None and high_register_vel_cap is not None)
@@ -1080,6 +1100,8 @@ def main() -> None:
         "c5_vel_max": max(c5_vels) if c5_vels else None,
         "expressiveness_controls": expr["knobs"],
         "repedal_double_triggers_merged": int(repedal_dbl),
+        "anti_starve_bridged": int(anti_starve_bridged),
+        "top_voice_floor_adjusted": int(top_voice_floor_adj),
         "arpeggio_clusters_shaped": int(arp_clusters),
         "arpeggio_notes_shaped": int(arp_notes),
         "phrase_expr_adjusted": int(phrase_expr_adj),
