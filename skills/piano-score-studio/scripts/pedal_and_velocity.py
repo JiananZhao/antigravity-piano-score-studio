@@ -151,6 +151,36 @@ def read_midi_pedal_events(midi_path: Path, rate: int = 48000) -> list[dict]:
     return events if has_press else []
 
 
+def _is_rapid_trill_note(
+    notes: Sequence[dict],
+    target_idx: int,
+    trill_window_sec: float = 0.130,
+    context_window_sec: float = 0.220,
+    max_interval: int = 2,
+) -> bool:
+    """Return True if notes[target_idx] belongs to a rapid same-staff 1-2 semitone trill/alternation."""
+    n = notes[target_idx]
+    st = float(n["st"])
+    pitch = int(n["pitch"])
+    staff = int(n.get("staff", 1))
+    has_close_step = False
+    ctx_nbrs = 0
+    for idx, other in enumerate(notes):
+        if idx == target_idx:
+            continue
+        if int(other.get("staff", 1)) != staff:
+            continue
+        dt = abs(float(other["st"]) - st)
+        if dt <= 0.015 or dt > float(context_window_sec):
+            continue
+        dp = abs(int(other["pitch"]) - pitch)
+        if dp <= int(max_interval):
+            ctx_nbrs += 1
+            if 1 <= dp <= int(max_interval) and dt <= float(trill_window_sec):
+                has_close_step = True
+    return has_close_step and ctx_nbrs >= 2
+
+
 def stabilize_repedal_sustain_catch(
     notes: Sequence[dict],
     real_pedals: list[dict],
@@ -212,9 +242,18 @@ def stabilize_repedal_sustain_catch(
         for k in range(len(plist) - 1):
             next_same_pitch_st[plist[k][1]] = plist[k + 1][0]
 
+    trill_indices = {ni for ni in range(len(notes)) if _is_rapid_trill_note(notes, ni)}
+
     trimmed_gaps = 0
     extended_notes = 0
     for _up_idx, t_up, down_idx, t_down in gaps:
+        # Avoid merging/tightening pedal gaps during rapid trills so trills stay crisp and unmuddied
+        trill_near_gap = sum(
+            1 for ni in trill_indices
+            if (t_up - 0.15) <= float(notes[ni]["st"]) <= (t_down + 0.15)
+        )
+        if trill_near_gap >= 3:
+            continue
         # 1. Tighten syncopated re-pedal DOWN timestamp if new notes already struck inside the gap
         in_gap_onsets = [
             float(n["st"]) for n in notes
@@ -232,6 +271,8 @@ def stabilize_repedal_sustain_catch(
         # 2. Extend notes starting near/inside the gap that release before CC64=127 catches them
         target_et = t_down_eff + float(catch_margin_sec)
         for ni, n in enumerate(notes):
+            if ni in trill_indices:
+                continue
             st = float(n["st"])
             et = float(n["et"])
             if (t_up - float(pre_gap_window_sec)) <= st <= t_down_eff and et < target_et:
@@ -881,8 +922,8 @@ def resolve_expressiveness_controls(
 
     base_rh = int(cfg.get("rh_ceiling_vel", 94))
     base_lh = int(cfg.get("lh_ceiling_vel", 90))
-    rh_cap = int(np.clip(round(base_rh - 8.0 * ts), 64, 108)) if ts != 0.0 else base_rh
-    lh_cap = int(np.clip(round(base_lh - 8.0 * ts), 58, 96)) if ts != 0.0 else base_lh
+    rh_cap = int(np.clip(round(base_rh - 8.0 * ts), 64, 114)) if ts != 0.0 else base_rh
+    lh_cap = int(np.clip(round(base_lh - 8.0 * ts), 58, 104)) if ts != 0.0 else base_lh
 
     hi_start = int(cfg["high_register_start_midi"]) if cfg.get("high_register_start_midi") is not None else None
     hi_cap_raw = int(cfg["high_register_vel_cap"]) if cfg.get("high_register_vel_cap") is not None else None
@@ -1416,7 +1457,7 @@ def closed_loop_velocity_calibration(
     # Pass A: measure per-note spectral errors and compute register-zone tonal tilt
     # (prevents dry Salamander vs warm-hall tonal brightness difference from crushing
     # high-register melody notes before Adaptive Match EQ runs).
-    measured_entries: list[tuple[dict, float, float, bool]] = []
+    measured_entries: list[tuple[dict, float, float, bool, float]] = []
     zone_errs: dict[str, list[float]] = {"bass": [], "mid": [], "high": []}
     for cl in clusters:
         t_win = min(float(x["st"]) for x in cl)
@@ -1425,6 +1466,10 @@ def closed_loop_velocity_calibration(
         if sp_o is None or sp_r is None:
             continue
         sp_o_pre = _spec_at(orig_2d, sr_orig, max(0.0, t_win - 0.090), 0.075)
+        io0 = max(0, int(round((t_win - 0.75) * sr_orig)))
+        io1 = min(orig_2d.shape[0], int(round((t_win + 0.75) * sr_orig)))
+        o_loc_rms2 = float(np.mean(orig_2d[io0:io1] ** 2)) if (io1 - io0) >= 128 else 0.0
+        o_loc_db = 10.0 * float(np.log10(max(o_loc_rms2, 1e-12)))
         chord_pitches = {int(x["pitch"]) for x in cl}
         rh_top_pitch = max((int(x["pitch"]) for x in cl if int(x.get("staff", 1)) == 1), default=-1)
 
@@ -1443,7 +1488,7 @@ def closed_loop_velocity_calibration(
             z = "bass" if p < 52 else ("high" if p >= 76 else "mid")
             zone_errs[z].append(err_db)
             is_top_rh = int(n.get("staff", 1)) == 1 and p == rh_top_pitch
-            measured_entries.append((n, err_db, orig_db, is_top_rh))
+            measured_entries.append((n, err_db, orig_db, is_top_rh, o_loc_db))
 
     zone_bias_db = {
         z: (0.7 * float(np.median(vals)) if len(vals) >= 12 else 0.0)
@@ -1452,7 +1497,7 @@ def closed_loop_velocity_calibration(
 
     adjusted = 0
     abs_errs: list[float] = []
-    for n, raw_err_db, orig_db, is_top_rh in measured_entries:
+    for n, raw_err_db, orig_db, is_top_rh, o_loc_db in measured_entries:
         p = int(n["pitch"])
         z = "bass" if p < 52 else ("high" if p >= 76 else "mid")
         err_db = raw_err_db - zone_bias_db[z]
@@ -1463,6 +1508,7 @@ def closed_loop_velocity_calibration(
 
         corr_db = float(np.clip(damping * err_db, -max_corr_db, max_corr_db))
         cur_v = int(n.get("calc_vel", 64))
+        raw_v = int(n.get("raw_vel", cur_v))
         is_rh = int(n.get("staff", 1)) == 1
         staff_cap = (
             effective_rh_velocity_cap(p, rh_cap, high_register_start_midi, high_register_vel_cap, ramp_semitones=high_register_ramp_semitones)
@@ -1479,9 +1525,16 @@ def closed_loop_velocity_calibration(
             )
             else int(max_rise_vel)
         )
+        # PR #41 Fix 4: prevent single-note +16 rebound pops in quiet/mid-soft passages
+        # (e.g. 5:49 D4 raw 74->90, 6:40 Eb4 raw 72->88) by capping net positive boost to <= +6.
+        is_quiet_or_non_climax = (o_loc_db <= -24.0) or (raw_v <= 75)
+        if is_quiet_or_non_climax:
+            eff_max_rise = min(eff_max_rise, 6)
         raw_new_v = int(round(cur_v * (10.0 ** (-corr_db / vel_db_per_decade))))
         if raw_new_v > cur_v + eff_max_rise:
             raw_new_v = cur_v + eff_max_rise
+        if is_quiet_or_non_climax and raw_new_v > raw_v + 6:
+            raw_new_v = raw_v + 6
         # Climax top-voice & bass foundation drop guards (PR #41): prevent pre-EQ tonal
         # tilt from crushing singing climax melody notes or bass pillars down to mf/mp.
         if is_top_rh and p >= 76 and cur_v >= 72:
@@ -1552,20 +1605,143 @@ def closed_loop_velocity_calibration(
     return adjusted, med_err
 
 
+def preserve_phrase_dynamic_swell(
+    notes: Sequence[dict],
+    orig: np.ndarray,
+    sr_orig: int,
+    rend: np.ndarray,
+    sr_rend: int,
+    window_sec: float = 1.5,
+    deadband_db: float = 1.5,
+    rh_cap: int = 108,
+    lh_cap: int = 98,
+    min_vel: int = 8,
+    high_register_start_midi: int | None = None,
+    high_register_vel_cap: int | None = None,
+    high_register_ramp_semitones: int = 6,
+    bass_register_end_midi: int | None = None,
+    bass_register_vel_cap: int | None = None,
+    bass_register_ramp_semitones: int = 6,
+) -> int:
+    """PR #41: Phrase-level dynamic swell preservation (crescendo/decrescendo breathing).
+
+    Compares centered short-window (1.5s) stereo RMS envelope of `rend` vs `orig`
+    relative to global RMS offset and restores flattened macro swells without
+    re-lifting quiet `pp` passages or violating the `raw_vel <= 75 -> +6` pop cap.
+    """
+    orig_2d = np.asarray(orig, dtype=np.float64)
+    rend_2d = np.asarray(rend, dtype=np.float64)
+    if orig_2d.ndim == 1:
+        orig_2d = orig_2d[:, None]
+    if rend_2d.ndim == 1:
+        rend_2d = rend_2d[:, None]
+    if not notes or orig_2d.shape[0] < 512 or rend_2d.shape[0] < 512:
+        return 0
+
+    t_first = max(0.0, min(float(n["st"]) for n in notes))
+    t_last = min(
+        orig_2d.shape[0] / float(sr_orig),
+        rend_2d.shape[0] / float(sr_rend),
+        max(float(n["et"]) for n in notes) + 0.5,
+    )
+    if t_last <= t_first + 0.5:
+        return 0
+
+    o_seg = orig_2d[int(t_first * sr_orig) : int(t_last * sr_orig)]
+    r_seg = rend_2d[int(t_first * sr_rend) : int(t_last * sr_rend)]
+    rms2_o = float(np.mean(o_seg ** 2)) if len(o_seg) else 0.0
+    rms2_r = float(np.mean(r_seg ** 2)) if len(r_seg) else 0.0
+    if rms2_o < 1e-12 or rms2_r < 1e-12:
+        return 0
+    global_diff_db = 10.0 * float(np.log10(rms2_r / rms2_o))
+
+    half_w = 0.5 * float(window_sec)
+    ordered = sorted(notes, key=lambda x: (float(x["st"]), int(x["pitch"])))
+    clusters: list[list[dict]] = []
+    for n in ordered:
+        if not clusters or (float(n["st"]) - float(clusters[-1][0]["st"])) > 0.040:
+            clusters.append([n])
+        else:
+            clusters[-1].append(n)
+
+    adjusted = 0
+    for cl in clusters:
+        t_c = min(float(x["st"]) for x in cl)
+        t0 = max(t_first, t_c - half_w)
+        t1 = min(t_last, t_c + half_w)
+        io0, io1 = int(t0 * sr_orig), int(t1 * sr_orig)
+        ir0, ir1 = int(t0 * sr_rend), int(t1 * sr_rend)
+        if (io1 - io0) < 256 or (ir1 - ir0) < 256:
+            continue
+        o_rms2 = float(np.mean(orig_2d[io0:io1] ** 2))
+        r_rms2 = float(np.mean(rend_2d[ir0:ir1] ** 2))
+        if o_rms2 <= 1e-12 or r_rms2 <= 1e-12:
+            continue
+        o_loc_db = 10.0 * float(np.log10(o_rms2))
+        r_loc_db = 10.0 * float(np.log10(r_rms2))
+        env_err_db = (r_loc_db - o_loc_db) - global_diff_db
+        if abs(env_err_db) <= float(deadband_db):
+            continue
+
+        for n in cl:
+            # Never double-adjust pp outro notes already handled by quiet-passage pass
+            if n.get("quiet_passage_attenuated"):
+                continue
+            cur_v = int(n.get("calc_vel", 64))
+            raw_v = int(n.get("raw_vel", cur_v))
+            p = int(n["pitch"])
+            is_rh = int(n.get("staff", 1)) == 1
+            cap = (
+                effective_rh_velocity_cap(
+                    p, rh_cap, high_register_start_midi, high_register_vel_cap, ramp_semitones=high_register_ramp_semitones
+                )
+                if is_rh
+                else effective_lh_velocity_cap(
+                    p, lh_cap, bass_register_end_midi, bass_register_vel_cap, ramp_semitones=bass_register_ramp_semitones
+                )
+            )
+            if env_err_db < -float(deadband_db):
+                # Flattened crescendo / climax swell: lift strong/medium-strong notes
+                if o_loc_db <= -26.0 or raw_v < 64:
+                    continue
+                corr_db = min((-env_err_db) * 0.70, 5.0)
+                scale = 10.0 ** (corr_db / 24.0)
+                max_target = min(cap, raw_v + 6) if raw_v <= 75 else min(cap, raw_v + 10)
+                new_v = int(np.clip(round(cur_v * scale), cur_v, max_target))
+            else:
+                # Flattened decrescendo / mid-soft valley (above pp -32 dBFS threshold)
+                if o_loc_db <= -32.0 or o_loc_db > -20.0:
+                    continue
+                corr_db = min(env_err_db * 0.75, 6.0)
+                scale = 10.0 ** (-corr_db / 24.0)
+                new_v = int(np.clip(round(cur_v * scale), int(min_vel), cur_v))
+
+            if new_v != cur_v:
+                n["calc_vel"] = new_v
+                n["phrase_swell_adjusted"] = True
+                adjusted += 1
+
+    return adjusted
+
+
 def enforce_top_voice_voicing_floor(
     notes: list[dict],
     chord_window_sec: float = 0.035,
     min_top_lead_rh: int = 4,
     min_inner_vel_trigger: int = 45,
-    min_raw_vel: int = 68,
-    min_closed_loop_delta: int = -10,
+    min_raw_vel: int = 58,
+    min_closed_loop_delta: int = -14,
     max_single_lift: int = 16,
-    max_above_raw_vel: int = 8,
-    rh_cap: int = 98,
-    lh_cap: int = 90,
+    max_above_raw_vel: int = 10,
+    max_above_raw_vel_mid: int = 6,
+    rh_cap: int = 108,
+    lh_cap: int = 98,
     high_register_start_midi: int | None = None,
     high_register_vel_cap: int | None = None,
     high_register_ramp_semitones: int = 6,
+    suspect_weak_notes: Sequence[tuple[float, int]] = (),
+    suspect_high_min_midi: int = 72,
+    suspect_tol_sec: float = 0.15,
 ) -> int:
     """PR #41: Evidence-gated voicing floor preventing climax inversion without overshoot.
 
@@ -1586,6 +1762,9 @@ def enforce_top_voice_voicing_floor(
         if "closed_loop_delta_vel" in n and int(n["pitch"]) >= 72:
             meas_hi_deltas.setdefault(int(n.get("measure", 0)), []).append(int(n["closed_loop_delta_vel"]))
     meas_hi_med = {m: float(np.median(ds)) for m, ds in meas_hi_deltas.items() if ds}
+    suspect_by_pitch: dict[int, list[float]] = {}
+    for s_t, s_p in suspect_weak_notes:
+        suspect_by_pitch.setdefault(int(s_p), []).append(float(s_t))
 
     adjusted = 0
     for staff_id in (1, 2):
@@ -1626,6 +1805,10 @@ def enforce_top_voice_voicing_floor(
             if max_inner < int(min_inner_vel_trigger):
                 continue
             top_p = int(top_n["pitch"])
+            if top_p >= int(suspect_high_min_midi):
+                s_times = suspect_by_pitch.get(top_p)
+                if s_times and any(abs(float(top_n["st"]) - s_t) <= float(suspect_tol_sec) for s_t in s_times):
+                    continue
             cap = (
                 effective_rh_velocity_cap(
                     top_p,
@@ -1638,16 +1821,33 @@ def enforce_top_voice_voicing_floor(
                 else int(lh_cap)
             )
             cur_v = int(top_n.get("calc_vel", 64))
+            eff_above_raw = int(max_above_raw_vel) if raw_v >= 76 else int(max_above_raw_vel_mid)
             target_v = min(
                 cap,
                 max_inner + lead,
                 cur_v + int(max_single_lift),
-                raw_v + int(max_above_raw_vel),
+                raw_v + eff_above_raw,
             )
+            final_top_v = cur_v
             if cur_v < target_v:
                 top_n["calc_vel"] = int(target_v)
                 top_n["top_voice_floored"] = True
+                final_top_v = int(target_v)
                 adjusted += 1
+            # On forte RH chords where top note hit its safe cap and inner notes still overpower it,
+            # gently duck protruding inner tones (max -4 vel) so top melody leads cleanly without overshoot.
+            if staff_id == 1 and max_inner >= final_top_v and raw_v >= 68:
+                inner_ceil = max(40, final_top_v - 2)
+                for x in cl:
+                    if x is top_n:
+                        continue
+                    xv = int(x.get("calc_vel", 64))
+                    if xv > inner_ceil:
+                        ducked = max(inner_ceil, xv - 4)
+                        if ducked < xv:
+                            x["calc_vel"] = ducked
+                            x["inner_voicing_ducked"] = True
+                            adjusted += 1
 
     return adjusted
 
@@ -1706,6 +1906,8 @@ def bridge_short_strong_notes_across_pedal_gaps(
     for s_t, s_p in suspect_weak_notes:
         suspect_by_pitch.setdefault(int(s_p), []).append(float(s_t))
 
+    trill_note_ids = {id(notes[i]) for i in range(len(notes)) if _is_rapid_trill_note(notes, i)}
+
     by_pitch: dict[int, list[dict]] = {}
     for n in notes:
         by_pitch.setdefault(int(n["pitch"]), []).append(n)
@@ -1715,6 +1917,8 @@ def bridge_short_strong_notes_across_pedal_gaps(
     bridged = 0
     for plist in by_pitch.values():
         for idx, n in enumerate(plist):
+            if id(n) in trill_note_ids:
+                continue
             vel = int(n.get("calc_vel", 64))
             raw_v = int(n.get("raw_vel", vel))
             if vel < int(min_vel) or raw_v < int(min_raw_vel):
@@ -1752,5 +1956,174 @@ def bridge_short_strong_notes_across_pedal_gaps(
                 n["et"] = desired_et
                 n["anti_starve_bridged"] = True
                 bridged += 1
+
+    return bridged
+
+
+def audio_guided_legato_bridge(
+    notes: list[dict],
+    controllers: list[dict],
+    orig: np.ndarray,
+    sr_orig: int,
+    rate: int = 48000,
+    min_unpedaled_gap_sec: float = 0.35,
+    min_vel: int = 22,
+    max_vel: int = 65,
+    max_short_dur_sec: float = 0.160,
+    max_bridge_dur_sec: float = 0.320,
+    legato_overlap_sec: float = 0.020,
+    max_decay_drop_db: float = 13.0,
+    min_post_db: float = -58.0,
+    suspect_weak_notes: Sequence[tuple[float, int]] = (),
+    suspect_high_min_midi: int = 72,
+    suspect_tol_sec: float = 0.15,
+) -> int:
+    """PR #41: Audio-guided legato bridge for unpedaled soft/medium passages (e.g. 0:00-0:10).
+
+    When neural transcription misses shallow pedal leaving CC64=0 gaps > `min_unpedaled_gap_sec`,
+    soft/medium notes (`vel` 22..65, `dur < 160ms`) can cut off abruptly and sound mechanical.
+    This pass checks the original stereo audio's pitch-band energy 50-250ms after nominal
+    MIDI release: if resonance clearly continues (proving finger-legato or shallow pedal rather
+    than crisp staccato), it extends the note to overlap the next same-staff note by ~20ms
+    (capped by the actual audio sustain window and `max_bridge_dur_sec=320ms`).
+    """
+    orig_2d = np.asarray(orig, dtype=np.float64)
+    if orig_2d.ndim == 1:
+        orig_2d = orig_2d[:, None]
+    if not notes or orig_2d.shape[0] < 512:
+        return 0
+
+    orig_dur = orig_2d.shape[0] / float(sr_orig)
+    cc64 = sorted(
+        (c for c in controllers if int(c.get("controller", 0)) == 64),
+        key=lambda c: int(c.get("sample", 0)),
+    )
+
+    # Build unpedaled (CC64 < 64) intervals lasting >= min_unpedaled_gap_sec
+    unpedaled_spans: list[tuple[float, float]] = []
+    pedal_down = False
+    up_start = 0.0
+    for c in cc64:
+        t_c = float(c.get("sample", 0)) / float(rate)
+        val = int(c.get("value", 0))
+        if val >= 64 and not pedal_down:
+            if (t_c - up_start) >= float(min_unpedaled_gap_sec):
+                unpedaled_spans.append((up_start, t_c))
+            pedal_down = True
+        elif val < 64 and pedal_down:
+            up_start = t_c
+            pedal_down = False
+    if not pedal_down and (orig_dur - up_start) >= float(min_unpedaled_gap_sec):
+        unpedaled_spans.append((up_start, orig_dur))
+    if not unpedaled_spans:
+        return 0
+
+    def _in_unpedaled_span(t_val: float) -> bool:
+        for a, b in unpedaled_spans:
+            if a <= t_val <= b:
+                return True
+        return False
+
+    n_fft = 8192
+    fs = np.fft.rfftfreq(n_fft, 1.0 / sr_orig)
+
+    def _pitch_band_db(t0: float, t1: float, pitch: int) -> float:
+        i0 = max(0, int(round(t0 * sr_orig)))
+        i1 = min(orig_2d.shape[0], int(round(t1 * sr_orig)))
+        seg = orig_2d[i0:i1]
+        if seg.shape[0] < 64:
+            return -120.0
+        w = np.hanning(seg.shape[0])
+        w_sum = float(np.sum(w)) * 0.5 + 1e-12
+        n_ch = seg.shape[1]
+        pwr = np.zeros(n_fft // 2 + 1, dtype=np.float64)
+        for ch in range(n_ch):
+            pwr += (np.abs(np.fft.rfft(seg[:, ch] * w, n=n_fft)) / w_sum) ** 2
+        pwr /= float(n_ch)
+        f0 = 440.0 * (2.0 ** ((pitch - 69) / 12.0))
+        tot = 0.0
+        for h, w_h in ((1, 1.0), (2, 0.5)):
+            ft = f0 * h
+            if ft >= sr_orig * 0.48:
+                continue
+            bw = max(ft * 0.025, 4.0)
+            m = (fs >= ft - bw) & (fs <= ft + bw)
+            if np.any(m):
+                tot += w_h * float(np.max(pwr[m]))
+        return 10.0 * float(np.log10(max(tot, 1e-12)))
+
+    trill_note_ids = {id(notes[i]) for i in range(len(notes)) if _is_rapid_trill_note(notes, i)}
+    suspect_by_pitch: dict[int, list[float]] = {}
+    for s_t, s_p in suspect_weak_notes:
+        suspect_by_pitch.setdefault(int(s_p), []).append(float(s_t))
+
+    by_staff: dict[int, list[dict]] = {}
+    by_pitch: dict[int, list[dict]] = {}
+    for n in notes:
+        by_staff.setdefault(int(n.get("staff", 1)), []).append(n)
+        by_pitch.setdefault(int(n["pitch"]), []).append(n)
+    for lst in by_staff.values():
+        lst.sort(key=lambda x: (float(x["st"]), int(x["pitch"])))
+    for lst in by_pitch.values():
+        lst.sort(key=lambda x: float(x["st"]))
+
+    next_staff_onset: dict[int, float] = {}
+    for lst in by_staff.values():
+        for i, n in enumerate(lst):
+            st_i = float(n["st"])
+            for j in range(i + 1, len(lst)):
+                st_j = float(lst[j]["st"])
+                if st_j > st_i + 0.020:
+                    next_staff_onset[id(n)] = st_j
+                    break
+
+    next_pitch_onset: dict[int, float] = {}
+    for lst in by_pitch.values():
+        for i in range(len(lst) - 1):
+            next_pitch_onset[id(lst[i])] = float(lst[i + 1]["st"])
+
+    bridged = 0
+    for n in notes:
+        if id(n) in trill_note_ids:
+            continue
+        vel = int(n.get("calc_vel", 64))
+        raw_v = int(n.get("raw_vel", vel))
+        if not (int(min_vel) <= vel <= int(max_vel)) or raw_v < 18:
+            continue
+        st = float(n["st"])
+        et = float(n["et"])
+        if (et - st) >= float(max_short_dur_sec) - 1e-6:
+            continue
+        if not (_in_unpedaled_span(st) and _in_unpedaled_span(et)):
+            continue
+        pitch = int(n["pitch"])
+        if pitch >= int(suspect_high_min_midi):
+            s_times = suspect_by_pitch.get(pitch)
+            if s_times and any(abs(st - s_t) <= float(suspect_tol_sec) for s_t in s_times):
+                continue
+
+        # Check original audio resonance 50-150ms & 150-250ms after nominal MIDI release
+        atk_db = _pitch_band_db(st, min(et + 0.020, st + 0.075), pitch)
+        post1_db = _pitch_band_db(et + 0.050, et + 0.150, pitch)
+        if post1_db < float(min_post_db) or (atk_db - post1_db) > float(max_decay_drop_db):
+            continue  # Crisp dry staccato in original audio -> preserve short release
+
+        post2_db = _pitch_band_db(et + 0.150, et + 0.250, pitch)
+        if post2_db >= (float(min_post_db) - 2.0) and (atk_db - post2_db) <= (float(max_decay_drop_db) + 5.0):
+            audio_decay_end = et + 0.250
+        else:
+            audio_decay_end = et + 0.150
+
+        nxt_st = next_staff_onset.get(id(n))
+        legato_target = (nxt_st + float(legato_overlap_sec)) if nxt_st is not None else audio_decay_end
+        desired_et = min(legato_target, audio_decay_end, st + float(max_bridge_dur_sec))
+        nxt_same = next_pitch_onset.get(id(n))
+        if nxt_same is not None:
+            desired_et = min(desired_et, nxt_same - 0.015)
+
+        if desired_et > et + 0.010:
+            n["et"] = desired_et
+            n["audio_guided_legato_bridged"] = True
+            bridged += 1
 
     return bridged
