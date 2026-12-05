@@ -1865,63 +1865,70 @@ def enforce_top_voice_voicing_floor(
             top_n = max(cl, key=lambda x: int(x["pitch"]))
             if top_n.get("quiet_passage_attenuated"):
                 continue
-            raw_v = int(top_n.get("raw_vel", top_n.get("calc_vel", 64)))
-            if raw_v < int(min_raw_vel):
-                continue
-            cl_delta = int(top_n.get("closed_loop_delta_vel", 0))
-            if cl_delta <= int(min_closed_loop_delta):
-                continue
-            m_num = int(top_n.get("measure", 0))
-            if int(top_n["pitch"]) >= 72 and m_num in meas_hi_med and meas_hi_med[m_num] <= float(min_closed_loop_delta):
-                continue
-
             inner_vels = [int(x.get("calc_vel", 64)) for x in cl if x is not top_n]
             if not inner_vels:
                 continue
             max_inner = max(inner_vels)
             if max_inner < int(min_inner_vel_trigger):
                 continue
+
+            raw_v = int(top_n.get("raw_vel", top_n.get("calc_vel", 64)))
             top_p = int(top_n["pitch"])
+            is_suspect_weak = False
             if top_p >= int(suspect_high_min_midi):
                 s_times = suspect_by_pitch.get(top_p)
                 if s_times and any(abs(float(top_n["st"]) - s_t) <= float(suspect_tol_sec) for s_t in s_times):
-                    continue
-            cap = (
-                effective_rh_velocity_cap(
-                    top_p,
-                    rh_cap,
-                    high_register_start_midi,
-                    high_register_vel_cap,
-                    ramp_semitones=high_register_ramp_semitones,
-                )
-                if staff_id == 1
-                else int(lh_cap)
+                    is_suspect_weak = True
+            if is_suspect_weak:
+                continue
+
+            cl_delta = int(top_n.get("closed_loop_delta_vel", 0))
+            m_num = int(top_n.get("measure", 0))
+            allow_top_lift = (
+                raw_v >= int(min_raw_vel)
+                and cl_delta > int(min_closed_loop_delta)
+                and not (top_p >= 72 and m_num in meas_hi_med and meas_hi_med[m_num] <= float(min_closed_loop_delta))
             )
+
             cur_v = int(top_n.get("calc_vel", 64))
-            eff_above_raw = int(max_above_raw_vel) if raw_v >= 76 else int(max_above_raw_vel_mid)
-            target_v = min(
-                cap,
-                max_inner + lead,
-                cur_v + int(max_single_lift),
-                raw_v + eff_above_raw,
-            )
             final_top_v = cur_v
-            if cur_v < target_v:
-                top_n["calc_vel"] = int(target_v)
-                top_n["top_voice_floored"] = True
-                final_top_v = int(target_v)
-                adjusted += 1
-            # PR #42: On forte RH chords where top note hit its safe cap and inner notes still
-            # overpower it, gently duck protruding inner tones (max -8 vel) so top melody leads
-            # cleanly without lifting the top note or causing any high-register overshoot.
-            if staff_id == 1 and max_inner >= final_top_v and (raw_v >= 56 or max_inner >= 64):
-                inner_ceil = max(38, final_top_v - 3)
+            if allow_top_lift:
+                cap = (
+                    effective_rh_velocity_cap(
+                        top_p,
+                        rh_cap,
+                        high_register_start_midi,
+                        high_register_vel_cap,
+                        ramp_semitones=high_register_ramp_semitones,
+                    )
+                    if staff_id == 1
+                    else int(lh_cap)
+                )
+                eff_above_raw = int(max_above_raw_vel) if raw_v >= 76 else int(max_above_raw_vel_mid)
+                target_v = min(
+                    cap,
+                    max_inner + lead,
+                    cur_v + int(max_single_lift),
+                    raw_v + eff_above_raw,
+                )
+                if cur_v < target_v:
+                    top_n["calc_vel"] = int(target_v)
+                    top_n["top_voice_floored"] = True
+                    final_top_v = int(target_v)
+                    adjusted += 1
+
+            # PR #42: On forte RH chords where inner notes still equal or overpower the top melody
+            # (including when top-note lift was capped or closed-loop attenuated), gently duck
+            # protruding inner tones (max -14 vel) so the top voice leads cleanly without lifting
+            # the top note or causing any high-register overshoot.
+            if staff_id == 1 and max_inner >= final_top_v and (raw_v >= 52 or max_inner >= 58):
+                inner_ceil = max(34, final_top_v - 4)
                 for x in cl:
                     if x is top_n:
                         continue
                     xv = int(x.get("calc_vel", 64))
                     if xv > inner_ceil:
-                        ducked = max(inner_ceil, xv - 8)
+                        ducked = max(inner_ceil, xv - 14)
                         if ducked < xv:
                             x["calc_vel"] = ducked
                             x["inner_voicing_ducked"] = True
