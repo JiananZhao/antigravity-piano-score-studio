@@ -199,10 +199,13 @@ def apply_peak_limiter(
     g_smooth = np.interp(sample_idx, frame_centers, g_env_f)
     g_final = np.minimum(g_smooth, g_target)
 
-    # Smooth attack ramp on g_final with short moving average, then clamp exact overs
+    # Smooth attack ramp on g_final with unity-padded moving average (no 6.02 dB edge zero-pad artifact)
     if att_samp > 1:
         k = np.ones(att_samp, dtype=np.float64) / float(att_samp)
-        g_ramp = np.convolve(g_final, k, mode="same")
+        pad_left = (att_samp - 1) // 2
+        pad_right = att_samp - 1 - pad_left
+        g_padded = np.pad(g_final, (pad_left, pad_right), mode="constant", constant_values=1.0)
+        g_ramp = np.convolve(g_padded, k, mode="valid")
         g_final = np.minimum(g_ramp, np.minimum(1.0, ceiling / np.maximum(inst_peak, 1e-12)))
 
     out_2d = arr * g_final[:, None]
