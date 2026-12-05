@@ -753,6 +753,83 @@ def load_confirmed_ghosts_from_audit(pitch_audit_path: Path | None) -> list[tupl
     return ghosts
 
 
+def load_trill_recoveries_from_audit(pitch_audit_path: Path | None) -> list[dict]:
+    """PR #42: Load audio-guided trill recovery spans from Stage 2 pitch_audit.json."""
+    if not pitch_audit_path or not pitch_audit_path.is_file():
+        return []
+    import json
+
+    try:
+        obj = json.loads(pitch_audit_path.read_text(encoding="utf-8"))
+    except Exception:
+        return []
+    spans = obj.get("trill_recovery_spans")
+    return list(spans) if isinstance(spans, list) else []
+
+
+def apply_trill_recoveries_to_notes(
+    notes: list[dict],
+    trill_spans: Sequence[dict],
+    tempo_map=None,
+    max_bar: int | None = None,
+    tol_sec: float = 0.08,
+) -> int:
+    """PR #42: Apply Stage 2 audio-guided trill recoveries to Stage 4 performance notes.
+
+    Replaces any stuck long note (`replace_target`) and inserts recovered crisp alternating
+    trill notes directly into the performance note stream so Stage 4 audio plays the full
+    recovered trill while Stage 3 displays concise `tr` notation.
+    """
+    if not notes or not trill_spans:
+        return 0
+    inserted = 0
+    for sp in trill_spans:
+        rt = sp.get("replace_target")
+        if rt:
+            r_midi = int(rt["midi"])
+            r_t = float(rt["t_on"])
+            best_idx = None
+            best_err = tol_sec + 1.0
+            for idx, n in enumerate(notes):
+                if int(n["pitch"]) == r_midi:
+                    err = abs(float(n["st"]) - r_t)
+                    if err <= tol_sec and err < best_err:
+                        best_err = err
+                        best_idx = idx
+            if best_idx is not None:
+                notes.pop(best_idx)
+        for rn in sp.get("recovered_notes", []):
+            st = float(rn["t_on"])
+            et = st + max(0.040, float(rn["dur_sec"]))
+            vel = int(np.clip(int(rn.get("vel", 72)), 28, 108))
+            m_num = int(sp.get("measure", 1))
+            if tempo_map is not None:
+                try:
+                    m_num = int(tempo_map.sec_to_bar(st))
+                except Exception:
+                    pass
+            if max_bar is not None:
+                m_num = max(0, min(int(max_bar), m_num))
+            notes.append(
+                {
+                    "st": st,
+                    "et": et,
+                    "pitch": int(rn["midi"]),
+                    "staff": 1,
+                    "measure": m_num,
+                    "calc_vel": vel,
+                    "raw_vel": vel,
+                    "arpeggiate": False,
+                    "timing_aligned_transkun": True,
+                    "trill_recovered": True,
+                }
+            )
+            inserted += 1
+    if inserted:
+        notes.sort(key=lambda x: (float(x["st"]), int(x["pitch"])))
+    return inserted
+
+
 def load_suspect_weak_notes_from_audit(pitch_audit_path: Path | None) -> list[tuple[float, int]]:
     """Return `(t_on, midi_pitch)` pairs flagged as weak/suspect in Stage 2 pitch_audit.json."""
     if pitch_audit_path is None or not pitch_audit_path.is_file():
@@ -1834,16 +1911,17 @@ def enforce_top_voice_voicing_floor(
                 top_n["top_voice_floored"] = True
                 final_top_v = int(target_v)
                 adjusted += 1
-            # On forte RH chords where top note hit its safe cap and inner notes still overpower it,
-            # gently duck protruding inner tones (max -4 vel) so top melody leads cleanly without overshoot.
-            if staff_id == 1 and max_inner >= final_top_v and raw_v >= 68:
-                inner_ceil = max(40, final_top_v - 2)
+            # PR #42: On forte RH chords where top note hit its safe cap and inner notes still
+            # overpower it, gently duck protruding inner tones (max -8 vel) so top melody leads
+            # cleanly without lifting the top note or causing any high-register overshoot.
+            if staff_id == 1 and max_inner >= final_top_v and (raw_v >= 56 or max_inner >= 64):
+                inner_ceil = max(38, final_top_v - 3)
                 for x in cl:
                     if x is top_n:
                         continue
                     xv = int(x.get("calc_vel", 64))
                     if xv > inner_ceil:
-                        ducked = max(inner_ceil, xv - 4)
+                        ducked = max(inner_ceil, xv - 8)
                         if ducked < xv:
                             x["calc_vel"] = ducked
                             x["inner_voicing_ducked"] = True
