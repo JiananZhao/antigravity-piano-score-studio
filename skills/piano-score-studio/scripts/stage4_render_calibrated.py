@@ -60,6 +60,7 @@ from pedal_and_velocity import (
     read_midi_performance_events,
     read_midi_soft_pedal_events,
     read_midi_soft_pedal_spans,
+    sanitize_soft_pedal_events,
 )
 
 STEP_MAP = {"C": 0, "D": 2, "E": 4, "F": 5, "G": 7, "A": 9, "B": 11}
@@ -778,6 +779,19 @@ def main() -> None:
         soft_pedal_events = read_midi_soft_pedal_events(Path(args.transkun_midi), rate=rate)
         soft_pedal_spans = read_midi_soft_pedal_spans(Path(args.transkun_midi))
     orig_dur_sec = max(orig_sound_end, len(orig_d) / float(sr_orig), 1e-3)
+    soft_pedal_events, soft_pedal_spans, soft_pedal_guard = sanitize_soft_pedal_events(
+        soft_pedal_events,
+        soft_pedal_spans,
+        notes,
+        orig_dur_sec=orig_dur_sec,
+        rate=rate,
+    )
+    if soft_pedal_guard.get("dropped_spans", 0) > 0:
+        reason = "global recording-EQ false positive" if soft_pedal_guard.get("global_suppressed") else "loud/micro-flicker spans"
+        print(
+            f"Stage 4 Soft Pedal Guard: filtered {soft_pedal_guard['dropped_spans']}/{soft_pedal_guard['raw_spans']} "
+            f"CC67 span(s) ({reason}; soft_ratio {soft_pedal_guard['raw_soft_ratio']:.2f} -> {soft_pedal_guard['clean_soft_ratio']:.2f})"
+        )
     soft_ratio = float(sum(max(0.0, b - a) for a, b in soft_pedal_spans) / orig_dur_sec)
 
     last_real_cc64_t = max((c["sample"] / float(rate) for c in real_pedals), default=0.0)
@@ -1083,6 +1097,7 @@ def main() -> None:
         "eq_bands_hz": eq_bands_hz,
         "eq_gains_db": eq_gains_db_list,
         "soft_ratio": round(float(soft_ratio), 4),
+        "soft_pedal_guard": soft_pedal_guard,
         "eq_strength": round(float(eq_strength), 3),
         "rt60_est": round(float(rt60_est), 3) if rt60_est is not None else None,
         "rt60_used": round(float(rt60_used), 3),
