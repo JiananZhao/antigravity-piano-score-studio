@@ -362,16 +362,22 @@ def audit_isolated_high_pulse_ghosts(
     min_midi: int = 76,
     short_dur_sec: float = 0.055,
     weak_og_db: float = 4.0,
-    sim_window_sec: float = 0.055,
-    sim_f0_gap_db: float = 18.0,
+    sim_window_sec: float = 0.080,
+    sim_f0_gap_db: float = 16.0,
     sim_weak_og_db: float = 6.0,
     negative_og_db: float = -1.0,
+    trill_window_sec: float = 0.250,
+    trill_max_interval: int = 2,
 ) -> list[dict]:
     """PR #41: Detect acoustically unsupported high-register hallucinated notes.
 
-    Catches non-octave high-register false positives (e.g. isolated short pulses with
-    near-zero onset gain or weak high notes buried >18 dB beneath a simultaneous melody
-    note) while preserving genuine fast high-register leaps with strong acoustic onsets.
+    Requires BOTH:
+      1. Strong simultaneous masking gap (`sim_f0_gap_db >= 16.0` dB below a
+         simultaneous stronger note), preventing deletion of genuine notes with
+         real fundamental support (`sim_f0_gap_db <= 10`).
+      2. Not part of a trill, rapid alternation, or repeated-note figure (exempts
+         notes with repeated same-pitch or >=2 adjacent <=2st same-staff neighbors
+         within +/-250ms).
     """
     ghosts: list[dict] = []
     n_tot = len(notes)
@@ -382,6 +388,7 @@ def audit_isolated_high_pulse_ghosts(
         t_on = float(n.get("t_eval", n["t_on"]))
         og_db = float(n.get("og_db", 0.0))
         f0_db = float(n.get("f0_db", -80.0))
+        staff = n.get("staff")
         note_dur = n.get("raw_dur_sec")
         if note_dur is None:
             note_dur = n.get("dur_sec")
@@ -391,22 +398,41 @@ def audit_isolated_high_pulse_ghosts(
             continue
 
         sim_max_f0 = -120.0
-        for k in range(max(0, idx - 16), min(n_tot, idx + 17)):
+        trill_nbrs = 0
+        same_pitch_nbrs = 0
+        for k in range(max(0, idx - 24), min(n_tot, idx + 25)):
             if k == idx:
                 continue
             other = notes[k]
-            if abs(float(other.get("t_eval", other["t_on"])) - t_on) <= sim_window_sec:
+            dt = abs(float(other.get("t_eval", other["t_on"])) - t_on)
+            if dt <= sim_window_sec:
                 sim_max_f0 = max(sim_max_f0, float(other.get("f0_db", -80.0)))
+            if 0.015 < dt <= trill_window_sec:
+                other_staff = other.get("staff")
+                if staff is None or other_staff is None or int(other_staff) == int(staff):
+                    dp = abs(int(other["midi"]) - midi)
+                    if dp == 0:
+                        same_pitch_nbrs += 1
+                    elif dp <= int(trill_max_interval):
+                        trill_nbrs += 1
+
+        # Exempt genuine trills, rapid neighbor alternations, and repeated-note passages
+        if same_pitch_nbrs >= 1 or trill_nbrs >= 2:
+            continue
 
         f0_gap = sim_max_f0 - f0_db if sim_max_f0 > -110.0 else 0.0
+        # Mandatory simultaneous masking gap: never flag notes with real fundamental support
+        if f0_gap < float(sim_f0_gap_db):
+            continue
+
         is_short_pulse = (note_dur is not None) and (float(note_dur) <= short_dur_sec)
 
         reason = None
         if is_short_pulse and og_db < weak_og_db:
             reason = "short_high_pulse_weak_og"
-        elif is_short_pulse and og_db < sim_weak_og_db and f0_gap >= sim_f0_gap_db:
+        elif is_short_pulse and og_db < sim_weak_og_db:
             reason = "short_high_pulse_buried_below_melody"
-        elif og_db <= negative_og_db and f0_gap >= sim_f0_gap_db:
+        elif og_db <= negative_og_db:
             reason = "high_register_negative_og_ghost"
 
         if reason is not None:
