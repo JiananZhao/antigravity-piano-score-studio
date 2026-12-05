@@ -46,12 +46,17 @@ from audio_match import (
 from pedal_and_velocity import (
     align_microtiming_to_transkun,
     apply_phrase_expression_and_contrast,
+    audio_guided_legato_bridge,
+    bridge_short_strong_notes_across_pedal_gaps,
     build_performance_notes_from_raw_midi,
     calibrate_chord_voicing_from_audio,
     closed_loop_velocity_calibration,
     compute_dynamic_pedal_events,
+    enforce_top_voice_voicing_floor,
     fuse_transkun_velocities,
     load_confirmed_ghosts_from_audit,
+    load_suspect_weak_notes_from_audit,
+    preserve_phrase_dynamic_swell,
     read_midi_pedal_events,
     resolve_expressiveness_controls,
     shape_arpeggio_clusters,
@@ -60,6 +65,7 @@ from pedal_and_velocity import (
     read_midi_performance_events,
     read_midi_soft_pedal_events,
     read_midi_soft_pedal_spans,
+    sanitize_soft_pedal_events,
 )
 
 STEP_MAP = {"C": 0, "D": 2, "E": 4, "F": 5, "G": 7, "A": 9, "B": 11}
@@ -692,7 +698,7 @@ def main() -> None:
                 confirmed_ghosts=confirmed_ghosts,
                 max_bar=max_bar,
                 rh_cap=rh_ceiling_vel,
-                lh_cap=min(90, lh_ceiling_vel),
+                lh_cap=lh_ceiling_vel,
                 high_register_start_midi=high_register_start_midi,
                 high_register_vel_cap=high_register_vel_cap,
                 high_register_ramp_semitones=high_register_ramp_semitones,
@@ -778,6 +784,19 @@ def main() -> None:
         soft_pedal_events = read_midi_soft_pedal_events(Path(args.transkun_midi), rate=rate)
         soft_pedal_spans = read_midi_soft_pedal_spans(Path(args.transkun_midi))
     orig_dur_sec = max(orig_sound_end, len(orig_d) / float(sr_orig), 1e-3)
+    soft_pedal_events, soft_pedal_spans, soft_pedal_guard = sanitize_soft_pedal_events(
+        soft_pedal_events,
+        soft_pedal_spans,
+        notes,
+        orig_dur_sec=orig_dur_sec,
+        rate=rate,
+    )
+    if soft_pedal_guard.get("dropped_spans", 0) > 0:
+        reason = "global recording-EQ false positive" if soft_pedal_guard.get("global_suppressed") else "loud/micro-flicker spans"
+        print(
+            f"Stage 4 Soft Pedal Guard: filtered {soft_pedal_guard['dropped_spans']}/{soft_pedal_guard['raw_spans']} "
+            f"CC67 span(s) ({reason}; soft_ratio {soft_pedal_guard['raw_soft_ratio']:.2f} -> {soft_pedal_guard['clean_soft_ratio']:.2f})"
+        )
     soft_ratio = float(sum(max(0.0, b - a) for a, b in soft_pedal_spans) / orig_dur_sec)
 
     last_real_cc64_t = max((c["sample"] / float(rate) for c in real_pedals), default=0.0)
@@ -802,12 +821,34 @@ def main() -> None:
             min_clear_sec=float(expr["repedal_min_clear_sec"]),
             catch_margin_sec=float(expr["repedal_catch_margin_sec"]),
         )
+    suspect_weak_notes = load_suspect_weak_notes_from_audit(Path(args.pitch_audit) if args.pitch_audit else None)
+    anti_starve_bridged = 0
+    audio_guided_legato_cnt = 0
+    if pedal_style != "dry_articulated":
+        anti_starve_bridged = bridge_short_strong_notes_across_pedal_gaps(
+            notes,
+            real_pedals,
+            rate=rate,
+            suspect_weak_notes=suspect_weak_notes,
+        )
+        if anti_starve_bridged:
+            print(f"Stage 4 Anti-Starve Pedal-Gap Bridge: extended {anti_starve_bridged} short strong note(s)")
+        audio_guided_legato_cnt = audio_guided_legato_bridge(
+            notes,
+            real_pedals,
+            orig_d,
+            sr_orig,
+            rate=rate,
+            suspect_weak_notes=suspect_weak_notes,
+        )
+        if audio_guided_legato_cnt:
+            print(f"Stage 4 Audio-Guided Legato Bridge: connected {audio_guided_legato_cnt} resonant unpedaled note(s)")
     arp_clusters, arp_notes = 0, 0
     if expr["arpeggio_shaping_enabled"]:
         arp_clusters, arp_notes = shape_arpeggio_clusters(
             notes,
             rh_cap=rh_ceiling_vel,
-            lh_cap=min(90, lh_ceiling_vel),
+            lh_cap=lh_ceiling_vel,
         )
         if arp_clusters:
             print(f"Stage 4 Arpeggio Micro-Expression: shaped {arp_clusters} rolled-chord cluster(s) ({arp_notes} notes)")
@@ -845,9 +886,11 @@ def main() -> None:
     mid_out = out_dir / f"{args.song_name}_Full_Calibrated_Salamander.mid"
     export_midi(render_notes, controllers, rate, args.bpm, args.beats_per_bar, beat_type, args.key_fifths, mid_out, tempo_map=tmap)
 
-    effective_lh_cap = min(90, lh_ceiling_vel)
+    effective_lh_cap = lh_ceiling_vel
     adj_cnt = 0
+    phrase_swell_adj = 0
     phrase_expr_adj = 0
+    top_voice_floor_adj = 0
     med_err_db = 0.0
     with tempfile.TemporaryDirectory() as tmpd:
         raw_wav = Path(tmpd) / "raw_pass1.wav"
@@ -873,7 +916,22 @@ def main() -> None:
             bass_register_ramp_semitones=bass_register_ramp_semitones,
             bass_phrase_spike_limit=bass_phrase_spike_limit,
         )
-        phrase_expr_adj = apply_phrase_expression_and_contrast(
+        phrase_swell_adj = preserve_phrase_dynamic_swell(
+            notes,
+            orig_d,
+            sr_orig,
+            sig_2d,
+            sr,
+            rh_cap=rh_ceiling_vel,
+            lh_cap=effective_lh_cap,
+            high_register_start_midi=high_register_start_midi,
+            high_register_vel_cap=high_register_vel_cap,
+            high_register_ramp_semitones=high_register_ramp_semitones,
+            bass_register_end_midi=bass_register_end_midi,
+            bass_register_vel_cap=bass_register_vel_cap,
+            bass_register_ramp_semitones=bass_register_ramp_semitones,
+        )
+        phrase_expr_adj = phrase_swell_adj + apply_phrase_expression_and_contrast(
             notes,
             dynamic_gamma=float(expr["dynamic_gamma"]),
             phrase_arch_strength=float(expr["phrase_arch_strength"]),
@@ -887,7 +945,16 @@ def main() -> None:
             bass_register_vel_cap=bass_register_vel_cap,
             bass_register_ramp_semitones=bass_register_ramp_semitones,
         )
-        if adj_cnt > 0 or phrase_expr_adj > 0:
+        top_voice_floor_adj = enforce_top_voice_voicing_floor(
+            notes,
+            rh_cap=rh_ceiling_vel,
+            lh_cap=effective_lh_cap,
+            high_register_start_midi=high_register_start_midi,
+            high_register_vel_cap=high_register_vel_cap,
+            high_register_ramp_semitones=high_register_ramp_semitones,
+            suspect_weak_notes=suspect_weak_notes,
+        )
+        if adj_cnt > 0 or phrase_expr_adj > 0 or top_voice_floor_adj > 0:
             hi_tag = (
                 f"/RH_hi={high_register_vel_cap}@MIDI>={high_register_start_midi}"
                 if (high_register_start_midi is not None and high_register_vel_cap is not None)
@@ -1066,8 +1133,12 @@ def main() -> None:
         "c5_vel_max": max(c5_vels) if c5_vels else None,
         "expressiveness_controls": expr["knobs"],
         "repedal_double_triggers_merged": int(repedal_dbl),
+        "anti_starve_bridged": int(anti_starve_bridged),
+        "audio_guided_legato_bridged": int(audio_guided_legato_cnt),
+        "top_voice_floor_adjusted": int(top_voice_floor_adj),
         "arpeggio_clusters_shaped": int(arp_clusters),
         "arpeggio_notes_shaped": int(arp_notes),
+        "phrase_swell_adjusted": int(phrase_swell_adj),
         "phrase_expr_adjusted": int(phrase_expr_adj),
         "closed_loop_adjusted": int(adj_cnt),
         "closed_loop_med_err_db": round(float(med_err_db), 3),
@@ -1083,6 +1154,7 @@ def main() -> None:
         "eq_bands_hz": eq_bands_hz,
         "eq_gains_db": eq_gains_db_list,
         "soft_ratio": round(float(soft_ratio), 4),
+        "soft_pedal_guard": soft_pedal_guard,
         "eq_strength": round(float(eq_strength), 3),
         "rt60_est": round(float(rt60_est), 3) if rt60_est is not None else None,
         "rt60_used": round(float(rt60_used), 3),

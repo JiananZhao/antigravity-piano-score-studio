@@ -199,10 +199,13 @@ def apply_peak_limiter(
     g_smooth = np.interp(sample_idx, frame_centers, g_env_f)
     g_final = np.minimum(g_smooth, g_target)
 
-    # Smooth attack ramp on g_final with short moving average, then clamp exact overs
+    # Smooth attack ramp on g_final with unity-padded moving average (no 6.02 dB edge zero-pad artifact)
     if att_samp > 1:
         k = np.ones(att_samp, dtype=np.float64) / float(att_samp)
-        g_ramp = np.convolve(g_final, k, mode="same")
+        pad_left = (att_samp - 1) // 2
+        pad_right = att_samp - 1 - pad_left
+        g_padded = np.pad(g_final, (pad_left, pad_right), mode="constant", constant_values=1.0)
+        g_ramp = np.convolve(g_padded, k, mode="valid")
         g_final = np.minimum(g_ramp, np.minimum(1.0, ceiling / np.maximum(inst_peak, 1e-12)))
 
     out_2d = arr * g_final[:, None]
@@ -336,7 +339,11 @@ def apply_eq_fft(
     if n_samples == 0 or len(band_freqs) == 0:
         return arr[:, 0].copy() if was_1d else arr.copy()
 
-    n_fft = 1 << (n_samples - 1).bit_length()
+    # Symmetric zero-padding prevents circular wrap-around of the non-causal zero-phase EQ
+    # kernel (which otherwise leaks track-ending tail energy back into t=0.0s).
+    pad = min(n_samples, max(2048, int(round(0.25 * float(sr)))))
+    padded_len = n_samples + 2 * pad
+    n_fft = 1 << (padded_len - 1).bit_length()
     freqs = np.fft.rfftfreq(n_fft, 1.0 / float(sr))
     log_bands = np.log2(np.maximum(np.asarray(band_freqs, dtype=np.float64), 1.0))
     log_freqs = np.log2(np.maximum(freqs, 1.0))
@@ -346,8 +353,9 @@ def apply_eq_fft(
 
     out = np.empty_like(arr)
     for ch in range(n_ch):
-        sp = np.fft.rfft(arr[:, ch], n=n_fft)
-        out[:, ch] = np.fft.irfft(sp * gain_lin, n=n_fft)[:n_samples]
+        padded = np.pad(arr[:, ch], (pad, pad), mode="constant")
+        sp = np.fft.rfft(padded, n=n_fft)
+        out[:, ch] = np.fft.irfft(sp * gain_lin, n=n_fft)[pad : pad + n_samples]
     return out[:, 0] if was_1d else out
 
 
