@@ -688,6 +688,366 @@ def clamp_high_register_phrase_spikes(
     return clamped
 
 
+def effective_lh_velocity_cap(
+    pitch: int,
+    lh_cap: int = 90,
+    bass_register_end_midi: int | None = None,
+    bass_register_vel_cap: int | None = None,
+    ramp_semitones: int = 6,
+) -> int:
+    """Compute a smooth pitch-dependent LH bass velocity ceiling to prevent harsh low-register ff overtones."""
+    base_cap = int(lh_cap)
+    if bass_register_end_midi is None or bass_register_vel_cap is None:
+        return base_cap
+    lo_cap = min(base_cap, int(bass_register_vel_cap))
+    end_midi = int(bass_register_end_midi)
+    if int(pitch) >= end_midi or lo_cap >= base_cap:
+        return base_cap
+    span = max(1, int(ramp_semitones))
+    frac = min(1.0, float(end_midi - int(pitch)) / float(span))
+    return int(round(base_cap - frac * (base_cap - lo_cap)))
+
+
+def clamp_bass_register_phrase_spikes(
+    notes: Sequence[dict],
+    bass_register_end_midi: int | None = None,
+    phrase_spike_limit: int | None = None,
+    window_sec: float = 2.0,
+    min_vel: int = 10,
+) -> int:
+    """Clamp isolated low-register LH velocity spikes relative to the local bass phrase median."""
+    if bass_register_end_midi is None or phrase_spike_limit is None or int(phrase_spike_limit) <= 0:
+        return 0
+    lh_entries = [
+        (i, float(n["st"]), int(n.get("calc_vel", 64)), int(n["pitch"]))
+        for i, n in enumerate(notes)
+        if int(n.get("staff", 1)) == 2
+    ]
+    if len(lh_entries) < 3:
+        return 0
+    end_midi = int(bass_register_end_midi)
+    limit = float(phrase_spike_limit)
+    clamped = 0
+    for idx, st, cur_v, pitch in lh_entries:
+        if pitch > end_midi:
+            continue
+        nbr_vels = [
+            ov for oidx, ost, ov, _ in lh_entries
+            if oidx != idx and abs(ost - st) <= window_sec
+        ]
+        if len(nbr_vels) < 2:
+            continue
+        local_med = float(np.median(nbr_vels))
+        max_allowed = max(int(min_vel), int(round(local_med + limit)))
+        if cur_v > max_allowed:
+            notes[idx]["calc_vel"] = max_allowed
+            notes[idx]["bass_spike_clamped"] = True
+            clamped += 1
+    return clamped
+
+
+def resolve_expressiveness_controls(
+    dyn_cfg: dict | None,
+    touch_softness: float = 0.0,
+    dynamic_contrast: float = 0.0,
+    bass_warmth: float = 0.0,
+    pedal_clarity: float = 0.0,
+) -> dict:
+    """Resolve user-tunable musical expressiveness macro knobs (-1.0..+1.0) on top of style profile defaults.
+
+    When all four knobs are 0.0, returns the exact profile baseline with zero behavioral drift.
+    """
+    cfg = dyn_cfg or {}
+    ts = float(np.clip(float(touch_softness), -1.0, 1.0))
+    dc = float(np.clip(float(dynamic_contrast), -1.0, 1.0))
+    bw = float(np.clip(float(bass_warmth), -1.0, 1.0))
+    pc = float(np.clip(float(pedal_clarity), -1.0, 1.0))
+
+    base_rh = int(cfg.get("rh_ceiling_vel", 94))
+    base_lh = int(cfg.get("lh_ceiling_vel", 90))
+    rh_cap = int(np.clip(round(base_rh - 8.0 * ts), 64, 108)) if ts != 0.0 else base_rh
+    lh_cap = int(np.clip(round(base_lh - 8.0 * ts), 58, 96)) if ts != 0.0 else base_lh
+
+    hi_start = int(cfg["high_register_start_midi"]) if cfg.get("high_register_start_midi") is not None else None
+    hi_cap_raw = int(cfg["high_register_vel_cap"]) if cfg.get("high_register_vel_cap") is not None else None
+    if hi_cap_raw is not None:
+        hi_cap = int(np.clip(round(hi_cap_raw - 6.0 * ts), 54, rh_cap)) if ts != 0.0 else min(hi_cap_raw, rh_cap)
+    elif ts > 0.0:
+        hi_start = 72
+        hi_cap = int(np.clip(round(rh_cap - 12.0 * ts), 58, rh_cap))
+    else:
+        hi_cap = None
+
+    bass_end = int(cfg["bass_register_end_midi"]) if cfg.get("bass_register_end_midi") is not None else None
+    bass_cap_raw = int(cfg["bass_register_vel_cap"]) if cfg.get("bass_register_vel_cap") is not None else None
+    if bass_cap_raw is not None:
+        bass_cap = int(np.clip(round(bass_cap_raw - 5.0 * ts - 8.0 * bw), 54, lh_cap)) if (ts != 0.0 or bw != 0.0) else min(bass_cap_raw, lh_cap)
+    elif bw > 0.0 or ts > 0.25:
+        bass_end = 52
+        bass_cap = int(np.clip(round(lh_cap - 10.0 * bw - 4.0 * max(0.0, ts)), 54, lh_cap))
+    else:
+        bass_cap = None
+
+    bass_ramp = int(cfg.get("bass_register_ramp_semitones", 6))
+    bass_spike_raw = int(cfg["bass_phrase_spike_limit"]) if cfg.get("bass_phrase_spike_limit") is not None else None
+    if bass_spike_raw is not None:
+        bass_spike = int(np.clip(round(bass_spike_raw - 3.0 * bw), 4, 18)) if bw != 0.0 else bass_spike_raw
+    elif bw > 0.0:
+        bass_spike = int(np.clip(round(12.0 - 4.0 * bw), 6, 16))
+    else:
+        bass_spike = None
+
+    base_arch = float(cfg.get("phrase_arch_strength", 0.0))
+    phrase_arch = float(np.clip(base_arch + 0.08 * dc, 0.0, 0.20)) if dc != 0.0 else base_arch
+    dynamic_gamma = float(np.clip(1.0 + 0.25 * dc, 0.75, 1.25))
+
+    repedal_min_clear = float(np.clip(0.045 + 0.030 * pc, 0.025, 0.085))
+    repedal_catch_margin = float(np.clip(0.050 - 0.020 * pc, 0.025, 0.080))
+    reverb_wet_scale = float(np.clip(1.0 - 0.22 * pc, 0.65, 1.30))
+
+    return {
+        "knobs": {
+            "touch_softness": round(ts, 3),
+            "dynamic_contrast": round(dc, 3),
+            "bass_warmth": round(bw, 3),
+            "pedal_clarity": round(pc, 3),
+        },
+        "rh_ceiling_vel": rh_cap,
+        "lh_ceiling_vel": lh_cap,
+        "high_register_start_midi": hi_start,
+        "high_register_vel_cap": hi_cap,
+        "high_register_max_rise_vel": (
+            int(cfg["high_register_max_rise_vel"]) if cfg.get("high_register_max_rise_vel") is not None else None
+        ),
+        "high_phrase_spike_limit": (
+            int(cfg["high_phrase_spike_limit"]) if cfg.get("high_phrase_spike_limit") is not None else None
+        ),
+        "high_register_ramp_semitones": int(cfg.get("high_register_ramp_semitones", 8)),
+        "melody_phrase_spike_start_midi": (
+            int(cfg["melody_phrase_spike_start_midi"]) if cfg.get("melody_phrase_spike_start_midi") is not None else None
+        ),
+        "melody_phrase_spike_limit": (
+            int(cfg["melody_phrase_spike_limit"]) if cfg.get("melody_phrase_spike_limit") is not None else None
+        ),
+        "bass_register_end_midi": bass_end,
+        "bass_register_vel_cap": bass_cap,
+        "bass_register_ramp_semitones": bass_ramp,
+        "bass_phrase_spike_limit": bass_spike,
+        "arpeggio_shaping_enabled": bool(cfg.get("arpeggio_shaping", True)),
+        "phrase_arch_strength": round(phrase_arch, 4),
+        "dynamic_gamma": round(dynamic_gamma, 4),
+        "touch_softness": round(ts, 3),
+        "repedal_min_clear_sec": round(repedal_min_clear, 4),
+        "repedal_catch_margin_sec": round(repedal_catch_margin, 4),
+        "reverb_wet_scale": round(reverb_wet_scale, 4),
+    }
+
+
+def shape_arpeggio_clusters(
+    notes: Sequence[dict],
+    min_notes: int = 3,
+    min_dt_sec: float = 0.015,
+    max_dt_sec: float = 0.115,
+    max_span_sec: float = 0.28,
+    timing_smooth: float = 0.55,
+    inner_vel_dip: float = 6.0,
+    top_vel_boost: int = 3,
+    rh_cap: int = 94,
+    lh_cap: int = 90,
+    min_vel: int = 10,
+) -> tuple[int, int]:
+    """Smooth micro-timing jitter and shape natural velocity arcs across rolled-chord / arpeggio clusters.
+
+    Detects strictly monotonic (ascending or descending) runs of >= `min_notes` distinct pitches
+    with consecutive inter-onset gaps in `[min_dt_sec, max_dt_sec]` and total span <= `max_span_sec`.
+    Anchors the first and last note onsets (zero phrase drift), gently de-jitters internal roll timing,
+    softens protruding inner passing tones, and lets the top melody note emerge cleanly.
+
+    Returns `(clusters_shaped, notes_shaped)`.
+    """
+    if len(notes) < min_notes:
+        return 0, 0
+
+    ordered = sorted(range(len(notes)), key=lambda i: (float(notes[i]["st"]), int(notes[i]["pitch"])))
+    clusters_shaped = 0
+    notes_shaped = 0
+
+    i = 0
+    n_tot = len(ordered)
+    while i < n_tot:
+        run = [ordered[i]]
+        direction = 0
+        j = i + 1
+        while j < n_tot:
+            prev_n = notes[run[-1]]
+            cur_n = notes[ordered[j]]
+            dt = float(cur_n["st"]) - float(prev_n["st"])
+            span = float(cur_n["st"]) - float(notes[run[0]]["st"])
+            dp = int(cur_n["pitch"]) - int(prev_n["pitch"])
+            if dt < float(min_dt_sec) or dt > float(max_dt_sec) or span > float(max_span_sec) or dp == 0:
+                break
+            step_dir = 1 if dp > 0 else -1
+            if direction == 0:
+                direction = step_dir
+            elif step_dir != direction:
+                break
+            if any(int(notes[k]["pitch"]) == int(cur_n["pitch"]) for k in run):
+                break
+            run.append(ordered[j])
+            j += 1
+
+        if len(run) >= int(min_notes):
+            m = len(run)
+            t0 = float(notes[run[0]]["st"])
+            t1 = float(notes[run[-1]]["st"])
+            span = t1 - t0
+            if span >= float(min_dt_sec) * (m - 1) * 0.75:
+                # 1. Smooth internal roll timing while keeping first & last onsets anchored
+                if timing_smooth > 0.0 and m >= 3:
+                    for k in range(1, m - 1):
+                        idx = run[k]
+                        old_st = float(notes[idx]["st"])
+                        old_et = float(notes[idx]["et"])
+                        u = (float(k) / float(m - 1)) ** 0.92
+                        ideal_st = t0 + u * span
+                        new_st = (1.0 - float(timing_smooth)) * old_st + float(timing_smooth) * ideal_st
+                        prev_st = float(notes[run[k - 1]]["st"])
+                        new_st = max(prev_st + 0.010, min(t1 - 0.010, new_st))
+                        notes[idx]["st"] = new_st
+                        notes[idx]["et"] = max(old_et, new_st + 0.04)
+
+                # 2. Natural velocity arc: soften protruding inner tones & let top melody emerge
+                v_first = float(notes[run[0]].get("calc_vel", 64))
+                v_last = float(notes[run[-1]].get("calc_vel", 64))
+                inner_vels: list[int] = []
+                for k in range(1, m - 1):
+                    idx = run[k]
+                    cur_v = float(notes[idx].get("calc_vel", 64))
+                    frac = float(k) / float(m - 1)
+                    base_line = v_first + frac * (v_last - v_first)
+                    arc_dip = float(inner_vel_dip) * float(np.sin(np.pi * frac))
+                    target_v = base_line - arc_dip
+                    blended = 0.35 * cur_v + 0.65 * target_v
+                    cap_k = int(rh_cap) if int(notes[idx].get("staff", 1)) == 1 else int(lh_cap)
+                    new_v = int(np.clip(round(blended), int(min_vel), cap_k))
+                    notes[idx]["calc_vel"] = new_v
+                    inner_vels.append(new_v)
+
+                if direction > 0 and inner_vels:
+                    top_idx = run[-1]
+                    top_cap = int(rh_cap) if int(notes[top_idx].get("staff", 1)) == 1 else int(lh_cap)
+                    cur_top = int(notes[top_idx].get("calc_vel", 64))
+                    max_inner = max(inner_vels)
+                    if cur_top < max_inner + int(top_vel_boost):
+                        notes[top_idx]["calc_vel"] = int(np.clip(max_inner + int(top_vel_boost), int(min_vel), top_cap))
+
+                for idx in run:
+                    notes[idx]["arpeggio_shaped"] = True
+                clusters_shaped += 1
+                notes_shaped += m
+                i = j
+                continue
+        i += 1
+
+    return clusters_shaped, notes_shaped
+
+
+def apply_phrase_expression_and_contrast(
+    notes: Sequence[dict],
+    dynamic_gamma: float = 1.0,
+    phrase_arch_strength: float = 0.0,
+    touch_softness: float = 0.0,
+    rh_cap: int = 94,
+    lh_cap: int = 90,
+    min_vel: int = 10,
+    high_register_start_midi: int | None = None,
+    high_register_vel_cap: int | None = None,
+    high_register_ramp_semitones: int = 8,
+    bass_register_end_midi: int | None = None,
+    bass_register_vel_cap: int | None = None,
+    bass_register_ramp_semitones: int = 6,
+    phrase_gap_sec: float = 0.55,
+) -> int:
+    """Apply macro dynamic contrast, subtle RH phrase-breathing arches, and touch-softness soft-knee.
+
+    Acts as a clean no-op when `dynamic_gamma == 1.0`, `phrase_arch_strength <= 0.0`, and `touch_softness <= 0.0`.
+    Returns the number of notes whose velocity changed.
+    """
+    gamma = float(dynamic_gamma)
+    arch = float(max(0.0, phrase_arch_strength))
+    ts = float(touch_softness)
+    if not notes or (abs(gamma - 1.0) < 1e-4 and arch < 1e-4 and ts <= 1e-4):
+        return 0
+
+    all_vels = [int(n.get("calc_vel", 64)) for n in notes]
+    v_pivot = float(np.clip(np.median(all_vels), 32.0, 82.0))
+
+    # Pre-compute RH melody phrase arches (segmented by onset gaps >= phrase_gap_sec)
+    arch_scale: dict[int, float] = {}
+    if arch >= 1e-4:
+        rh_order = sorted(
+            [i for i, n in enumerate(notes) if int(n.get("staff", 1)) == 1],
+            key=lambda i: (float(notes[i]["st"]), int(notes[i]["pitch"])),
+        )
+        phrases: list[list[int]] = []
+        for idx in rh_order:
+            if not phrases:
+                phrases.append([idx])
+            else:
+                dt = float(notes[idx]["st"]) - float(notes[phrases[-1][-1]]["st"])
+                if dt >= float(phrase_gap_sec) or len(phrases[-1]) >= 16:
+                    phrases.append([idx])
+                else:
+                    phrases[-1].append(idx)
+        for ph in phrases:
+            if len(ph) < 4:
+                continue
+            m = len(ph)
+            for k, idx in enumerate(ph):
+                pos = float(k) / float(m - 1)
+                # Subtle natural breath: softer entry/exit, warm bloom near phrase center
+                arch_scale[idx] = 1.0 + arch * (float(np.sin(np.pi * pos)) - 0.55)
+
+    adjusted = 0
+    for idx, n in enumerate(notes):
+        orig_v = int(n.get("calc_vel", 64))
+        v = float(orig_v)
+        p = int(n["pitch"])
+        is_rh = int(n.get("staff", 1)) == 1
+        cap = (
+            effective_rh_velocity_cap(
+                p, rh_cap, high_register_start_midi, high_register_vel_cap, ramp_semitones=high_register_ramp_semitones
+            )
+            if is_rh
+            else effective_lh_velocity_cap(
+                p, lh_cap, bass_register_end_midi, bass_register_vel_cap, ramp_semitones=bass_register_ramp_semitones
+            )
+        )
+
+        # 1. Dynamic contrast gamma around piece median velocity
+        if abs(gamma - 1.0) >= 1e-4:
+            v = v_pivot * ((max(float(min_vel), v) / v_pivot) ** gamma)
+
+        # 2. Phrase breathing arch on RH melody
+        if idx in arch_scale:
+            v *= arch_scale[idx]
+
+        # 3. Touch-softness soft-knee damping above (cap - 12)
+        if ts > 1e-4:
+            knee = max(float(min_vel) + 10.0, float(cap) - 12.0)
+            if v > knee:
+                ratio = 1.0 / (1.0 + 1.5 * ts)
+                v = knee + (v - knee) * ratio
+
+        new_v = int(np.clip(round(v), int(min_vel), cap))
+        if new_v != orig_v:
+            n["calc_vel"] = new_v
+            n["phrase_expr_adjusted"] = True
+            adjusted += 1
+
+    return adjusted
+
+
 def build_performance_notes_from_raw_midi(
     raw_events: Sequence[tuple[float, float, int, int]],
     xml_notes: Sequence[dict],
@@ -700,6 +1060,9 @@ def build_performance_notes_from_raw_midi(
     high_register_start_midi: int | None = None,
     high_register_vel_cap: int | None = None,
     high_register_ramp_semitones: int = 8,
+    bass_register_end_midi: int | None = None,
+    bass_register_vel_cap: int | None = None,
+    bass_register_ramp_semitones: int = 6,
 ) -> tuple[list[dict], int]:
     """Build Stage 4 performance notes directly from raw TransKun MIDI (`score_raw.mid`).
 
@@ -784,7 +1147,7 @@ def build_performance_notes_from_raw_midi(
                 "pitch": p,
                 "staff": staff,
                 "arpeggiate": False,
-                "calc_vel": int(np.clip(int(vel), 10, effective_rh_velocity_cap(p, rh_cap, high_register_start_midi, high_register_vel_cap, ramp_semitones=high_register_ramp_semitones) if staff == 1 else lh_cap)),
+                "calc_vel": int(np.clip(int(vel), 10, effective_rh_velocity_cap(p, rh_cap, high_register_start_midi, high_register_vel_cap, ramp_semitones=high_register_ramp_semitones) if staff == 1 else effective_lh_velocity_cap(p, lh_cap, bass_register_end_midi, bass_register_vel_cap, ramp_semitones=bass_register_ramp_semitones))),
                 "timing_aligned_transkun": True,
                 "vel_fused_transkun": True,
                 "source_raw_midi": True,
@@ -828,6 +1191,10 @@ def closed_loop_velocity_calibration(
     high_register_ramp_semitones: int = 8,
     melody_phrase_spike_start_midi: int | None = None,
     melody_phrase_spike_limit: int | None = None,
+    bass_register_end_midi: int | None = None,
+    bass_register_vel_cap: int | None = None,
+    bass_register_ramp_semitones: int = 6,
+    bass_phrase_spike_limit: int | None = None,
 ) -> tuple[int, float]:
     """Closed-loop Render-Measure-Correct per-note velocity calibration.
 
@@ -943,7 +1310,7 @@ def closed_loop_velocity_calibration(
             staff_cap = (
                 effective_rh_velocity_cap(p, rh_cap, high_register_start_midi, high_register_vel_cap, ramp_semitones=high_register_ramp_semitones)
                 if is_rh
-                else int(lh_cap)
+                else effective_lh_velocity_cap(p, lh_cap, bass_register_end_midi, bass_register_vel_cap, ramp_semitones=bass_register_ramp_semitones)
             )
             eff_max_rise = (
                 int(high_register_max_rise_vel)
@@ -976,6 +1343,13 @@ def closed_loop_velocity_calibration(
             notes,
             high_register_start_midi=high_register_start_midi,
             phrase_spike_limit=high_phrase_spike_limit,
+            min_vel=int(min_vel),
+        )
+    if bass_register_end_midi is not None and bass_phrase_spike_limit is not None:
+        adjusted += clamp_bass_register_phrase_spikes(
+            notes,
+            bass_register_end_midi=bass_register_end_midi,
+            phrase_spike_limit=bass_phrase_spike_limit,
             min_vel=int(min_vel),
         )
 
