@@ -54,8 +54,10 @@ from pedal_and_velocity import (
     compute_dynamic_pedal_events,
     enforce_top_voice_voicing_floor,
     fuse_transkun_velocities,
+    apply_trill_recoveries_to_notes,
     load_confirmed_ghosts_from_audit,
     load_suspect_weak_notes_from_audit,
+    load_trill_recoveries_from_audit,
     preserve_phrase_dynamic_swell,
     read_midi_pedal_events,
     resolve_expressiveness_controls,
@@ -686,6 +688,7 @@ def main() -> None:
     bass_phrase_spike_limit = expr["bass_phrase_spike_limit"]
 
     used_raw_perf_source = False
+    trill_notes_recovered = 0
     if args.transkun_midi and Path(args.transkun_midi).is_file():
         src_perf = read_midi_performance_events(Path(args.transkun_midi))
         raw_vels_arr = np.asarray([v for _, _, _, v in src_perf], dtype=np.float64) if src_perf else np.array([])
@@ -707,13 +710,19 @@ def main() -> None:
                 bass_register_ramp_semitones=bass_register_ramp_semitones,
             )
             if perf_notes:
+                trill_spans = load_trill_recoveries_from_audit(Path(args.pitch_audit) if args.pitch_audit else None)
+                if trill_spans:
+                    trill_notes_recovered = apply_trill_recoveries_to_notes(
+                        perf_notes, trill_spans, tempo_map=tmap, max_bar=max_bar
+                    )
                 notes = perf_notes
                 rh_all = [n for n in notes if n["staff"] == 1]
                 lh_all = [n for n in notes if n["staff"] == 2]
                 used_raw_perf_source = True
                 print(
                     f"Stage 4 Direct Performance MIDI mode: {len(notes)} notes from {Path(args.transkun_midi).name} "
-                    f"(0ms quantization drift, {ghost_rm} confirmed ghost(s) removed)"
+                    f"(0ms quantization drift, {ghost_rm} confirmed ghost(s) removed, "
+                    f"{trill_notes_recovered} trill note(s) recovered)"
                 )
         if not used_raw_perf_source and src_perf:
             src_vels = [(st, p, v) for st, _, p, v in src_perf]
@@ -1132,6 +1141,7 @@ def main() -> None:
         "c5_vel_median": float(np.median(c5_vels)) if c5_vels else None,
         "c5_vel_max": max(c5_vels) if c5_vels else None,
         "expressiveness_controls": expr["knobs"],
+        "trill_notes_recovered": int(trill_notes_recovered),
         "repedal_double_triggers_merged": int(repedal_dbl),
         "anti_starve_bridged": int(anti_starve_bridged),
         "audio_guided_legato_bridged": int(audio_guided_legato_cnt),
