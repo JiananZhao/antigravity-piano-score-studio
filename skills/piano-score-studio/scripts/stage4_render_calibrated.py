@@ -54,6 +54,7 @@ from pedal_and_velocity import (
     enforce_top_voice_voicing_floor,
     fuse_transkun_velocities,
     load_confirmed_ghosts_from_audit,
+    load_suspect_weak_notes_from_audit,
     read_midi_pedal_events,
     resolve_expressiveness_controls,
     shape_arpeggio_clusters,
@@ -820,10 +821,12 @@ def main() -> None:
         )
     anti_starve_bridged = 0
     if pedal_style != "dry_articulated":
+        suspect_weak_notes = load_suspect_weak_notes_from_audit(Path(args.pitch_audit) if args.pitch_audit else None)
         anti_starve_bridged = bridge_short_strong_notes_across_pedal_gaps(
             notes,
             real_pedals,
             rate=rate,
+            suspect_weak_notes=suspect_weak_notes,
         )
         if anti_starve_bridged:
             print(f"Stage 4 Anti-Starve Pedal-Gap Bridge: extended {anti_starve_bridged} short strong note(s)")
