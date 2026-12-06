@@ -22,7 +22,8 @@
     "bridge_rms_db": -38.0,
     "anchor_min_dur_beats": 1.5,
     "max_voices_per_hand": 2,
-    "max_pedal_sustain_beats": 4.0
+    "max_pedal_sustain_beats": 4.0,
+    "enable_trill_condensation": false
   },
   "dynamics": {
     "pedal_style": "legato_harmonic",
