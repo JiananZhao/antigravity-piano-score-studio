@@ -1,5 +1,9 @@
 # Antigravity Piano Score Studio (v3.0)
 
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/JiananZhao/antigravity-piano-score-studio/blob/main/notebooks/PianoScoreStudio_Colab.ipynb)
+
+> **Zero-Setup Cloud Runner (Google Colab):** Click **Open in Colab** above to run the full pipeline (`notebooks/PianoScoreStudio_Colab.ipynb`, locked to `main`) on a free **T4 GPU** — upload any solo piano audio directly or from Google Drive, tune the 4 expressiveness sliders (touch softness, dynamic contrast, bass fullness, pedal clarity), and automatically download a `.zip` bundle with your **PDF**, **MusicXML**, **calibrated MIDI**, and **320 kbps MP3** (with optional Stage 4 re-render on CPU).
+
 **Drop solo piano audio in, get publication-grade study sheet music (PDF / MusicXML) and calibrated Salamander Grand Piano audio/MIDI out — in one command.**
 
 Designed for the open-source community and Antigravity agents, v3.0 generalizes across **multi-style solo piano repertoire** (Pop/Ballad, Classical/Romantic rubato, Baroque/Bach polyphony, and Jazz swing/groove) with zero manual threshold tuning.
