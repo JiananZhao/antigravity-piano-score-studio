@@ -1,0 +1,466 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Antigravity Piano Score Studio — Live A/B Audio &amp; Score Showcase</title>
+  <style>
+    :root {
+      --bg: #0f1115;
+      --surface: #171a21;
+      --surface-alt: #1e222c;
+      --border: #2a303d;
+      --text: #eef1f6;
+      --muted: #9aa3b2;
+      --accent: #d4a853;
+      --accent-soft: rgba(212, 168, 83, 0.14);
+      --blue: #6ea8fe;
+      --blue-soft: rgba(110, 168, 254, 0.14);
+      --radius: 14px;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans TC", sans-serif;
+      background: radial-gradient(circle at top, #181c26 0%, var(--bg) 55%);
+      color: var(--text);
+      line-height: 1.6;
+      min-height: 100vh;
+    }
+    .wrap {
+      max-width: 980px;
+      margin: 0 auto;
+      padding: 44px 20px 72px;
+    }
+    header {
+      text-align: center;
+      margin-bottom: 40px;
+    }
+    .eyebrow {
+      display: inline-block;
+      font-size: 12px;
+      font-weight: 600;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--accent);
+      background: var(--accent-soft);
+      border: 1px solid rgba(212, 168, 83, 0.3);
+      padding: 4px 12px;
+      border-radius: 999px;
+      margin-bottom: 14px;
+    }
+    h1 {
+      margin: 0 0 12px;
+      font-size: clamp(28px, 4.5vw, 40px);
+      font-weight: 700;
+      letter-spacing: -0.02em;
+    }
+    .subtitle {
+      max-width: 680px;
+      margin: 0 auto 22px;
+      color: var(--muted);
+      font-size: 16px;
+    }
+    .cta-row {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: center;
+      gap: 12px;
+      margin-bottom: 16px;
+    }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 10px 18px;
+      border-radius: 10px;
+      font-size: 14px;
+      font-weight: 600;
+      text-decoration: none;
+      transition: transform 0.15s ease, background 0.15s ease, border-color 0.15s ease;
+    }
+    .btn:hover { transform: translateY(-1px); }
+    .btn-primary {
+      background: var(--accent);
+      color: #111318;
+    }
+    .btn-primary:hover { background: #e2b966; }
+    .btn-secondary {
+      background: var(--surface);
+      color: var(--text);
+      border: 1px solid var(--border);
+    }
+    .btn-secondary:hover { border-color: #465066; background: var(--surface-alt); }
+    .scope-note {
+      font-size: 13px;
+      color: var(--muted);
+      max-width: 640px;
+      margin: 0 auto;
+    }
+    .scope-note strong { color: var(--text); }
+
+    .grid {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 24px;
+    }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 26px;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28);
+    }
+    .card-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 10px;
+    }
+    .card-title {
+      margin: 0;
+      font-size: 21px;
+      font-weight: 700;
+    }
+    .tag {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12px;
+      color: var(--blue);
+      background: var(--blue-soft);
+      border: 1px solid rgba(110, 168, 254, 0.28);
+      padding: 3px 10px;
+      border-radius: 999px;
+    }
+    .card-desc {
+      margin: 0 0 20px;
+      color: var(--muted);
+      font-size: 14px;
+    }
+
+    .ab-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px 14px;
+      margin-bottom: 18px;
+    }
+    .ab-controls {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+    .ab-btn {
+      cursor: pointer;
+      border: 1px solid var(--border);
+      background: #13161d;
+      color: var(--text);
+      padding: 7px 14px;
+      border-radius: 8px;
+      font-size: 13px;
+      font-weight: 600;
+      transition: all 0.15s ease;
+    }
+    .ab-btn:hover { border-color: #4f5a72; }
+    .ab-btn.active-a {
+      background: var(--blue-soft);
+      border-color: var(--blue);
+      color: #cfe2ff;
+    }
+    .ab-btn.active-b {
+      background: var(--accent-soft);
+      border-color: var(--accent);
+      color: #f8dfa6;
+    }
+    .ab-status {
+      font-size: 12px;
+      color: var(--muted);
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+
+    .players {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+      gap: 16px;
+      margin-bottom: 18px;
+    }
+    .player-box {
+      background: #12151b;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px;
+    }
+    .player-box.is-playing-a { border-color: var(--blue); }
+    .player-box.is-playing-b { border-color: var(--accent); }
+    .player-label {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 13px;
+      font-weight: 600;
+      margin-bottom: 10px;
+    }
+    .badge-a { color: var(--blue); }
+    .badge-b { color: var(--accent); }
+    audio {
+      width: 100%;
+      height: 38px;
+      outline: none;
+    }
+
+    .links-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      padding-top: 14px;
+      border-top: 1px solid var(--border);
+    }
+    .file-link {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 13px;
+      color: var(--text);
+      text-decoration: none;
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      padding: 6px 12px;
+      border-radius: 8px;
+      transition: border-color 0.15s ease, background 0.15s ease;
+    }
+    .file-link:hover {
+      border-color: var(--accent);
+      background: #252a36;
+    }
+
+    footer {
+      margin-top: 44px;
+      text-align: center;
+      font-size: 13px;
+      color: var(--muted);
+    }
+    footer a { color: var(--accent); text-decoration: none; }
+    footer a:hover { text-decoration: underline; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div class="eyebrow">Antigravity Piano Score Studio · v3.0</div>
+      <h1>Live A/B Audio &amp; Score Showcase</h1>
+      <p class="subtitle">
+        Compare original solo piano recordings side-by-side against calibrated Salamander Grand Piano renders, study-grade PDF sheet music, MusicXML, and MIDI.
+      </p>
+      <div class="cta-row">
+        <a class="btn btn-primary" href="https://colab.research.google.com/github/JiananZhao/antigravity-piano-score-studio/blob/main/notebooks/PianoScoreStudio_Colab.ipynb" target="_blank" rel="noopener">
+          Open in Google Colab (Free T4 GPU)
+        </a>
+        <a class="btn btn-secondary" href="https://github.com/JiananZhao/antigravity-piano-score-studio" target="_blank" rel="noopener">
+          View GitHub Repository
+        </a>
+      </div>
+      <p class="scope-note">
+        <strong>Scope:</strong> Built for <strong>solo piano</strong> audio inputs. Use the <strong>Sync A/B Switch</strong> inside each card to toggle between Original and Generated audio at the exact same timestamp.
+      </p>
+    </header>
+
+    <main class="grid">
+      <!-- Example 01: Classical / Romantic -->
+      <section class="card" data-card="classical">
+        <div class="card-head">
+          <h2 class="card-title">01. Classical / Romantic Solo Piano</h2>
+          <span class="tag">profile: classical_romantic</span>
+        </div>
+        <p class="card-desc">
+          Rubato <code>TempoMap</code> alignment, ornament condensation (<code>tr</code>), wide dynamic range, and romantic sustain pedaling.
+        </p>
+
+        <div class="ab-bar">
+          <div class="ab-controls">
+            <button type="button" class="ab-btn" data-action="play-a">Play A · Original</button>
+            <button type="button" class="ab-btn" data-action="play-b">Play B · Salamander</button>
+            <button type="button" class="ab-btn" data-action="toggle">Sync A/B Switch</button>
+            <button type="button" class="ab-btn" data-action="pause">Pause</button>
+          </div>
+          <span class="ab-status" data-status>Ready · 0:00</span>
+        </div>
+
+        <div class="players">
+          <div class="player-box" data-box="a">
+            <div class="player-label">
+              <span class="badge-a">A · Original Input</span>
+              <span>MP3</span>
+            </div>
+            <audio controls preload="metadata" data-audio="a"
+              src="https://raw.githubusercontent.com/JiananZhao/antigravity-piano-score-studio/main/examples/01_classical_romantic/Classical_Example01_Original.mp3">
+            </audio>
+          </div>
+          <div class="player-box" data-box="b">
+            <div class="player-label">
+              <span class="badge-b">B · Salamander Generated</span>
+              <span>320 kbps MP3</span>
+            </div>
+            <audio controls preload="metadata" data-audio="b"
+              src="https://raw.githubusercontent.com/JiananZhao/antigravity-piano-score-studio/main/examples/01_classical_romantic/Classical_Example01_Salamander_Generated.mp3">
+            </audio>
+          </div>
+        </div>
+
+        <div class="links-row">
+          <a class="file-link" href="https://github.com/JiananZhao/antigravity-piano-score-studio/blob/main/examples/01_classical_romantic/Classical_Example01_Scoresheet_Generated.pdf" target="_blank" rel="noopener">View PDF Sheet Music</a>
+          <a class="file-link" href="https://raw.githubusercontent.com/JiananZhao/antigravity-piano-score-studio/main/examples/01_classical_romantic/Classical_Example01_Scoresheet_Generated.musicxml" download>Download MusicXML</a>
+          <a class="file-link" href="https://raw.githubusercontent.com/JiananZhao/antigravity-piano-score-studio/main/examples/01_classical_romantic/Classical_Example01_Salamander_Generated.mid" download>Download Calibrated MIDI</a>
+        </div>
+      </section>
+
+      <!-- Example 02: Pop / Ballad -->
+      <section class="card" data-card="pop">
+        <div class="card-head">
+          <h2 class="card-title">02. Pop / Modern Ballad Solo Piano</h2>
+          <span class="tag">profile: pop_ballad</span>
+        </div>
+        <p class="card-desc">
+          Homophonic melody prominence, harmonic sustain pedaling with acoustic-gated initial pedal backfill, and explicit 16th-note motif engraving.
+        </p>
+
+        <div class="ab-bar">
+          <div class="ab-controls">
+            <button type="button" class="ab-btn" data-action="play-a">Play A · Original</button>
+            <button type="button" class="ab-btn" data-action="play-b">Play B · Salamander</button>
+            <button type="button" class="ab-btn" data-action="toggle">Sync A/B Switch</button>
+            <button type="button" class="ab-btn" data-action="pause">Pause</button>
+          </div>
+          <span class="ab-status" data-status>Ready · 0:00</span>
+        </div>
+
+        <div class="players">
+          <div class="player-box" data-box="a">
+            <div class="player-label">
+              <span class="badge-a">A · Original Input</span>
+              <span>MP3</span>
+            </div>
+            <audio controls preload="metadata" data-audio="a"
+              src="https://raw.githubusercontent.com/JiananZhao/antigravity-piano-score-studio/main/examples/02_pop_ballad/Pop_Ballad_Example01_Original.mp3">
+            </audio>
+          </div>
+          <div class="player-box" data-box="b">
+            <div class="player-label">
+              <span class="badge-b">B · Salamander Generated</span>
+              <span>320 kbps MP3</span>
+            </div>
+            <audio controls preload="metadata" data-audio="b"
+              src="https://raw.githubusercontent.com/JiananZhao/antigravity-piano-score-studio/main/examples/02_pop_ballad/Pop_Ballad_Example01_Salamander_Generated.mp3">
+            </audio>
+          </div>
+        </div>
+
+        <div class="links-row">
+          <a class="file-link" href="https://github.com/JiananZhao/antigravity-piano-score-studio/blob/main/examples/02_pop_ballad/Pop_Ballad_Example01_Scoresheet_Generated.pdf" target="_blank" rel="noopener">View PDF Sheet Music</a>
+          <a class="file-link" href="https://raw.githubusercontent.com/JiananZhao/antigravity-piano-score-studio/main/examples/02_pop_ballad/Pop_Ballad_Example01_Scoresheet_Generated.musicxml" download>Download MusicXML</a>
+          <a class="file-link" href="https://raw.githubusercontent.com/JiananZhao/antigravity-piano-score-studio/main/examples/02_pop_ballad/Pop_Ballad_Example01_Salamander_Generated.mid" download>Download Calibrated MIDI</a>
+        </div>
+      </section>
+    </main>
+
+    <footer>
+      <a href="https://github.com/JiananZhao/antigravity-piano-score-studio" target="_blank" rel="noopener">Antigravity Piano Score Studio</a> · MIT License · Powered by TransKun v2 &amp; Salamander Grand Piano V3
+    </footer>
+  </div>
+
+  <script>
+    (function () {
+      const cards = Array.from(document.querySelectorAll('.card'));
+      const allAudios = Array.from(document.querySelectorAll('audio'));
+
+      function fmt(sec) {
+        if (!isFinite(sec) || sec < 0) return '0:00';
+        const m = Math.floor(sec / 60);
+        const s = Math.floor(sec % 60);
+        return m + ':' + String(s).padStart(2, '0');
+      }
+
+      function pauseAllExcept(keep) {
+        allAudios.forEach(a => {
+          if (a !== keep && !a.paused) a.pause();
+        });
+      }
+
+      cards.forEach(card => {
+        const audioA = card.querySelector('audio[data-audio="a"]');
+        const audioB = card.querySelector('audio[data-audio="b"]');
+        const boxA = card.querySelector('[data-box="a"]');
+        const boxB = card.querySelector('[data-box="b"]');
+        const btnA = card.querySelector('[data-action="play-a"]');
+        const btnB = card.querySelector('[data-action="play-b"]');
+        const btnToggle = card.querySelector('[data-action="toggle"]');
+        const btnPause = card.querySelector('[data-action="pause"]');
+        const statusEl = card.querySelector('[data-status]');
+
+        let lastActive = 'a';
+
+        function updateUI() {
+          const playA = !audioA.paused;
+          const playB = !audioB.paused;
+          boxA.classList.toggle('is-playing-a', playA);
+          boxB.classList.toggle('is-playing-b', playB);
+          btnA.classList.toggle('active-a', playA);
+          btnB.classList.toggle('active-b', playB);
+          if (playA) {
+            lastActive = 'a';
+            statusEl.textContent = 'Playing A (Original) · ' + fmt(audioA.currentTime);
+          } else if (playB) {
+            lastActive = 'b';
+            statusEl.textContent = 'Playing B (Salamander) · ' + fmt(audioB.currentTime);
+          } else {
+            const cur = lastActive === 'a' ? audioA.currentTime : audioB.currentTime;
+            statusEl.textContent = 'Paused · ' + fmt(cur);
+          }
+        }
+
+        function switchTo(target) {
+          const fromAudio = target === 'a' ? audioB : audioA;
+          const toAudio = target === 'a' ? audioA : audioB;
+          const t = !fromAudio.paused ? fromAudio.currentTime : (toAudio.currentTime || fromAudio.currentTime || 0);
+          pauseAllExcept(toAudio);
+          try {
+            if (isFinite(t) && t > 0) toAudio.currentTime = t;
+          } catch (_) {}
+          toAudio.play().catch(() => {});
+          lastActive = target;
+          updateUI();
+        }
+
+        btnA.addEventListener('click', () => switchTo('a'));
+        btnB.addEventListener('click', () => switchTo('b'));
+        btnToggle.addEventListener('click', () => {
+          if (!audioA.paused) switchTo('b');
+          else if (!audioB.paused) switchTo('a');
+          else switchTo(lastActive === 'a' ? 'b' : 'a');
+        });
+        btnPause.addEventListener('click', () => {
+          audioA.pause();
+          audioB.pause();
+          updateUI();
+        });
+
+        [audioA, audioB].forEach(aud => {
+          aud.addEventListener('play', () => {
+            pauseAllExcept(aud);
+            updateUI();
+          });
+          aud.addEventListener('pause', updateUI);
+          aud.addEventListener('timeupdate', updateUI);
+          aud.addEventListener('ended', updateUI);
+        });
+      });
+    })();
+  </script>
+</body>
+</html>

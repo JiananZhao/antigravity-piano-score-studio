@@ -1,6 +1,6 @@
 # Antigravity Piano Score Studio (v3.0)
 
-[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/JiananZhao/antigravity-piano-score-studio/blob/main/notebooks/PianoScoreStudio_Colab.ipynb)
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/JiananZhao/antigravity-piano-score-studio/blob/main/notebooks/PianoScoreStudio_Colab.ipynb) [![Live A/B Audio Demo](https://img.shields.io/badge/Live%20Demo-A%2FB%20Audio%20Showcase-1f2937?style=flat&logo=githubpages&logoColor=white)](https://jiananzhao.github.io/antigravity-piano-score-studio/)
 
 > **Zero-Setup Cloud Runner (Google Colab):** Click **Open in Colab** above to run the full pipeline (`notebooks/PianoScoreStudio_Colab.ipynb`, locked to `main`) on a free **T4 GPU** — upload any solo piano audio directly or from Google Drive, tune the 4 expressiveness sliders (touch softness, dynamic contrast, bass fullness, pedal clarity), and automatically download a `.zip` bundle with your **PDF**, **MusicXML**, **calibrated MIDI**, and **320 kbps MP3** (with optional Stage 4 re-render on CPU).
 
@@ -14,7 +14,7 @@ Designed for the open-source community and Antigravity agents, v3.0 generalizes 
 
 ## Examples & Audio/Score Showcase
 
-Browse [`examples/`](examples/README.md) to compare original solo piano audio against generated study sheet music (PDF / MusicXML), calibrated MIDI, and Salamander Grand Piano MP3 renders:
+Listen directly in your browser on the **[Live A/B Audio Showcase](https://jiananzhao.github.io/antigravity-piano-score-studio/)**, or browse [`examples/`](examples/README.md) to download original solo piano audio, study sheet music (PDF / MusicXML), calibrated MIDI, and Salamander Grand Piano MP3 renders:
 
 | Style | Folder | Original Audio | Generated Render | Sheet Music & MIDI |
 | :--- | :--- | :--- | :--- | :--- |
