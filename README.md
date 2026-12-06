@@ -8,6 +8,19 @@
 
 Designed for the open-source community and Antigravity agents, v3.0 generalizes across **multi-style solo piano repertoire** (Pop/Ballad, Classical/Romantic rubato, Baroque/Bach polyphony, and Jazz swing/groove) with zero manual threshold tuning.
 
+> **Scope:** Built specifically for **solo piano** audio inputs. Multi-instrument mixes or vocal tracks are outside the scope of this studio and should be arranged to solo piano first.
+
+---
+
+## Examples & Audio/Score Showcase
+
+Browse [`examples/`](examples/README.md) to compare original solo piano audio against generated study sheet music (PDF / MusicXML), calibrated MIDI, and Salamander Grand Piano MP3 renders:
+
+| Style | Folder | Original Audio | Generated Render | Sheet Music & MIDI |
+| :--- | :--- | :--- | :--- | :--- |
+| **Classical / Romantic** (`classical_romantic`) | [`examples/01_classical_romantic/`](examples/01_classical_romantic/) | [Original MP3](examples/01_classical_romantic/Classical_Example01_Original.mp3) | [Salamander MP3](examples/01_classical_romantic/Classical_Example01_Salamander_Generated.mp3) | [PDF](examples/01_classical_romantic/Classical_Example01_Scoresheet_Generated.pdf) · [MusicXML](examples/01_classical_romantic/Classical_Example01_Scoresheet_Generated.musicxml) · [MIDI](examples/01_classical_romantic/Classical_Example01_Salamander_Generated.mid) |
+| **Pop / Ballad** (`pop_ballad`) | [`examples/02_pop_ballad/`](examples/02_pop_ballad/) | [Original MP3](examples/02_pop_ballad/Pop_Ballad_Example01_Original.mp3) | [Salamander MP3](examples/02_pop_ballad/Pop_Ballad_Example01_Salamander_Generated.mp3) | [PDF](examples/02_pop_ballad/Pop_Ballad_Example01_Scoresheet_Generated.pdf) · [MusicXML](examples/02_pop_ballad/Pop_Ballad_Example01_Scoresheet_Generated.musicxml) · [MIDI](examples/02_pop_ballad/Pop_Ballad_Example01_Salamander_Generated.mid) |
+
 ---
 
 ## What's New in v3.0

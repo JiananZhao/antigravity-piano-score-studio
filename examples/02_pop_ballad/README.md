@@ -2,9 +2,9 @@
 
 Showcase output generated with the `pop_ballad` style profile (homophonic melody prominence, harmonic sustain pedaling with acoustic-gated initial pedal backfill, and explicit 16th-note motif engraving).
 
-## Expected Files
-- `original.mp3` — Original solo piano input audio
-- `rendered.mp3` — Stage 4 calibrated Salamander Grand Piano render (320 kbps MP3)
-- `score.pdf` — Stage 3 study-edition piano sheet music (PDF)
-- `calibrated.mid` — Calibrated performance MIDI (with dynamic velocity & CC64 pedaling)
-- `eval_report.json` *(optional)* — Stage 5 style-adaptive Eval Gate report
+## Files
+- **Original Input Audio:** [`Pop_Ballad_Example01_Original.mp3`](./Pop_Ballad_Example01_Original.mp3)
+- **Generated Salamander Render:** [`Pop_Ballad_Example01_Salamander_Generated.mp3`](./Pop_Ballad_Example01_Salamander_Generated.mp3)
+- **Generated Study Sheet Music (PDF):** [`Pop_Ballad_Example01_Scoresheet_Generated.pdf`](./Pop_Ballad_Example01_Scoresheet_Generated.pdf)
+- **Generated Study Sheet Music (MusicXML):** [`Pop_Ballad_Example01_Scoresheet_Generated.musicxml`](./Pop_Ballad_Example01_Scoresheet_Generated.musicxml)
+- **Calibrated Performance MIDI:** [`Pop_Ballad_Example01_Salamander_Generated.mid`](./Pop_Ballad_Example01_Salamander_Generated.mid)
