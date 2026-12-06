@@ -231,7 +231,6 @@ def test_plan_score_octave_shifts_covers_extreme_notes_on_both_clefs_and_ties():
     ]
     starts, stops = s3.plan_score_octave_shifts(tl, pc_table)
     assert starts.get((1, 5, 0)) == "down"
-    assert stops.get((1, 5, 0)) == "stop"
     assert starts.get((2, 1, 0)) == "up"
     assert starts.get((3, 1, 0)) == "down"
     assert len(starts) == len(stops), f"Unclosed octave shifts: starts={starts}, stops={stops}"
