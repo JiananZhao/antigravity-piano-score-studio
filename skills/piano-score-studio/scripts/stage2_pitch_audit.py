@@ -455,6 +455,13 @@ def audit_isolated_high_pulse_ghosts(
     climax_top_min_raw_vel: int = 78,
     climax_top_min_f0_db: float = -50.0,
     climax_top_max_sim_f0_gap_db: float = 20.0,
+    short_echo_octave_min_midi: int = 72,
+    echo_max_dur_sec: float = 0.042,
+    echo_max_og_db: float = 0.5,
+    echo_lookback_sec: float = 0.350,
+    octave_ghost_max_dur_sec: float = 0.030,
+    octave_ghost_sim_window_sec: float = 0.030,
+    octave_ghost_min_f0_gap_db: float = 6.0,
 ) -> list[dict]:
     """PR #41: Detect acoustically unsupported high-register hallucinated notes.
 
@@ -469,9 +476,10 @@ def audit_isolated_high_pulse_ghosts(
     """
     ghosts: list[dict] = []
     n_tot = len(notes)
+    min_check_midi = min(int(min_midi), int(short_echo_octave_min_midi))
     for idx, n in enumerate(notes):
         midi = int(n["midi"])
-        if midi < int(min_midi):
+        if midi < min_check_midi:
             continue
         t_on = float(n.get("t_eval", n["t_on"]))
         og_db = float(n.get("og_db", 0.0))
@@ -481,6 +489,92 @@ def audit_isolated_high_pulse_ghosts(
         note_dur = n.get("raw_dur_sec")
         if note_dur is None:
             note_dur = n.get("dur_sec")
+
+        # PR #42 Rule 2A: Short reverb-tail echo ghost (MIDI >= 72, dur <= 42ms, og <= 0.5 dB,
+        # preceded within 350ms by a stronger same-pitch note, outside rapid trills)
+        if (
+            midi >= int(short_echo_octave_min_midi)
+            and note_dur is not None
+            and float(note_dur) <= float(echo_max_dur_sec)
+            and og_db <= float(echo_max_og_db)
+            and not is_trill_ornament_note(notes, n)
+        ):
+            has_stronger_prev_same = False
+            best_prev_f0_gap = 0.0
+            for k in range(max(0, idx - 32), min(n_tot, idx + 8)):
+                if k == idx:
+                    continue
+                prev = notes[k]
+                if int(prev["midi"]) != midi:
+                    continue
+                dt_prev = t_on - float(prev.get("t_eval", prev["t_on"]))
+                if 0.025 < dt_prev <= float(echo_lookback_sec):
+                    prev_f0 = float(prev.get("f0_db", -80.0))
+                    prev_og = float(prev.get("og_db", 0.0))
+                    prev_vel = int(prev.get("raw_vel", prev.get("vel", 0)))
+                    if (prev_f0 >= f0_db + 3.0) or (prev_og >= og_db + 3.0) or (prev_vel >= raw_vel):
+                        has_stronger_prev_same = True
+                        best_prev_f0_gap = max(best_prev_f0_gap, prev_f0 - f0_db)
+            if has_stronger_prev_same:
+                ghosts.append(
+                    {
+                        "measure": n.get("measure", 0),
+                        "beat": n.get("beat", 1.0),
+                        "t_on": round(float(n["t_on"]), 4),
+                        "note": n.get("name", str(midi)),
+                        "weaker_midi": midi,
+                        "dur_sec": round(float(note_dur), 4),
+                        "f0_db": f0_db,
+                        "og_db": og_db,
+                        "sim_f0_gap_db": round(best_prev_f0_gap, 2),
+                        "reason": "short_high_reverb_echo_ghost",
+                        "verdict": "CONFIRMED_HIGH_PULSE_GHOST",
+                    }
+                )
+                continue
+
+        # PR #42 Rule 2B: Ultra-short 2nd-harmonic octave ghost (MIDI >= 72, dur <= 30ms,
+        # simultaneous +/-30ms lower octave p-12 with clearly stronger fundamental)
+        if (
+            midi >= int(short_echo_octave_min_midi)
+            and note_dur is not None
+            and float(note_dur) <= float(octave_ghost_max_dur_sec)
+        ):
+            lower_oct_f0 = -120.0
+            for k in range(max(0, idx - 24), min(n_tot, idx + 25)):
+                if k == idx:
+                    continue
+                other = notes[k]
+                if int(other["midi"]) != midi - 12:
+                    continue
+                if abs(float(other.get("t_eval", other["t_on"])) - t_on) <= float(octave_ghost_sim_window_sec):
+                    lower_oct_f0 = max(lower_oct_f0, float(other.get("f0_db", -80.0)))
+            oct_f0_gap = lower_oct_f0 - f0_db if lower_oct_f0 > -110.0 else 0.0
+            is_climax_real_oct = (
+                raw_vel >= int(climax_top_min_raw_vel)
+                and f0_db > -45.0
+                and oct_f0_gap < 12.0
+            )
+            if lower_oct_f0 > -110.0 and oct_f0_gap >= float(octave_ghost_min_f0_gap_db) and not is_climax_real_oct:
+                ghosts.append(
+                    {
+                        "measure": n.get("measure", 0),
+                        "beat": n.get("beat", 1.0),
+                        "t_on": round(float(n["t_on"]), 4),
+                        "note": n.get("name", str(midi)),
+                        "weaker_midi": midi,
+                        "dur_sec": round(float(note_dur), 4),
+                        "f0_db": f0_db,
+                        "og_db": og_db,
+                        "sim_f0_gap_db": round(oct_f0_gap, 2),
+                        "reason": "short_octave_harmonic_ghost",
+                        "verdict": "CONFIRMED_HIGH_PULSE_GHOST",
+                    }
+                )
+                continue
+
+        if midi < int(min_midi):
+            continue
 
         # Strong independent acoustic onset -> always genuine
         if og_db >= sim_weak_og_db:
@@ -797,6 +891,9 @@ def recover_audio_guided_trills(
     gap_min_sec: float = 0.110,
     gap_max_sec: float = 0.450,
     seed_max_gap_sec: float = 0.145,
+    leading_fast_max_ioi_sec: float = 0.130,
+    min_aux_f0_db: float = -56.0,
+    max_pair_imbalance_db: float = 9.0,
     min_osc_cycles: int = 2,
     min_antiphase_contrast_db: float = 2.5,
     min_snr_db: float = 5.5,
@@ -881,6 +978,15 @@ def recover_audio_guided_trills(
             return [], 0.0
         # Verify both pitches have genuine acoustic presence above noise floor
         if float(np.max(snr_main)) < float(min_snr_db) or float(np.max(snr_aux)) < float(min_snr_db):
+            return [], 0.0
+        # Aux/main absolute fundamental energy & symmetry gate: reject noise-floor or imbalanced pairs
+        mean_main_db = float(np.mean(env_main))
+        mean_aux_db = float(np.mean(env_aux))
+        if (
+            mean_aux_db <= float(min_aux_f0_db)
+            or mean_main_db <= float(min_aux_f0_db)
+            or abs(mean_main_db - mean_aux_db) > float(max_pair_imbalance_db)
+        ):
             return [], 0.0
         diff = env_aux - env_main
         # Smooth diff slightly (3-frame moving average) to suppress single-frame jitter
@@ -1025,41 +1131,48 @@ def recover_audio_guided_trills(
             continue
         gap_prev1 = n_cur["t_on"] - n_prev1["t_on"]
 
-        # Optional preceding trill note before n_prev1 (also immune to lower inner-voice notes)
+        # Require >=2 rapid leading alternating notes (adjacent IOI <= 130ms) before n_cur
+        # (immune to lower inner-voice accompaniment notes) to block slow melodies / single grace notes.
         n_prev2: dict | None = None
+        prev2_idx = -1
         for k_back in range(prev1_idx - 1, -1, -1):
             cand2 = melody[k_back]
             dt2 = n_prev1["t_on"] - cand2["t_on"]
             if dt2 <= 0.025:
                 continue
-            if dt2 > float(seed_max_gap_sec) + 0.035:
+            if dt2 > float(leading_fast_max_ioi_sec):
                 break
-            if abs(n_prev1["midi"] - cand2["midi"]) <= 2 and cand2["dur_sec"] <= 0.180:
+            dp2_c = abs(n_prev1["midi"] - cand2["midi"])
+            if 1 <= dp2_c <= 2 and cand2["dur_sec"] <= 0.180:
                 n_prev2 = cand2
+                prev2_idx = k_back
                 break
-
-        dp1 = abs(n_cur["midi"] - n_prev1["midi"])
-        pair_pitches: tuple[int, int] | None = None
-        base_vel = int(round(0.5 * (n_prev1["vel"] + n_cur["vel"])))
-        start_pitch = n_cur["midi"]
-
-        if 1 <= dp1 <= 2:
-            # Matches both 3-note seed (p -> q -> p_stuck) and 2-note leading pair (q -> p_stuck)
-            pair_pitches = (min(n_cur["midi"], n_prev1["midi"]), max(n_cur["midi"], n_prev1["midi"]))
-            if n_prev2 is not None and n_prev2["midi"] == n_cur["midi"]:
-                base_vel = int(round(0.5 * (n_prev1["vel"] + n_prev2["vel"])))
-        elif dp1 == 0 and n_prev2 is not None:
-            # Also handle p -> q -> [missing p in <=250ms gap] -> q_stuck
-            dp2 = abs(n_prev1["midi"] - n_prev2["midi"])
-            if 1 <= dp2 <= 2:
-                pair_pitches = (min(n_prev1["midi"], n_prev2["midi"]), max(n_prev1["midi"], n_prev2["midi"]))
-                base_vel = int(round(0.5 * (n_prev1["vel"] + n_prev2["vel"])))
-                start_pitch = n_prev2["midi"] if gap_prev1 > 0.110 else n_cur["midi"]
-
-        if pair_pitches is None:
+        if n_prev2 is None:
             continue
 
-        p_main, p_aux = pair_pitches
+        pair_set_a = {n_prev1["midi"], n_prev2["midi"]}
+        if n_cur["midi"] not in pair_set_a:
+            continue
+
+        p_main, p_aux = min(pair_set_a), max(pair_set_a)
+        base_vel = int(round(0.5 * (n_prev1["vel"] + n_prev2["vel"])))
+        dp1 = abs(n_cur["midi"] - n_prev1["midi"])
+        start_pitch = n_cur["midi"] if (1 <= dp1 <= 2) else (n_prev2["midi"] if gap_prev1 > 0.110 else n_cur["midi"])
+
+        # Count total consecutive fast leading alternating notes (IOI <= 130ms) on {p_main, p_aux}
+        leading_fast_count = 2
+        last_lead = n_prev2
+        for k_back in range(prev2_idx - 1, -1, -1):
+            cand_l = melody[k_back]
+            dt_l = last_lead["t_on"] - cand_l["t_on"]
+            if dt_l <= 0.025:
+                continue
+            if dt_l > float(leading_fast_max_ioi_sec):
+                break
+            if cand_l["midi"] in pair_set_a and cand_l["midi"] != last_lead["midi"] and cand_l["dur_sec"] <= 0.180:
+                leading_fast_count += 1
+                last_lead = cand_l
+
         # If there is a >110ms pre-stuck gap after n_prev1, include it in STFT recovery so the
         # reconstructed trill forms a single continuous alternating run for Stage 3 <trill-mark/>.
         if gap_prev1 > 0.110:
@@ -1076,6 +1189,18 @@ def recover_audio_guided_trills(
                 t_e = min(t_e, nxt_m["t_on"] - 0.015)
                 break
         if t_e - t_s < float(stuck_long_min_dur_sec) * 0.85 or _is_covered(t_s, t_e):
+            continue
+
+        # Accompaniment overtone crosstalk guard: if any lower note in [t_s - 0.05, t_e] has its
+        # 2nd/3rd/4th harmonic landing on the alternating trill pitch (e.g. Eb4 +24st -> Eb6),
+        # require >=3 fast leading alternating notes before allowing a split.
+        alt_pitch = p_aux if n_cur["midi"] == p_main else p_main
+        has_overtone_crosstalk = any(
+            (alt_pitch - int(o["midi"])) in (12, 19, 24)
+            and (t_s - 0.05) <= float(o.get("t_eval", o["t_on"])) <= t_e
+            for o in notes
+        )
+        if has_overtone_crosstalk and leading_fast_count < 3:
             continue
 
         times_full, env_m_full, snr_m_full = _narrowband_pitch_envelope_db(audio, sr, t_s, t_e, p_main)
@@ -1188,9 +1313,16 @@ def recover_audio_guided_trills(
         if gap < 0.195 and n_prev["midi"] == n_next["midi"]:
             # Single missing alternating note (e.g. Bb5 -> [missing C6] -> Bb5)
             env_t = env_a if expected_first == p_aux else env_m
+            env_o = env_m if expected_first == p_aux else env_a
             snr_t = snr_a if expected_first == p_aux else snr_m
             pk_idx = int(np.argmax(env_t))
-            if float(snr_t[pk_idx]) >= float(min_snr_db):
+            mean_t_db = float(np.mean(env_t))
+            mean_o_db = float(np.mean(env_o))
+            if (
+                float(snr_t[pk_idx]) >= float(min_snr_db)
+                and mean_t_db > float(min_aux_f0_db)
+                and (mean_o_db - mean_t_db) <= float(max_pair_imbalance_db)
+            ):
                 t_pk = float(times[pk_idx])
                 dur_pk = float(np.clip(n_next["t_on"] - t_pk - 0.006, 0.042, 0.080))
                 inserted.append(
@@ -1222,9 +1354,16 @@ def recover_audio_guided_trills(
             else:
                 # Fallback: check single strongest alternating pitch peak in the gap
                 env_t = env_a if expected_first == p_aux else env_m
+                env_o = env_m if expected_first == p_aux else env_a
                 snr_t = snr_a if expected_first == p_aux else snr_m
                 pk_idx = int(np.argmax(env_t))
-                if float(snr_t[pk_idx]) >= float(min_snr_db):
+                mean_t_db = float(np.mean(env_t))
+                mean_o_db = float(np.mean(env_o))
+                if (
+                    float(snr_t[pk_idx]) >= float(min_snr_db)
+                    and mean_t_db > float(min_aux_f0_db)
+                    and (mean_o_db - mean_t_db) <= float(max_pair_imbalance_db)
+                ):
                     t_pk = float(times[pk_idx])
                     dur_pk = float(np.clip(n_next["t_on"] - t_pk - 0.006, 0.042, 0.080))
                     inserted.append(

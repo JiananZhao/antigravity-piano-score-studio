@@ -231,6 +231,7 @@ def test_plan_score_octave_shifts_covers_extreme_notes_on_both_clefs_and_ties():
     ]
     starts, stops = s3.plan_score_octave_shifts(tl, pc_table)
     assert starts.get((1, 5, 0)) == "down"
+    assert stops.get((1, 5, 0)) == "stop"
     assert starts.get((2, 1, 0)) == "up"
     assert starts.get((3, 1, 0)) == "down"
     assert len(starts) == len(stops), f"Unclosed octave shifts: starts={starts}, stops={stops}"
@@ -566,3 +567,108 @@ def test_pr42_s3_playability_length_scaled_spurious_16_32():
         s3_sp16_pass=0,
         s3_sp16_warn=5,
     ) == "FAIL"
+
+
+def test_trill_recovery_blocks_single_grace_and_accompaniment_overtone_crosstalk():
+    """PR #42 tightening: single leading note (pre_raw=1) or accompaniment 2nd/3rd/4th overtone
+    crosstalk (e.g. Eb4 4th harmonic -> Eb6) with <3 fast leading notes must NOT trigger false trill split.
+    """
+    sr = 22050
+    dur = 1.8
+    t = np.arange(int(sr * dur), dtype=np.float64) / float(sr)
+    audio = np.zeros_like(t)
+
+    f_d6 = 440.0 * (2.0 ** ((86 - 69) / 12.0))
+    f_eb6 = 440.0 * (2.0 ** ((87 - 69) / 12.0))
+
+    # Synthesize sustained D6 + artificial periodic Eb6 overtone pulses (simulating Eb4 4th harmonic)
+    m_d6 = (t >= 0.40) & (t < 1.37)
+    audio[m_d6] += 0.25 * np.sin(2.0 * np.pi * f_d6 * (t[m_d6] - 0.40))
+    for t_p in (0.48, 0.62, 0.76, 0.90, 1.04, 1.18):
+        mp = (t >= t_p) & (t < t_p + 0.06)
+        audio[mp] += 0.22 * np.sin(np.pi * (t[mp] - t_p) / 0.06) * np.sin(2.0 * np.pi * f_eb6 * (t[mp] - t_p))
+
+    # Case 1: Only 1 leading Eb6 (186ms gap) before sustained D6 -> must be blocked
+    notes_single = [
+        {"t_on": 0.214, "t_eval": 0.214, "dur_sec": 0.070, "raw_dur_sec": 0.070, "midi": 87, "vel": 75, "staff": 1, "measure": 27},
+        {"t_on": 0.400, "t_eval": 0.400, "dur_sec": 0.967, "raw_dur_sec": 0.967, "midi": 86, "vel": 82, "staff": 1, "measure": 27},
+    ]
+    spans1, rec1 = s2.recover_audio_guided_trills(notes_single, audio, sr)
+    assert len(spans1) == 0 and rec1 == 0, f"Single leading note must NOT split, got {spans1}"
+
+    # Case 2: 2 fast leading notes (IOI=100ms) BUT lower accompaniment Eb4 (63, +24st = Eb6) struck inside window -> blocked
+    notes_crosstalk = [
+        {"t_on": 0.200, "t_eval": 0.200, "dur_sec": 0.060, "raw_dur_sec": 0.060, "midi": 86, "vel": 75, "staff": 1, "measure": 27},
+        {"t_on": 0.300, "t_eval": 0.300, "dur_sec": 0.060, "raw_dur_sec": 0.060, "midi": 87, "vel": 75, "staff": 1, "measure": 27},
+        {"t_on": 0.400, "t_eval": 0.400, "dur_sec": 0.967, "raw_dur_sec": 0.967, "midi": 86, "vel": 82, "staff": 1, "measure": 27},
+        {"t_on": 0.550, "t_eval": 0.550, "dur_sec": 0.200, "raw_dur_sec": 0.200, "midi": 63, "vel": 78, "staff": 2, "measure": 27},
+    ]
+    spans2, rec2 = s2.recover_audio_guided_trills(notes_crosstalk, audio, sr)
+    assert len(spans2) == 0 and rec2 == 0, f"Overtone crosstalk with <3 fast leading notes must NOT split, got {spans2}"
+
+
+def test_trill_recovery_blocks_slow_melody_ioi_and_noise_floor_aux():
+    """PR #42 tightening: slow leading melody (IOI > 130ms) and noise-floor/imbalanced aux
+    (aux_db <= -56 dB or main_db - aux_db > 9 dB) must be rejected in both stuck-note and gap-fill modes.
+    """
+    sr = 22050
+    dur = 1.6
+    t = np.arange(int(sr * dur), dtype=np.float64) / float(sr)
+    rng = np.random.default_rng(123)
+    audio = rng.normal(0.0, 0.0002, size=(len(t), 2))
+
+    # Case 1: Slow leading melody D6(0.20) -> C6(0.35, IOI=150ms > 130ms) -> sustained C6(0.55)
+    for t0, d0, p in [(0.20, 0.08, 86), (0.35, 0.08, 84), (0.55, 0.56, 84)]:
+        sig = _synth_piano_tone(sr, t, t0, d0, p, amp=0.05)
+        audio[:, 0] += sig
+        audio[:, 1] += sig
+    notes_slow = [
+        {"t_on": 0.200, "t_eval": 0.200, "dur_sec": 0.080, "raw_dur_sec": 0.080, "midi": 86, "vel": 62, "staff": 1, "measure": 283},
+        {"t_on": 0.350, "t_eval": 0.350, "dur_sec": 0.080, "raw_dur_sec": 0.080, "midi": 84, "vel": 60, "staff": 1, "measure": 283},
+        {"t_on": 0.550, "t_eval": 0.550, "dur_sec": 0.560, "raw_dur_sec": 0.560, "midi": 84, "vel": 58, "staff": 1, "measure": 283},
+    ]
+    spans_slow, rec_slow = s2.recover_audio_guided_trills(notes_slow, audio, sr)
+    assert len(spans_slow) == 0 and rec_slow == 0, f"Slow melody IOI=150ms must NOT split, got {spans_slow}"
+
+    # Case 2: fill_trill_gap where main C6 is strong (-25 dB) but aux D6 is buried at noise floor (<-60 dB)
+    audio_gap = rng.normal(0.0, 0.0001, size=(len(t), 2))
+    for t0, d0, p, amp in [(0.20, 0.06, 84, 0.25), (0.27, 0.06, 86, 0.001), (0.34, 0.06, 84, 0.25), (0.48, 0.06, 84, 0.25)]:
+        sig = _synth_piano_tone(sr, t, t0, d0, p, amp=amp)
+        audio_gap[:, 0] += sig
+        audio_gap[:, 1] += sig
+    notes_gap = [
+        {"t_on": 0.200, "t_eval": 0.200, "dur_sec": 0.060, "raw_dur_sec": 0.060, "midi": 84, "vel": 60, "staff": 1, "measure": 206},
+        {"t_on": 0.270, "t_eval": 0.270, "dur_sec": 0.060, "raw_dur_sec": 0.060, "midi": 86, "vel": 35, "staff": 1, "measure": 206},
+        {"t_on": 0.340, "t_eval": 0.340, "dur_sec": 0.060, "raw_dur_sec": 0.060, "midi": 84, "vel": 60, "staff": 1, "measure": 206},
+        {"t_on": 0.485, "t_eval": 0.485, "dur_sec": 0.060, "raw_dur_sec": 0.060, "midi": 84, "vel": 60, "staff": 1, "measure": 206},
+    ]
+    spans_gap, rec_gap = s2.recover_audio_guided_trills(notes_gap, audio_gap, sr)
+    assert len(spans_gap) == 0 and rec_gap == 0, f"Noise-floor aux gap must NOT be filled, got {spans_gap}"
+
+
+def test_short_reverb_echo_and_octave_harmonic_ghosts_flagged_while_keeping_real_notes():
+    """PR #42 tightening: flag short reverb-tail echo ghosts (MIDI>=72, dur<=42ms, og<=0.5dB) and
+    ultra-short 2nd-harmonic octave ghosts (MIDI>=72, dur<=30ms over stronger p-12), while keeping
+    genuinely re-struck repeated notes and real octaves.
+    """
+    notes = [
+        # Real Ab5 at 61.804s
+        {"t_on": 61.804, "t_eval": 61.804, "midi": 80, "staff": 1, "raw_vel": 74, "raw_dur_sec": 0.240, "f0_db": -34.0, "og_db": 9.5, "measure": 42, "beat": 4.0, "name": "Ab5"},
+        # Reverb-tail echo ghost Ab5 at 62.082s (dur=39ms, og=-0.22 dB) -> MUST FLAG
+        {"t_on": 62.082, "t_eval": 62.082, "midi": 80, "staff": 1, "raw_vel": 69, "raw_dur_sec": 0.039, "f0_db": -40.5, "og_db": -0.22, "measure": 43, "beat": 1.0, "name": "Ab5"},
+        # Real Eb5 at 62.240s + ultra-short 2nd-harmonic octave ghost Eb6 at 62.241s (dur=28ms) -> MUST FLAG Eb6
+        {"t_on": 62.240, "t_eval": 62.240, "midi": 75, "staff": 1, "raw_vel": 76, "raw_dur_sec": 0.180, "f0_db": -28.0, "og_db": 11.0, "measure": 43, "beat": 1.5, "name": "Eb5"},
+        {"t_on": 62.241, "t_eval": 62.241, "midi": 87, "staff": 1, "raw_vel": 62, "raw_dur_sec": 0.028, "f0_db": -37.3, "og_db": 7.5, "measure": 43, "beat": 1.5, "name": "Eb6"},
+        # Genuine re-struck short repeated Ab5 at 64.00s + 64.20s (og=6.0 dB) -> MUST KEEP
+        {"t_on": 64.000, "t_eval": 64.000, "midi": 80, "staff": 1, "raw_vel": 74, "raw_dur_sec": 0.120, "f0_db": -34.0, "og_db": 10.0, "measure": 44, "beat": 1.0, "name": "Ab5"},
+        {"t_on": 64.200, "t_eval": 64.200, "midi": 80, "staff": 1, "raw_vel": 72, "raw_dur_sec": 0.038, "f0_db": -35.0, "og_db": 6.0, "measure": 44, "beat": 1.5, "name": "Ab5"},
+        # Genuine fortissimo climax octave at 66.00s (Eb5 + Eb6, vel=84, f0=-36dB, gap=8dB) -> MUST KEEP
+        {"t_on": 66.000, "t_eval": 66.000, "midi": 75, "staff": 1, "raw_vel": 85, "raw_dur_sec": 0.250, "f0_db": -28.0, "og_db": 12.0, "measure": 45, "beat": 1.0, "name": "Eb5"},
+        {"t_on": 66.000, "t_eval": 66.000, "midi": 87, "staff": 1, "raw_vel": 84, "raw_dur_sec": 0.029, "f0_db": -36.0, "og_db": 9.0, "measure": 45, "beat": 1.0, "name": "Eb6"},
+    ]
+    ghosts = s2.audit_isolated_high_pulse_ghosts(notes)
+    by_t = {round(g["t_on"], 3): g["reason"] for g in ghosts}
+    assert by_t.get(62.082) == "short_high_reverb_echo_ghost", f"Expected echo ghost at 62.082s, got {ghosts}"
+    assert by_t.get(62.241) == "short_octave_harmonic_ghost", f"Expected octave ghost at 62.241s, got {ghosts}"
+    assert 64.200 not in by_t, f"Genuine re-struck repeated note must NOT be flagged, got {ghosts}"
+    assert 66.000 not in by_t, f"Genuine fortissimo climax octave must NOT be flagged, got {ghosts}"
