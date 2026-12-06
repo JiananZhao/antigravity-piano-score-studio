@@ -50,6 +50,8 @@
     "s1_spurious_16_warn_pct": 25.0,
     "s3_max_spurious_16_pass": 12,
     "s3_max_spurious_16_warn": 30,
+    "s3_spurious_16_pass_pct": 1.0,
+    "s3_spurious_16_warn_pct": 2.5,
     "s3_max_rests_per_bar_pass": 3.5,
     "s3_max_rests_per_bar_warn": 5.5,
     "s3_max_mid_clef_changes_pass": 2,

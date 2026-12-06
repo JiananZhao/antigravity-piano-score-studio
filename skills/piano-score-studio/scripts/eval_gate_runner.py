@@ -1035,6 +1035,52 @@ def evaluate_max_voices_per_hand(root: ET.Element) -> int:
     return max_v
 
 
+def evaluate_s3_playability_notation(
+    unmarked_gt12: int,
+    impossible_span_gt16: int,
+    unclosed_ties: int,
+    ledger_verdict: str,
+    overlap_verdict: str,
+    span_verdict: str,
+    spurious_16_32: int,
+    total_syms: int,
+    selected_grid: int,
+    s3_sp16_pass: int = 0,
+    s3_sp16_warn: int = 5,
+    s3_sp16_pass_pct: float | None = None,
+    s3_sp16_warn_pct: float | None = None,
+) -> str:
+    """PR #42: Length-aware Stage 3 playability & notation gate.
+
+    On deliberate 16th-note grids (`selected_grid >= 4`), scales the isolated-16th count budget
+    proportionally with piece length (`1.0%` PASS / `2.5%` WARN by default) while preserving the
+    rubric's absolute floor for short pieces. On 8th-note grids (`selected_grid < 4`), raw counts
+    remain strictly enforced.
+    """
+    if (
+        unmarked_gt12 > 0
+        or impossible_span_gt16 > 0
+        or unclosed_ties > 0
+        or ledger_verdict == "FAIL"
+        or overlap_verdict == "FAIL"
+    ):
+        return "FAIL"
+
+    eff_pass = int(s3_sp16_pass)
+    eff_warn = int(s3_sp16_warn)
+    if int(selected_grid) >= 4:
+        pass_pct = 1.0 if s3_sp16_pass_pct is None else float(s3_sp16_pass_pct)
+        warn_pct = 2.5 if s3_sp16_warn_pct is None else float(s3_sp16_warn_pct)
+        eff_pass = max(eff_pass, int(round(max(1, int(total_syms)) * pass_pct / 100.0)))
+        eff_warn = max(eff_warn, int(round(max(1, int(total_syms)) * warn_pct / 100.0)))
+
+    if spurious_16_32 > eff_warn:
+        return "FAIL"
+    if spurious_16_32 > eff_pass or span_verdict == "WARN" or ledger_verdict == "WARN":
+        return "WARN"
+    return "PASS"
+
+
 def count_spurious_16_32_notes(root: ET.Element, selected_grid: int) -> int:
     """Count spurious 16th/32nd notes in MusicXML.
 
@@ -1831,6 +1877,8 @@ def main() -> None:
     s1_sp16_warn = float((dyn_rubric or {}).get("s1_spurious_16_warn_pct", 8.0))
     s3_sp16_pass = int((dyn_rubric or {}).get("s3_max_spurious_16_pass", 0))
     s3_sp16_warn = int((dyn_rubric or {}).get("s3_max_spurious_16_warn", 5))
+    s3_sp16_pass_pct = (dyn_rubric or {}).get("s3_spurious_16_pass_pct")
+    s3_sp16_warn_pct = (dyn_rubric or {}).get("s3_spurious_16_warn_pct")
     s3_clef_pass = int((dyn_rubric or {}).get("s3_max_mid_clef_changes_pass", 0))
     rest_metrics = evaluate_per_hand_rests(root)
     rests_per_bar = rest_metrics["rests_per_bar"]
@@ -1901,14 +1949,21 @@ def main() -> None:
         require_downbeat_peak=s1_req_db_peak,
     )
 
-    if unmarked_gt12 > 0 or span_eval["impossible_span_gt16"] > 0 or unclosed_ties > 0 or ledger_eval["verdict"] == "FAIL" or overlap_eval["verdict"] == "FAIL":
-        s3_play_status = "FAIL"
-    elif spurious_16_32 > s3_sp16_warn:
-        s3_play_status = "FAIL"
-    elif spurious_16_32 > s3_sp16_pass or span_eval["verdict"] == "WARN" or ledger_eval["verdict"] == "WARN":
-        s3_play_status = "WARN"
-    else:
-        s3_play_status = "PASS"
+    s3_play_status = evaluate_s3_playability_notation(
+        unmarked_gt12=unmarked_gt12,
+        impossible_span_gt16=span_eval["impossible_span_gt16"],
+        unclosed_ties=unclosed_ties,
+        ledger_verdict=ledger_eval["verdict"],
+        overlap_verdict=overlap_eval["verdict"],
+        span_verdict=span_eval["verdict"],
+        spurious_16_32=spurious_16_32,
+        total_syms=total_syms,
+        selected_grid=selected_grid,
+        s3_sp16_pass=s3_sp16_pass,
+        s3_sp16_warn=s3_sp16_warn,
+        s3_sp16_pass_pct=s3_sp16_pass_pct,
+        s3_sp16_warn_pct=s3_sp16_warn_pct,
+    )
 
     pdf_ok = bool(args.pdf) and Path(args.pdf).is_file() and Path(args.pdf).stat().st_size > 1000
     xml_ok = Path(args.xml).is_file() and Path(args.xml).stat().st_size > 200
@@ -1974,6 +2029,7 @@ def main() -> None:
                 "max_span_semitones": span_eval["max_span_semitones"],
                 "unclosed_ties": unclosed_ties,
                 "spurious_16_32": spurious_16_32,
+                "spurious_16_32_pct": round(spurious_pct, 2),
                 "notes_gt3_ledger_lines": ledger_eval["notes_gt3_ledger_lines"],
                 "max_ledger_lines": ledger_eval["max_ledger_lines"],
                 "octave_shift_count": ledger_eval["octave_shift_count"],

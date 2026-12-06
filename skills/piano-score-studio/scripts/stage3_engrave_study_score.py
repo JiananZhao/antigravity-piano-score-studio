@@ -64,6 +64,7 @@ class RawNote:
     pitch: int
     hand: int = 1
     arpeggiate: bool = False
+    trill_mark: bool = False
 
 
 @dataclasses.dataclass
@@ -76,6 +77,8 @@ class BarSegment:
     tie_stop: bool = False
     tie_start: bool = False
     arpeggiate: bool = False
+    trill_mark: bool = False
+    trill_wavy: str | None = None
 
 
 @dataclasses.dataclass
@@ -97,6 +100,8 @@ class RenderedAtom:
     beam1: str | None = None
     beam2: str | None = None
     tuplet: tuple[int, int] | None = None
+    trill_mark: bool = False
+    trill_wavy: str | None = None
 
 
 def compute_grid_metrics(beats_per_bar: int, beat_type: int, grid: int) -> tuple[int, int, int, int]:
@@ -1024,25 +1029,53 @@ def plan_score_octave_shifts(
 
     n = len(norm_tl)
     need_8va = [False] * n
+    need_15ma = [False] * n
     need_8vb = [False] * n
+    need_15mb = [False] * n
     can_hold_8va = [False] * n
+    can_hold_15ma = [False] * n
     can_hold_8vb = [False] * n
+    can_hold_15mb = [False] * n
 
     for i, (_, _, _, pitches, csign, _, _, _) in enumerate(norm_tl):
         if not pitches:
             continue
-        if csign == "G":
-            need_8va[i] = (
-                any(count_ledger_lines(p, pc_table, "G")[0] > 3 for p in pitches)
-                and all(count_ledger_lines(p, pc_table, "G", octave_shift_diatonic=-7)[1] <= 3 for p in pitches)
-            )
-            can_hold_8va[i] = all(count_ledger_lines(p, pc_table, "G", octave_shift_diatonic=-7)[0] >= -2 for p in pitches)
-        else:
-            need_8vb[i] = (
-                any(count_ledger_lines(p, pc_table, "F")[0] < -3 for p in pitches)
-                and all(count_ledger_lines(p, pc_table, "F", octave_shift_diatonic=7)[1] <= 3 for p in pitches)
-            )
-            can_hold_8vb[i] = all(count_ledger_lines(p, pc_table, "F", octave_shift_diatonic=7)[0] <= 2 for p in pitches)
+        need_15ma[i] = (
+            any(count_ledger_lines(p, pc_table, csign, octave_shift_diatonic=-7)[0] > 3 for p in pitches)
+            and all(count_ledger_lines(p, pc_table, csign, octave_shift_diatonic=-14)[1] <= 3 for p in pitches)
+        )
+        need_8va[i] = (
+            not need_15ma[i]
+            and any(count_ledger_lines(p, pc_table, csign)[0] > 3 for p in pitches)
+            and all(count_ledger_lines(p, pc_table, csign, octave_shift_diatonic=-7)[1] <= 3 for p in pitches)
+        )
+        can_hold_8va[i] = all(count_ledger_lines(p, pc_table, csign, octave_shift_diatonic=-7)[1] <= 2 for p in pitches)
+        can_hold_15ma[i] = all(count_ledger_lines(p, pc_table, csign, octave_shift_diatonic=-14)[1] <= 2 for p in pitches)
+        need_15mb[i] = (
+            any(count_ledger_lines(p, pc_table, csign, octave_shift_diatonic=7)[0] < -3 for p in pitches)
+            and all(count_ledger_lines(p, pc_table, csign, octave_shift_diatonic=14)[1] <= 3 for p in pitches)
+        )
+        need_8vb[i] = (
+            not need_15mb[i]
+            and any(count_ledger_lines(p, pc_table, csign)[0] < -3 for p in pitches)
+            and all(count_ledger_lines(p, pc_table, csign, octave_shift_diatonic=7)[1] <= 3 for p in pitches)
+        )
+        can_hold_8vb[i] = all(count_ledger_lines(p, pc_table, csign, octave_shift_diatonic=7)[1] <= 2 for p in pitches)
+        can_hold_15mb[i] = all(count_ledger_lines(p, pc_table, csign, octave_shift_diatonic=14)[1] <= 2 for p in pitches)
+
+    def _stop_tok(st: str) -> str:
+        return "stop15" if st.endswith("15") else "stop"
+
+    def _start_needed(idx: int) -> str | None:
+        if need_15ma[idx]:
+            return "down15"
+        if need_8va[idx]:
+            return "down"
+        if need_15mb[idx]:
+            return "up15"
+        if need_8vb[idx]:
+            return "up"
+        return None
 
     active: str | None = None
     last_key: tuple[int, int, int] | None = None
@@ -1050,59 +1083,87 @@ def plan_score_octave_shifts(
 
     for i, (b, v_id, a_idx, pitches, csign, has_v2_conflict, in_tie_span, is_tie_stop) in enumerate(norm_tl):
         key = (b, v_id, a_idx)
-        # Only break a cross-bar 8va/8vb bracket when V2 actually conflicts AND we are not mid-tie
+        # Only break a cross-bar 8va/8vb/15ma/15mb bracket when V2 actually conflicts AND we are not mid-tie
         if isinstance(has_v2_conflict, tuple):
-            v2_blocks_active = (has_v2_conflict[0] if active == "down" else has_v2_conflict[1])
+            v2_blocks_active = (has_v2_conflict[0] if (active or "").startswith("down") else has_v2_conflict[1])
         else:
             v2_blocks_active = bool(has_v2_conflict)
         if active is not None and last_bar is not None and b != last_bar and v2_blocks_active and not in_tie_span:
             if last_key is not None:
-                stops[last_key] = "stop"
+                stops[last_key] = _stop_tok(active)
             active = None
 
         if active is None:
-            # Never start a new 8va/8vb mid-tie on a tie_stop continuation
-            if not is_tie_stop:
-                if need_8va[i]:
-                    starts[key] = "down"
-                    active = "down"
-                elif need_8vb[i]:
-                    starts[key] = "up"
-                    active = "up"
+            nxt = _start_needed(i)
+            if nxt is not None:
+                starts[key] = nxt
+                active = nxt
         elif active == "down":
             upcoming_8va = any(need_8va[j] for j in range(i + 1, min(n, i + 7)))
             stay = (
-                in_tie_span
-                or need_8va[i]
-                or (can_hold_8va[i] and (upcoming_8va or any(count_ledger_lines(p, pc_table, "G")[0] >= 2 for p in pitches)))
+                need_8va[i]
+                or (in_tie_span and all(count_ledger_lines(p, pc_table, csign, octave_shift_diatonic=-7)[1] <= 3 for p in pitches))
+                or (not need_15ma[i] and can_hold_8va[i] and (upcoming_8va or any(count_ledger_lines(p, pc_table, csign)[0] >= 2 for p in pitches)))
             )
             if not stay:
                 if last_key is not None:
-                    stops[last_key] = "stop"
+                    stops[last_key] = _stop_tok(active)
                 active = None
-                if need_8vb[i] and not is_tie_stop:
-                    starts[key] = "up"
-                    active = "up"
+                nxt = _start_needed(i)
+                if nxt is not None:
+                    starts[key] = nxt
+                    active = nxt
+        elif active == "down15":
+            upcoming_15ma = any(need_15ma[j] for j in range(i + 1, min(n, i + 7)))
+            stay = (
+                need_15ma[i]
+                or (in_tie_span and all(count_ledger_lines(p, pc_table, csign, octave_shift_diatonic=-14)[1] <= 3 for p in pitches))
+                or (can_hold_15ma[i] and upcoming_15ma)
+            )
+            if not stay:
+                if last_key is not None:
+                    stops[last_key] = _stop_tok(active)
+                active = None
+                nxt = _start_needed(i)
+                if nxt is not None:
+                    starts[key] = nxt
+                    active = nxt
         elif active == "up":
             upcoming_8vb = any(need_8vb[j] for j in range(i + 1, min(n, i + 7)))
             stay = (
-                in_tie_span
-                or need_8vb[i]
-                or (can_hold_8vb[i] and (upcoming_8vb or any(count_ledger_lines(p, pc_table, "F")[0] <= -2 for p in pitches)))
+                need_8vb[i]
+                or (in_tie_span and all(count_ledger_lines(p, pc_table, csign, octave_shift_diatonic=7)[1] <= 3 for p in pitches))
+                or (not need_15mb[i] and can_hold_8vb[i] and (upcoming_8vb or any(count_ledger_lines(p, pc_table, csign)[0] <= -2 for p in pitches)))
             )
             if not stay:
                 if last_key is not None:
-                    stops[last_key] = "stop"
+                    stops[last_key] = _stop_tok(active)
                 active = None
-                if need_8va[i] and not is_tie_stop:
-                    starts[key] = "down"
-                    active = "down"
+                nxt = _start_needed(i)
+                if nxt is not None:
+                    starts[key] = nxt
+                    active = nxt
+        elif active == "up15":
+            upcoming_15mb = any(need_15mb[j] for j in range(i + 1, min(n, i + 7)))
+            stay = (
+                need_15mb[i]
+                or (in_tie_span and all(count_ledger_lines(p, pc_table, csign, octave_shift_diatonic=14)[1] <= 3 for p in pitches))
+                or (can_hold_15mb[i] and upcoming_15mb)
+            )
+            if not stay:
+                if last_key is not None:
+                    stops[last_key] = _stop_tok(active)
+                active = None
+                nxt = _start_needed(i)
+                if nxt is not None:
+                    starts[key] = nxt
+                    active = nxt
 
         last_key = key
         last_bar = b
 
     if active is not None and last_key is not None:
-        stops[last_key] = "stop"
+        stops[last_key] = _stop_tok(active)
 
     return starts, stops
 
@@ -1621,6 +1682,155 @@ def align_pedal_events_to_staff_anchors(
 
     return aligned
 
+
+
+def condense_trill_runs_to_ornaments(
+    notes: list[RawNote],
+    divisions: int,
+    max_step_slots: int | None = None,
+    min_alternations: int = 4,
+) -> int:
+    """PR #42: Condense rapid 1-2 semitone alternating trill runs into sustained main notes with `tr` mark.
+
+    Preserves closing turn notes (outside `{p_main, p_aux}`) and simultaneous accompaniment notes.
+    Stage 4 audio continues rendering the full expanded trill from `score_raw.mid` + `pitch_audit.json`.
+    Returns the number of condensed trill runs.
+    """
+    if len(notes) < int(min_alternations):
+        return 0
+    step_cap = int(max_step_slots) if max_step_slots is not None else max(2, int(divisions) // 2)
+    dur_cap = max(2, step_cap)
+    condensed_runs = 0
+
+    for hand_id in (1, 2):
+        # Pick the top note at each slot on this hand as the melodic trill candidate line
+        by_slot: dict[int, list[RawNote]] = {}
+        for n in notes:
+            if n.hand == hand_id:
+                by_slot.setdefault(n.start_slot, []).append(n)
+        if len(by_slot) < int(min_alternations):
+            continue
+        slots_sorted = sorted(by_slot.keys())
+        mel_line = [max(by_slot[s], key=lambda x: x.pitch) for s in slots_sorted]
+
+        to_remove: set[int] = set()
+        to_add: list[RawNote] = []
+        i = 0
+        m_len = len(mel_line)
+        while i + int(min_alternations) <= m_len:
+            n0, n1 = mel_line[i], mel_line[i + 1]
+            dp = abs(n1.pitch - n0.pitch)
+            dt0 = n1.start_slot - n0.start_slot
+            if not (1 <= dp <= 2 and 1 <= dt0 <= step_cap and n0.dur <= dur_cap and n1.dur <= dur_cap):
+                i += 1
+                continue
+            pair = {n0.pitch, n1.pitch}
+            run = [n0, n1]
+            j = i + 2
+            while j < m_len:
+                nj = mel_line[j]
+                prev = run[-1]
+                dt = nj.start_slot - prev.start_slot
+                if (
+                    nj.pitch in pair
+                    and nj.pitch != prev.pitch
+                    and 1 <= dt <= step_cap
+                    and nj.dur <= dur_cap
+                ):
+                    run.append(nj)
+                    j += 1
+                else:
+                    break
+
+            if len(run) >= int(min_alternations):
+                p_main = min(pair)
+                s_start = run[0].start_slot
+                s_end = max(r.start_slot + r.dur for r in run)
+                # Do not overlap the next melodic note (e.g., closing turn note)
+                if j < m_len:
+                    s_end = min(s_end, mel_line[j].start_slot)
+                eff_dur = max(1, s_end - s_start)
+                for r in run:
+                    to_remove.add(id(r))
+                to_add.append(
+                    RawNote(
+                        start_slot=s_start,
+                        dur=eff_dur,
+                        pitch=p_main,
+                        hand=hand_id,
+                        arpeggiate=False,
+                        trill_mark=True,
+                    )
+                )
+                condensed_runs += 1
+                i = j
+            else:
+                i += 1
+
+        if to_remove:
+            notes[:] = [n for n in notes if id(n) not in to_remove]
+            notes.extend(to_add)
+
+    if condensed_runs:
+        notes.sort(key=lambda n: (n.start_slot, n.pitch))
+    return condensed_runs
+
+
+def mark_cross_voice_arpeggiate_atoms(
+    bar_atoms_cache: dict[tuple[int, int], tuple[list[RenderedAtom], list[RenderedAtom]]],
+    bar_display_staff: dict[tuple[int, int, int], int],
+    start_bar: int,
+    max_bar: int,
+    max_hand_span: int = 12,
+    impossible_span: int = 16,
+) -> int:
+    """PR #42: Eliminate `unmarked_gt12` across multi-voice / cross-staff chords on the same staff.
+
+    Groups all simultaneous pitched atoms by `(bar, display_staff, slot)`:
+      1. If a non-tied cross-staff atom (`disp_st != st_native`) creates an impossible span
+         `> impossible_span`, reverts it to `st_native`.
+      2. If the combined span on `(bar, display_staff, slot)` still exceeds `max_hand_span` (12st),
+         sets `arpeggiate=True` on all pitched notes at that slot so `unmarked_gt12 == 0`.
+    """
+    marked = 0
+    for b in range(start_bar, max_bar + 1):
+        # Collect all pitched atoms by (disp_st, slot)
+        def _group_bar() -> dict[tuple[int, int], list[tuple[int, int, int, RenderedAtom]]]:
+            grp: dict[tuple[int, int], list[tuple[int, int, int, RenderedAtom]]] = {}
+            for st_native, v1_id, v2_id in ((1, 1, 2), (2, 5, 6)):
+                v1_at, v2_at = bar_atoms_cache.get((b, st_native), ([], []))
+                for v_id, atoms_list in ((v1_id, v1_at), (v2_id, v2_at)):
+                    for a_idx, at in enumerate(atoms_list):
+                        if at.is_rest or not at.pitches:
+                            continue
+                        disp_st = bar_display_staff.get((b, v_id, a_idx), st_native)
+                        grp.setdefault((disp_st, at.slot), []).append((st_native, v_id, a_idx, at))
+            return grp
+
+        grp = _group_bar()
+        reverted = False
+        for (disp_st, _sl), entries in grp.items():
+            all_p = [p[0] for (_, _, _, at) in entries for p in at.pitches]
+            if len(all_p) >= 2 and (max(all_p) - min(all_p)) > int(impossible_span):
+                for st_native, v_id, a_idx, at in entries:
+                    if disp_st != st_native and not any(p[1] or p[2] for p in at.pitches):
+                        bar_display_staff[(b, v_id, a_idx)] = st_native
+                        reverted = True
+        if reverted:
+            grp = _group_bar()
+
+        for (_disp_st, _sl), entries in grp.items():
+            all_p = [p[0] for (_, _, _, at) in entries for p in at.pitches]
+            if len(all_p) < 2 or (max(all_p) - min(all_p)) <= int(max_hand_span):
+                continue
+            already_arp = any(p[3] for (_, _, _, at) in entries for p in at.pitches)
+            if not already_arp:
+                for _, _, _, at in entries:
+                    at.pitches = [(p, ts, te, True) for (p, ts, te, _arp) in at.pitches]
+                marked += 1
+    return marked
+
+
 def slice_into_bars(
     notes: list[RawNote], pickup_start: int, bar_slots: int
 ) -> tuple[dict[tuple[int, int], list[BarSegment]], int]:
@@ -1640,11 +1850,22 @@ def slice_into_bars(
             if bar > max_bar:
                 break
             take = min(rem, b_end - cur)
+            is_last_bar_seg = (rem <= take) or (bar >= max_bar)
+            tr_wavy = None
+            if n.trill_mark:
+                if first and is_last_bar_seg:
+                    tr_wavy = "both"
+                elif first:
+                    tr_wavy = "start"
+                elif is_last_bar_seg:
+                    tr_wavy = "stop"
             bars.setdefault((bar, n.hand), []).append(
                 BarSegment(
                     bar=bar, slot=cur - b_start, dur=take, pitch=n.pitch, hand=n.hand,
                     tie_stop=not first, tie_start=(rem > take) and (bar < max_bar),
                     arpeggiate=n.arpeggiate if first else False,
+                    trill_mark=n.trill_mark if first else False,
+                    trill_wavy=tr_wavy,
                 )
             )
             cur += take
@@ -2314,6 +2535,7 @@ def build_voice_atoms(
     beat_slots: int,
     beam_group_slots: int,
     hide_all_rests: bool = False,
+    opp_hand_pitch_slots: dict[int, set[int]] | None = None,
 ) -> list[RenderedAtom]:
     if not events:
         return []
@@ -2327,17 +2549,26 @@ def build_voice_atoms(
             prev_end = (events[ev_idx - 1].slot + events[ev_idx - 1].dur) if ev_idx > 0 else -1
             has_out_tie = any(s.tie_start for s in ev.segs)
             if (not has_out_tie) and ev.slot % 2 == 0 and (ev.slot + eff_dur) < next_slot:
-                # Rule S3-A: absorb trailing 16th tie before a rest (e.g., dur=5 -> 6 dotted quarter)
-                if eff_dur >= 3 and eff_dur % 2 == 1 and ((ev.slot + eff_dur) % beat_slots != 0):
-                    eff_dur += 1
-                # Rule S3-B: extend isolated even-slot 16th note followed by rest to an 8th note
-                elif eff_dur == 1 and prev_end < ev.slot and (ev.slot + 2) <= next_slot:
-                    eff_dur = 2
+                ext_slot = ev.slot + eff_dur
+                opp_blocks_ext = bool(
+                    opp_hand_pitch_slots
+                    and any(ext_slot in opp_hand_pitch_slots.get(s.pitch, ()) for s in ev.segs)
+                )
+                if not opp_blocks_ext:
+                    # Rule S3-A: absorb trailing 16th tie before a rest (e.g., dur=5 -> 6 dotted quarter)
+                    if eff_dur >= 3 and eff_dur % 2 == 1 and ((ev.slot + eff_dur) % beat_slots != 0):
+                        eff_dur += 1
+                    # Rule S3-B: extend isolated even-slot 16th note followed by rest to an 8th note
+                    elif eff_dur == 1 and prev_end < ev.slot and (ev.slot + 2) <= next_slot:
+                        eff_dur = 2
         if ev.slot > cur:
             for ps, pd, pt, pdot, ptup in split_duration(cur, ev.slot - cur, True, divisions, beat_slots):
                 hide = hide_all_rests or (other is not None and all(s in covered for s in range(ps, ps + pd)))
                 atoms.append(RenderedAtom(ps, pd, pt, pdot, True, not hide, [], tuplet=ptup))
         pieces = split_duration(ev.slot, eff_dur, False, divisions, beat_slots)
+        has_trill_seg = any(s.trill_mark for s in ev.segs)
+        wavy_modes = [s.trill_wavy for s in ev.segs if s.trill_wavy]
+        seg_wavy = wavy_modes[0] if wavy_modes else None
         for idx, (ps, pd, pt, pdot, ptup) in enumerate(pieces):
             is_f, is_l = (idx == 0), (idx == len(pieces) - 1)
             ev_span = (max(s.pitch for s in ev.segs) - min(s.pitch for s in ev.segs)) if len(ev.segs) >= 2 else 0
@@ -2346,7 +2577,17 @@ def build_voice_atoms(
                 t_stop = seg.tie_stop if is_f else True
                 t_start = True if not is_l else (seg.tie_start if ev.slot + eff_dur == bar_len else False)
                 plist.append((seg.pitch, t_stop, t_start, (seg.arpeggiate or ev_span > 12) and is_f))
-            atoms.append(RenderedAtom(ps, pd, pt, pdot, False, True, plist, tuplet=ptup))
+            at_trill = has_trill_seg and is_f
+            at_wavy = None
+            if seg_wavy == "both":
+                at_wavy = "both" if (is_f and is_l) else ("start" if is_f else ("stop" if is_l else None))
+            elif seg_wavy == "start" and is_f:
+                at_wavy = "start"
+            elif seg_wavy == "stop" and is_l:
+                at_wavy = "stop"
+            atoms.append(
+                RenderedAtom(ps, pd, pt, pdot, False, True, plist, tuplet=ptup, trill_mark=at_trill, trill_wavy=at_wavy)
+            )
         cur = ev.slot + eff_dur
     if cur < bar_len:
         for ps, pd, pt, pdot, ptup in split_duration(cur, bar_len - cur, True, divisions, beat_slots):
@@ -2557,6 +2798,9 @@ def main() -> None:
         pedal_spans_json=Path(args.pedal_spans) if args.pedal_spans else None,
         stage1_cal=cal_obj,
     )
+    n_trill_runs = condense_trill_runs_to_ornaments(notes, divisions=divisions)
+    if n_trill_runs:
+        print(f"Stage 3 trill notation: condensed {n_trill_runs} rapid trill run(s) into `tr` ornaments")
     n_ext = compute_notated_sustain_durations(
         notes,
         pedal_spans_slots=pedal_spans_slots,
@@ -2685,6 +2929,9 @@ def main() -> None:
     )
     if n_span_fixed:
         print(f"Stage 3 chord-span playability: resolved {n_span_fixed} impossible >16st single-hand chord(s)")
+    n_ch_bars_post = resolve_cross_hand_same_pitch_overlaps_bars(bar_voices, start_bar, max_bar, bar_slots, pickup_start)
+    if n_ch_bars_post:
+        print(f"Stage 3 post-span cross-hand guard: resolved {n_ch_bars_post} additional same-pitch overlap(s)")
     reconcile_cross_bar_ties(bar_voices, start_bar, max_bar, bar_slots, pickup_start)
     min_hold_beats = max(
         float(2 * args.beats_per_bar),
@@ -2729,8 +2976,13 @@ def main() -> None:
         bar_lengths_map[b] = bar_len_b
         for st_native, v1_id, v2_id in ((1, 1, 2), (2, 5, 6)):
             v1_evs, v2_evs = bar_voices[(b, st_native)]
-            v1_at = build_voice_atoms(v1_evs, bar_len_b, v2_evs, divisions, beat_slots, beam_group_slots) if v1_evs else []
-            v2_at = build_voice_atoms(v2_evs, bar_len_b, v1_evs, divisions, beat_slots, beam_group_slots, hide_all_rests=True) if v2_evs else []
+            opp_v1, opp_v2 = bar_voices[(b, 2 if st_native == 1 else 1)]
+            opp_pslots: dict[int, set[int]] = {}
+            for oev in list(opp_v1) + (list(opp_v2) if opp_v2 else []):
+                for oseg in oev.segs:
+                    opp_pslots.setdefault(oseg.pitch, set()).update(range(oev.slot, oev.slot + oev.dur))
+            v1_at = build_voice_atoms(v1_evs, bar_len_b, v2_evs, divisions, beat_slots, beam_group_slots, opp_hand_pitch_slots=opp_pslots) if v1_evs else []
+            v2_at = build_voice_atoms(v2_evs, bar_len_b, v1_evs, divisions, beat_slots, beam_group_slots, hide_all_rests=True, opp_hand_pitch_slots=opp_pslots) if v2_evs else []
             bar_atoms_cache[(b, st_native)] = (v1_at, v2_at)
             for v_id, atoms_list in ((v1_id, v1_at), (v2_id, v2_at)):
                 for a_idx, at in enumerate(atoms_list):
@@ -2768,6 +3020,16 @@ def main() -> None:
     # mid-tie (otherwise eval_gate_runner's (staff, pitch) tie matcher & engraving renderers see
     # an unclosed tie_start on the old staff and an orphan tie_stop on the new staff).
     enforce_tie_locked_cross_staff(bar_atoms_cache, bar_display_staff, start_bar, max_bar)
+    n_xvoice_arp = mark_cross_voice_arpeggiate_atoms(
+        bar_atoms_cache,
+        bar_display_staff,
+        start_bar,
+        max_bar,
+        max_hand_span=int(eng_cfg.get("max_hand_span", 12)),
+        impossible_span=max(16, int(eng_cfg.get("max_hand_span", 12)) + 4),
+    )
+    if n_xvoice_arp:
+        print(f"Stage 3 cross-voice span guard: marked {n_xvoice_arp} >12st chord(s) with <arpeggiate/>")
 
     # Pass 3: Collect real pitched note onsets on Staff 1 & Staff 2 for renderer-safe pedal anchoring,
     #         tied-note spans for tie-locked 8va/8vb planning, and precise V2 conflict flags per bar & staff.
@@ -2851,8 +3113,10 @@ def main() -> None:
                         staff1_raw.append((b, at.slot, v_id, a_idx, ps, disp_clef, v2_conf, tie_lock))
                     else:
                         staff2_raw.append((b, at.slot, v_id, a_idx, ps, disp_clef, v2_conf, tie_lock))
-    staff1_raw.sort(key=lambda x: (x[0], x[1], x[2]))
-    staff2_raw.sort(key=lambda x: (x[0], x[1], x[2]))
+    # PR #42: Sort in exact MusicXML document emission order (bar, voice_id, atom_idx)
+    # so <octave-shift> start/stop pairs never leak across <backup> voice boundaries.
+    staff1_raw.sort(key=lambda x: (x[0], x[2], x[3]))
+    staff2_raw.sort(key=lambda x: (x[0], x[2], x[3]))
     staff1_tl = [(b, v_id, a_idx, ps, dc, vc, tl) for (b, _sl, v_id, a_idx, ps, dc, vc, tl) in staff1_raw]
     staff2_tl = [(b, v_id, a_idx, ps, dc, vc, tl) for (b, _sl, v_id, a_idx, ps, dc, vc, tl) in staff2_raw]
 
@@ -3004,9 +3268,11 @@ def main() -> None:
                                     ET.SubElement(dp, "staff").text = str(int(p_staff))
                                     emitted_inline_peds += 1
                     if akey in oct_starts_all:
-                        otype = oct_starts_all[akey]
+                        otok = oct_starts_all[akey]
+                        otype = "down" if otok.startswith("down") else "up"
+                        osize = "15" if otok.endswith("15") else "8"
                         odir = ET.SubElement(m_el, "direction", placement=("above" if otype == "down" else "below"))
-                        ET.SubElement(ET.SubElement(odir, "direction-type"), "octave-shift", type=otype, size="8")
+                        ET.SubElement(ET.SubElement(odir, "direction-type"), "octave-shift", type=otype, size=osize)
                         ET.SubElement(odir, "staff").text = str(disp_st)
                     if at.is_rest:
                         n = ET.SubElement(m_el, "note")
@@ -3063,7 +3329,10 @@ def main() -> None:
                                 ET.SubElement(n, "beam", number="2").text = at.beam2
                             tup_start = bool(at.tuplet and idx == 0 and (at.slot % beat_slots == 0))
                             tup_stop = bool(at.tuplet and idx == 0 and ((at.slot + at.dur) % beat_slots == 0))
-                            if ts or te or arp or tup_start or tup_stop:
+                            is_top_chord_note = (idx == len(at.pitches) - 1)
+                            emit_trill = bool(at.trill_mark and is_top_chord_note)
+                            emit_wavy = at.trill_wavy if is_top_chord_note else None
+                            if ts or te or arp or tup_start or tup_stop or emit_trill or emit_wavy:
                                 nts = ET.SubElement(n, "notations")
                                 if ts:
                                     ET.SubElement(nts, "tied", type="stop")
@@ -3075,9 +3344,20 @@ def main() -> None:
                                     ET.SubElement(nts, "tuplet", type="start")
                                 if tup_stop:
                                     ET.SubElement(nts, "tuplet", type="stop")
+                                if emit_trill or emit_wavy:
+                                    orns = ET.SubElement(nts, "ornaments")
+                                    if emit_trill:
+                                        ET.SubElement(orns, "trill-mark")
+                                    if emit_wavy == "both":
+                                        ET.SubElement(orns, "wavy-line", type="start", number="1")
+                                        ET.SubElement(orns, "wavy-line", type="stop", number="1")
+                                    elif emit_wavy in ("start", "stop"):
+                                        ET.SubElement(orns, "wavy-line", type=emit_wavy, number="1")
                     if akey in oct_stops_all:
+                        stok = oct_stops_all[akey]
+                        osize = "15" if stok.endswith("15") else "8"
                         odir_s = ET.SubElement(m_el, "direction", placement="above")
-                        ET.SubElement(ET.SubElement(odir_s, "direction-type"), "octave-shift", type="stop", size="8")
+                        ET.SubElement(ET.SubElement(odir_s, "direction-type"), "octave-shift", type="stop", size=osize)
                         ET.SubElement(odir_s, "staff").text = str(disp_st)
 
             v1_atoms, v2_atoms = bar_atoms_cache[(b, staff)]
