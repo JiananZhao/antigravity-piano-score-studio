@@ -69,6 +69,7 @@ from pedal_and_velocity import (
     read_midi_soft_pedal_spans,
     sanitize_soft_pedal_events,
 )
+from initial_pedal_backfill import backfill_initial_sustain_pedal
 
 STEP_MAP = {"C": 0, "D": 2, "E": 4, "F": 5, "G": 7, "A": 9, "B": 11}
 FIFTHS_TO_KEY = {
@@ -812,6 +813,21 @@ def main() -> None:
     pedal_release_t = max(t_end + 0.15, last_real_cc64_t, orig_sound_end - 0.5)
     render_total_samples = int(round((max(t_end, orig_sound_end) + 4.0) * rate))
 
+    initial_pedal_backfilled_sec, initial_pedal_backfill_notes = 0.0, 0
+    if len(real_pedals) >= 2 and pedal_style != "dry_articulated":
+        initial_pedal_backfilled_sec, initial_pedal_backfill_notes = backfill_initial_sustain_pedal(
+            notes,
+            real_pedals,
+            orig_d,
+            sr_orig,
+            orig_dur_sec=orig_dur_sec,
+            rate=rate,
+        )
+        if initial_pedal_backfilled_sec > 0.0:
+            print(
+                f"Stage 4 Initial Pedal Backfill: shifted first CC64=127 earlier by "
+                f"{initial_pedal_backfilled_sec:.3f}s (covering {initial_pedal_backfill_notes} intro note(s))"
+            )
     repedal_ext, repedal_trim, repedal_dbl = 0, 0, 0
     if len(real_pedals) >= 2 and pedal_style != "dry_articulated":
         repedal_dbl = suppress_repedal_double_triggers(
@@ -1142,6 +1158,8 @@ def main() -> None:
         "c5_vel_max": max(c5_vels) if c5_vels else None,
         "expressiveness_controls": expr["knobs"],
         "trill_notes_recovered": int(trill_notes_recovered),
+        "initial_pedal_backfilled_sec": round(float(initial_pedal_backfilled_sec), 4),
+        "initial_pedal_backfill_notes": int(initial_pedal_backfill_notes),
         "repedal_double_triggers_merged": int(repedal_dbl),
         "anti_starve_bridged": int(anti_starve_bridged),
         "audio_guided_legato_bridged": int(audio_guided_legato_cnt),
