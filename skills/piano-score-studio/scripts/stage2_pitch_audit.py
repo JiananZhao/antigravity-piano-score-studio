@@ -873,6 +873,9 @@ def recover_audio_guided_trills(
         t_win_end: float,
         base_vel: int,
         require_min_notes: int = 3,
+        allow_tail_sustain: bool = False,
+        full_win_end: float | None = None,
+        tail_default_midi: int | None = None,
     ) -> tuple[list[dict], float]:
         if len(times) < 5:
             return [], 0.0
@@ -891,11 +894,22 @@ def recover_audio_guided_trills(
             return [], 0.0
 
         med_diff = float(np.median(diff_s))
+        # Blend global sub-window median with a local sliding median (+/-100ms) so a steady
+        # landing tail or gradual energy tilt never masks local anti-phase peaks.
+        n_fr = len(diff_s)
+        half_loc = max(4, min(10, n_fr // 4))
+        base_line = np.empty(n_fr, dtype=np.float64)
+        for k in range(n_fr):
+            lo = max(0, k - half_loc)
+            hi = min(n_fr, k + half_loc + 1)
+            base_line[k] = 0.5 * med_diff + 0.5 * float(np.median(diff_s[lo:hi]))
+
         # Detect alternating extrema / dominance pulses of aux (diff_s peaks) and main (diff_s troughs)
         cand_events: list[tuple[float, int, float]] = []
-        for k in range(1, len(times) - 1):
-            is_aux_peak = diff_s[k] >= diff_s[k - 1] and diff_s[k] >= diff_s[k + 1] and (diff_s[k] - med_diff) >= 0.35 * min_antiphase_contrast_db
-            is_main_peak = diff_s[k] <= diff_s[k - 1] and diff_s[k] <= diff_s[k + 1] and (med_diff - diff_s[k]) >= 0.35 * min_antiphase_contrast_db
+        for k in range(1, n_fr - 1):
+            bl = float(base_line[k])
+            is_aux_peak = diff_s[k] >= diff_s[k - 1] and diff_s[k] >= diff_s[k + 1] and (diff_s[k] - bl) >= 0.35 * min_antiphase_contrast_db
+            is_main_peak = diff_s[k] <= diff_s[k - 1] and diff_s[k] <= diff_s[k + 1] and (bl - diff_s[k]) >= 0.35 * min_antiphase_contrast_db
             if is_aux_peak and snr_aux[k] >= float(min_snr_db) * 0.75:
                 cand_events.append((float(times[k]), p_aux, float(env_aux[k])))
             elif is_main_peak and snr_main[k] >= float(min_snr_db) * 0.75:
@@ -945,10 +959,12 @@ def recover_audio_guided_trills(
         if p_main not in pitches_present or p_aux not in pitches_present:
             return [], contrast_db
 
+        eff_end = float(full_win_end) if full_win_end is not None else float(t_win_end)
         ref_db = float(np.median([x[2] for x in filled]))
         rec_notes: list[dict] = []
         for j, (t_i, p_i, db_i) in enumerate(filled):
-            next_t = filled[j + 1][0] if (j + 1 < len(filled)) else t_win_end
+            is_last = (j + 1 == len(filled))
+            next_t = filled[j + 1][0] if not is_last else t_win_end
             dur_i = float(np.clip(next_t - t_i - 0.004, 0.042, 0.085))
             v_delta = int(round((db_i - ref_db) * 0.9))
             vel_i = int(np.clip(base_vel + v_delta, max(28, base_vel - 14), min(105, base_vel + 8)))
@@ -960,6 +976,27 @@ def recover_audio_guided_trills(
                     "vel": vel_i,
                 }
             )
+
+        # Preserve a genuine sustained landing tail after the trill stops oscillating
+        if allow_tail_sustain and rec_notes:
+            last_n = rec_notes[-1]
+            tail_gap = eff_end - float(last_n["t_on"])
+            if tail_gap >= 0.120:
+                land_midi = int(tail_default_midi) if tail_default_midi is not None else int(p_main)
+                if int(last_n["midi"]) == land_midi:
+                    last_n["dur_sec"] = round(float(np.clip(tail_gap - 0.004, 0.085, 0.500)), 4)
+                else:
+                    t_land = float(last_n["t_on"]) + min(0.068, max(0.052, float(last_n["dur_sec"]) + 0.004))
+                    land_dur = eff_end - t_land - 0.004
+                    if land_dur >= 0.060:
+                        rec_notes.append(
+                            {
+                                "t_on": round(t_land, 4),
+                                "dur_sec": round(float(np.clip(land_dur, 0.060, 0.500)), 4),
+                                "midi": land_midi,
+                                "vel": int(base_vel),
+                            }
+                        )
         return rec_notes, contrast_db
 
     # --- Case A: Stuck long note (>= 200ms) following >=2 leading 1-2st alternating notes (gap <= 250ms) ---
@@ -968,12 +1005,38 @@ def recover_audio_guided_trills(
         n_cur = melody[i]
         if n_cur["dur_sec"] < float(stuck_long_min_dur_sec):
             continue
-        n_prev1 = melody[i - 1]
+
+        # Scan backward ignoring lower inner-voice notes (>2st below n_cur) so stacked
+        # accompaniment tones (e.g. Eb5 under Bb5/C6) never break the trill seed pair.
+        n_prev1: dict | None = None
+        prev1_idx = -1
+        for k_back in range(i - 1, -1, -1):
+            cand = melody[k_back]
+            dt_b = n_cur["t_on"] - cand["t_on"]
+            if dt_b <= 0.025:
+                continue
+            if dt_b > stuck_gap_limit:
+                break
+            if abs(n_cur["midi"] - cand["midi"]) <= 2 and cand["dur_sec"] <= 0.180:
+                n_prev1 = cand
+                prev1_idx = k_back
+                break
+        if n_prev1 is None:
+            continue
         gap_prev1 = n_cur["t_on"] - n_prev1["t_on"]
-        if gap_prev1 <= 0.025 or gap_prev1 > stuck_gap_limit:
-            continue
-        if n_prev1["dur_sec"] > 0.180:
-            continue
+
+        # Optional preceding trill note before n_prev1 (also immune to lower inner-voice notes)
+        n_prev2: dict | None = None
+        for k_back in range(prev1_idx - 1, -1, -1):
+            cand2 = melody[k_back]
+            dt2 = n_prev1["t_on"] - cand2["t_on"]
+            if dt2 <= 0.025:
+                continue
+            if dt2 > float(seed_max_gap_sec) + 0.035:
+                break
+            if abs(n_prev1["midi"] - cand2["midi"]) <= 2 and cand2["dur_sec"] <= 0.180:
+                n_prev2 = cand2
+                break
 
         dp1 = abs(n_cur["midi"] - n_prev1["midi"])
         pair_pitches: tuple[int, int] | None = None
@@ -983,23 +1046,12 @@ def recover_audio_guided_trills(
         if 1 <= dp1 <= 2:
             # Matches both 3-note seed (p -> q -> p_stuck) and 2-note leading pair (q -> p_stuck)
             pair_pitches = (min(n_cur["midi"], n_prev1["midi"]), max(n_cur["midi"], n_prev1["midi"]))
-            if i >= 2:
-                n_prev2 = melody[i - 2]
-                if (
-                    n_prev2["midi"] == n_cur["midi"]
-                    and (n_prev1["t_on"] - n_prev2["t_on"]) <= float(seed_max_gap_sec) + 0.035
-                    and n_prev2["dur_sec"] <= 0.180
-                ):
-                    base_vel = int(round(0.5 * (n_prev1["vel"] + n_prev2["vel"])))
-        elif dp1 == 0 and i >= 2:
+            if n_prev2 is not None and n_prev2["midi"] == n_cur["midi"]:
+                base_vel = int(round(0.5 * (n_prev1["vel"] + n_prev2["vel"])))
+        elif dp1 == 0 and n_prev2 is not None:
             # Also handle p -> q -> [missing p in <=250ms gap] -> q_stuck
-            n_prev2 = melody[i - 2]
             dp2 = abs(n_prev1["midi"] - n_prev2["midi"])
-            if (
-                1 <= dp2 <= 2
-                and (n_prev1["t_on"] - n_prev2["t_on"]) <= float(seed_max_gap_sec) + 0.035
-                and n_prev2["dur_sec"] <= 0.180
-            ):
+            if 1 <= dp2 <= 2:
                 pair_pitches = (min(n_prev1["midi"], n_prev2["midi"]), max(n_prev1["midi"], n_prev2["midi"]))
                 base_vel = int(round(0.5 * (n_prev1["vel"] + n_prev2["vel"])))
                 start_pitch = n_prev2["midi"] if gap_prev1 > 0.110 else n_cur["midi"]
@@ -1015,28 +1067,62 @@ def recover_audio_guided_trills(
         else:
             t_s = n_cur["t_on"]
         t_e = n_cur["t_on"] + n_cur["dur_sec"]
-        # Do not overrun next melody note (preserves closing turn / next phrase)
-        if i + 1 < len(melody):
-            t_e = min(t_e, melody[i + 1]["t_on"] - 0.015)
+        # Do not overrun next upper-register melody note (ignore lower inner-voice accompaniment notes)
+        for k_fwd in range(i + 1, len(melody)):
+            nxt_m = melody[k_fwd]
+            if nxt_m["t_on"] <= n_cur["t_on"] + 0.025:
+                continue
+            if nxt_m["midi"] >= p_main - 4:
+                t_e = min(t_e, nxt_m["t_on"] - 0.015)
+                break
         if t_e - t_s < float(stuck_long_min_dur_sec) * 0.85 or _is_covered(t_s, t_e):
             continue
 
-        times, env_m, snr_m = _narrowband_pitch_envelope_db(audio, sr, t_s, t_e, p_main)
-        _, env_a, snr_a = _narrowband_pitch_envelope_db(audio, sr, t_s, t_e, p_aux)
-        rec_notes, contrast_db = _extract_alternating_onsets(
-            times,
-            env_m,
-            env_a,
-            snr_m,
-            snr_a,
-            p_main,
-            p_aux,
-            start_pitch=start_pitch,
-            t_win_start=t_s,
-            t_win_end=t_e,
-            base_vel=base_vel,
-            require_min_notes=max(3, int(min_osc_cycles) + 1),
-        )
+        times_full, env_m_full, snr_m_full = _narrowband_pitch_envelope_db(audio, sr, t_s, t_e, p_main)
+        _, env_a_full, snr_a_full = _narrowband_pitch_envelope_db(audio, sr, t_s, t_e, p_aux)
+
+        # Sliding local prefix sub-window search: detects trills that oscillate during the
+        # pre-stuck gap + first half of the stuck long note and settle into a steady landing tail.
+        req_n = max(3, int(min_osc_cycles) + 1)
+        sub_ends: list[float] = [t_e]
+        if (t_e - t_s) > 0.260:
+            cur_sub = t_s + 0.220
+            while cur_sub < t_e - 0.040:
+                sub_ends.append(cur_sub)
+                cur_sub += 0.050
+
+        best_rec: list[dict] = []
+        best_contrast = 0.0
+        best_score: tuple[int, float, float] = (-1, -1.0, -1e9)
+        for t_sub in sub_ends:
+            mask = times_full <= (t_sub + 1e-6)
+            if int(np.sum(mask)) < 5:
+                continue
+            cand_rec, cand_c = _extract_alternating_onsets(
+                times_full[mask],
+                env_m_full[mask],
+                env_a_full[mask],
+                snr_m_full[mask],
+                snr_a_full[mask],
+                p_main,
+                p_aux,
+                start_pitch=start_pitch,
+                t_win_start=t_s,
+                t_win_end=t_sub,
+                base_vel=base_vel,
+                require_min_notes=req_n,
+                allow_tail_sustain=True,
+                full_win_end=t_e,
+                tail_default_midi=n_cur["midi"],
+            )
+            if cand_rec:
+                # Score by number of recovered trill notes, then oscillation contrast, then tighter prefix fit
+                sc = (len(cand_rec), float(cand_c), -float(t_sub))
+                if sc > best_score:
+                    best_score = sc
+                    best_rec = cand_rec
+                    best_contrast = cand_c
+        rec_notes, contrast_db = best_rec, best_contrast
         if rec_notes:
             spans.append(
                 {

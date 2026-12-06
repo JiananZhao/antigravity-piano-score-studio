@@ -231,6 +231,7 @@ def test_plan_score_octave_shifts_covers_extreme_notes_on_both_clefs_and_ties():
     ]
     starts, stops = s3.plan_score_octave_shifts(tl, pc_table)
     assert starts.get((1, 5, 0)) == "down"
+    assert stops.get((1, 5, 0)) == "stop"
     assert starts.get((2, 1, 0)) == "up"
     assert starts.get((3, 1, 0)) == "down"
     assert len(starts) == len(stops), f"Unclosed octave shifts: starts={starts}, stops={stops}"
@@ -415,3 +416,154 @@ if __name__ == "__main__":
         fn()
         print(f"PASS: {fn.__name__}")
     print(f"ALL {len(tests)} PR #42 TESTS PASSED!")
+
+
+def test_pr42_stuck_long_note_bar40_prefix_oscillation_tail_sustain_and_inner_voice():
+    """PR #42 final follow-up: Bar 40 scenario where only 2 leading notes precede a 212ms gap
+    + 560ms stuck Bb5, inner-voice Eb5 notes overlap/intervene, and only the first half
+    (58.35-58.85s) oscillates while the second half (58.85-59.13s) is a steady sustained Bb5 tail.
+    Must split the oscillating prefix, preserve the sustained landing tail, and condense in Stage 3.
+    """
+    sr = 22050
+    dur = 2.0
+    t = np.arange(int(sr * dur), dtype=np.float64) / float(sr)
+    audio = np.zeros_like(t)
+
+    f_bb5 = 440.0 * (2.0 ** ((82 - 69) / 12.0))
+    f_c6 = 440.0 * (2.0 ** ((84 - 69) / 12.0))
+    f_eb5 = 440.0 * (2.0 ** ((75 - 69) / 12.0))
+
+    # Oscillate Bb5 <-> C6 across 0.24s..0.85s (relative to 58.0s), then sustain steady Bb5 0.85s..1.13s
+    osc_events = [
+        (0.242, 0.065, f_bb5),
+        (0.356, 0.065, f_c6),
+        (0.425, 0.068, f_bb5),
+        (0.495, 0.068, f_c6),
+        (0.568, 0.068, f_bb5),
+        (0.638, 0.068, f_c6),
+        (0.710, 0.068, f_bb5),
+        (0.780, 0.068, f_c6),
+    ]
+    for t0, d0, f0 in osc_events:
+        m = (t >= t0) & (t < t0 + d0)
+        env = np.sin(np.pi * (t[m] - t0) / d0)
+        audio[m] += 0.35 * env * np.sin(2.0 * np.pi * f0 * (t[m] - t0))
+    # Steady sustained Bb5 landing tail 0.850s..1.128s
+    m_tail = (t >= 0.850) & (t < 1.128)
+    audio[m_tail] += 0.30 * np.exp(-1.5 * (t[m_tail] - 0.850)) * np.sin(2.0 * np.pi * f_bb5 * (t[m_tail] - 0.850))
+    # Accompaniment inner-voice Eb5 stacked near 0.573s
+    m_eb = (t >= 0.573) & (t < 0.620)
+    audio[m_eb] += 0.15 * np.sin(2.0 * np.pi * f_eb5 * (t[m_eb] - 0.573))
+
+    notes = [
+        {"t_on": 0.242, "t_eval": 0.242, "dur_sec": 0.050, "raw_dur_sec": 0.050, "midi": 82, "vel": 76, "raw_vel": 76, "staff": 1, "measure": 40},
+        {"t_on": 0.356, "t_eval": 0.356, "dur_sec": 0.053, "raw_dur_sec": 0.053, "midi": 84, "vel": 74, "raw_vel": 74, "staff": 1, "measure": 40},
+        # Intervening inner-voice Eb5 inside the 212ms gap + stacked Eb5 at 0.573s + mid-trill Eb5 at 0.700s
+        {"t_on": 0.460, "t_eval": 0.460, "dur_sec": 0.041, "raw_dur_sec": 0.041, "midi": 75, "vel": 58, "raw_vel": 58, "staff": 1, "measure": 40},
+        {"t_on": 0.568, "t_eval": 0.568, "dur_sec": 0.560, "raw_dur_sec": 0.560, "midi": 82, "vel": 75, "raw_vel": 75, "staff": 1, "measure": 40},
+        {"t_on": 0.573, "t_eval": 0.573, "dur_sec": 0.041, "raw_dur_sec": 0.041, "midi": 75, "vel": 58, "raw_vel": 58, "staff": 1, "measure": 40},
+        {"t_on": 0.700, "t_eval": 0.700, "dur_sec": 0.041, "raw_dur_sec": 0.041, "midi": 75, "vel": 55, "raw_vel": 55, "staff": 1, "measure": 40},
+    ]
+
+    spans, recovered = s2.recover_audio_guided_trills(notes, audio, sr)
+    stuck_spans = [sp for sp in spans if sp["mode"] == "split_stuck_long_note"]
+    assert len(stuck_spans) == 1, f"Expected Bar 40 stuck trill to split, got {spans}"
+    rec = stuck_spans[0]["recovered_notes"]
+    assert len(rec) >= 5, f"Expected >=5 recovered trill+landing notes, got {rec}"
+    assert {n["midi"] for n in rec} == {82, 84}
+    # Final note must preserve the sustained Bb5 landing tail (not clipped to 85ms)
+    assert rec[-1]["midi"] == 82 and rec[-1]["dur_sec"] >= 0.16, (
+        f"Expected sustained Bb5 landing tail >=160ms, got {rec[-1]}"
+    )
+
+    # Confirm Stage 3 condenses the combined Bar 40 run into a <trill-mark/> ornament
+    slot_sec = 0.070
+    s3_notes = [
+        s3.RawNote(start_slot=int(round(0.242 / slot_sec)), dur=1, pitch=82, hand=1),
+        s3.RawNote(start_slot=int(round(0.356 / slot_sec)), dur=1, pitch=84, hand=1),
+    ]
+    for rn in rec:
+        s3_notes.append(
+            s3.RawNote(
+                start_slot=int(round(rn["t_on"] / slot_sec)),
+                dur=max(1, int(round(rn["dur_sec"] / slot_sec))),
+                pitch=rn["midi"],
+                hand=1,
+            )
+        )
+    s3_notes.sort(key=lambda x: (x.start_slot, x.pitch))
+    n_tr = s3.condense_trill_runs_to_ornaments(s3_notes, divisions=4)
+    assert n_tr >= 1, f"Expected Stage 3 to condense recovered Bar 40 trill into tr ornament, notes={s3_notes}"
+
+
+def test_pr42_s3_playability_length_scaled_spurious_16_32():
+    """PR #42 final follow-up: On 16th-note grids, s3_r1_playability_notation scales isolated-16th
+    allowance proportionally with piece length (1.0% PASS / 2.5% WARN) while keeping strict raw
+    counts on 8th-note grids and still failing excessive clutter.
+    """
+    import eval_gate_runner as egr
+    # 298-bar classical sonata (5818 notes, 39 isolated 16ths = 0.67% < 1.0%) -> PASS
+    assert egr.evaluate_s3_playability_notation(
+        unmarked_gt12=0,
+        impossible_span_gt16=0,
+        unclosed_ties=0,
+        ledger_verdict="PASS",
+        overlap_verdict="PASS",
+        span_verdict="PASS",
+        spurious_16_32=39,
+        total_syms=5818,
+        selected_grid=4,
+        s3_sp16_pass=12,
+        s3_sp16_warn=30,
+        s3_sp16_pass_pct=1.0,
+        s3_sp16_warn_pct=2.5,
+    ) == "PASS"
+
+    # Moderate clutter (1.5% = 87 notes on 5818) -> WARN
+    assert egr.evaluate_s3_playability_notation(
+        unmarked_gt12=0,
+        impossible_span_gt16=0,
+        unclosed_ties=0,
+        ledger_verdict="PASS",
+        overlap_verdict="PASS",
+        span_verdict="PASS",
+        spurious_16_32=87,
+        total_syms=5818,
+        selected_grid=4,
+        s3_sp16_pass=12,
+        s3_sp16_warn=30,
+        s3_sp16_pass_pct=1.0,
+        s3_sp16_warn_pct=2.5,
+    ) == "WARN"
+
+    # Severe clutter (3.4% = 200 notes on 5818) -> FAIL
+    assert egr.evaluate_s3_playability_notation(
+        unmarked_gt12=0,
+        impossible_span_gt16=0,
+        unclosed_ties=0,
+        ledger_verdict="PASS",
+        overlap_verdict="PASS",
+        span_verdict="PASS",
+        spurious_16_32=200,
+        total_syms=5818,
+        selected_grid=4,
+        s3_sp16_pass=12,
+        s3_sp16_warn=30,
+        s3_sp16_pass_pct=1.0,
+        s3_sp16_warn_pct=2.5,
+    ) == "FAIL"
+
+    # 8th-note grid (selected_grid=2) keeps strict raw counts (6 > 5 -> FAIL)
+    assert egr.evaluate_s3_playability_notation(
+        unmarked_gt12=0,
+        impossible_span_gt16=0,
+        unclosed_ties=0,
+        ledger_verdict="PASS",
+        overlap_verdict="PASS",
+        span_verdict="PASS",
+        spurious_16_32=6,
+        total_syms=5818,
+        selected_grid=2,
+        s3_sp16_pass=0,
+        s3_sp16_warn=5,
+    ) == "FAIL"
