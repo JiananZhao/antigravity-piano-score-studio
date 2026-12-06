@@ -1608,6 +1608,12 @@ def align_pedal_events_to_staff_anchors(
                 return valid[0], 0, True
             return -1, 0, False
 
+    def _is_bar_both_silent(bar_n: int) -> bool:
+        bl = int(bar_lengths.get(bar_n, 16))
+        has_s2 = any(0 <= int(s) < bl for s in staff2_onsets_by_bar.get(bar_n, []))
+        has_s1 = any(0 <= int(s) < bl for s in s1_map.get(bar_n, []))
+        return (not has_s2) and (not has_s1)
+
     def _align_chain_on_staff(
         chain_indices: list[int],
         target_staff: int,
@@ -1620,68 +1626,140 @@ def align_pedal_events_to_staff_anchors(
         out: list[tuple[int, int, str, int, int]] = []
         anchored_cnt = 0
 
-        for idx in chain_indices:
+        for pos_in_chain, idx in enumerate(chain_indices):
             b, target, ptype, _g_target = flat[idx]
             bar_len = int(bar_lengths.get(b, 16))
             b_start = bar_starts[b]
             notes_on_staff = sorted(set(int(s) for s in onsets_map.get(b, []) if 0 <= int(s) < bar_len))
+            both_silent = _is_bar_both_silent(b)
+
+            # PR #45: Never emit an unanchored <pedal> on a staff that has zero pitched notes in a
+            # non-silent bar (which would fall into leftover_peds and fail xml_pedal_valid_sequence).
+            if not notes_on_staff and not both_silent:
+                if ptype == "change":
+                    # Keep pedal down across the silent-staff bar until the next anchorable change/stop.
+                    continue
+                if ptype == "start":
+                    # Defer start to the next anchorable event in this chain.
+                    continue
+                if ptype == "stop":
+                    # Pull terminal stop back onto the last already-anchored bar/note of this chain
+                    # with a strictly advancing positive offset so anchored_sl > cur_anchored_start.
+                    if out:
+                        prev_b, prev_ep, _prev_pt, prev_off, prev_st = out[-1]
+                        prev_bl = int(bar_lengths.get(prev_b, 16))
+                        prev_bs = bar_starts[prev_b]
+                        prev_notes = sorted(set(int(s) for s in onsets_map.get(prev_b, []) if 0 <= int(s) < prev_bl))
+                        stop_ep = prev_notes[-1] if prev_notes else prev_ep
+                        min_eff = last_eff + 1
+                        stop_off = max(0, min_eff - (prev_bs + stop_ep))
+                        if prev_bs + stop_ep + stop_off <= last_eff:
+                            stop_off = (last_eff + 1) - (prev_bs + stop_ep)
+                        out.append((prev_b, stop_ep, "stop", stop_off, prev_st))
+                        last_eff = prev_bs + stop_ep + stop_off
+                        last_emit[prev_b] = max(last_emit.get(prev_b, -1), stop_ep)
+                    continue
+
+            # If a deferred start arrives on a subsequent "change", promote it to "start".
+            eff_ptype = "start" if (not out and ptype == "change") else ptype
+            if not out and eff_ptype == "stop":
+                # Entire chain had no anchorable start before stop; drop degenerate chain.
+                continue
 
             # Prefer strictly advancing emit_pos past any previous pedal event in the same bar so
             # Verovio never binds start/change and stop to the same note onset.
             prev_emit_loc = last_emit.get(b, 0)
             strict_min_loc = (last_emit[b] + 1) if b in last_emit else 0
-            lo_global = (last_eff + 1) if ptype in ("stop", "change") else max(last_eff + 1, b_start)
+            lo_global = (last_eff + 1) if eff_ptype in ("stop", "change") else max(last_eff + 1, b_start)
             lo_local = max(0, lo_global - b_start)
 
-            nxt = flat[idx + 1] if (idx + 1 < len(flat)) else None
+            nxt = flat[chain_indices[pos_in_chain + 1]] if (pos_in_chain + 1 < len(chain_indices)) else None
             if nxt is not None and nxt[0] == b:
                 hi_local = max(lo_local, nxt[1] - 1)
             else:
                 hi_local = max(lo_local, bar_len - 1)
 
-            ep, off, ok = _pick_on_staff(
-                notes_on_staff, target, ptype, max(strict_min_loc, lo_local), hi_local, strict_min_loc, b_start, last_eff
-            )
-            if ok:
-                anchored_cnt += 1
-                emit_pos, offset = ep, off
-            else:
-                ep_fb, off_fb, ok_fb = _pick_on_staff(
-                    notes_on_staff, target, ptype, lo_local, hi_local, prev_emit_loc, b_start, last_eff
+            if notes_on_staff:
+                ep, off, ok = _pick_on_staff(
+                    notes_on_staff, target, eff_ptype, max(strict_min_loc, lo_local), hi_local, strict_min_loc, b_start, last_eff
                 )
-                if ok_fb:
-                    emit_pos, offset = ep_fb, off_fb
+                if ok:
+                    anchored_cnt += 1
+                    emit_pos, offset = ep, off
                 else:
-                    eff_t = max(lo_local, min(hi_local, target))
-                    emit_pos = prev_emit_loc
-                    offset = max(0, eff_t - emit_pos)
+                    ep_fb, off_fb, ok_fb = _pick_on_staff(
+                        notes_on_staff, target, eff_ptype, lo_local, hi_local, prev_emit_loc, b_start, last_eff
+                    )
+                    if ok_fb:
+                        emit_pos, offset = ep_fb, off_fb
+                    else:
+                        # Anchor strictly on a real pitched note on this staff with positive offset
+                        emit_pos = notes_on_staff[-1]
+                        eff_t = max(lo_local, min(hi_local, target))
+                        offset = max(0, eff_t - emit_pos)
+                        if b_start + emit_pos + offset <= last_eff:
+                            offset = (last_eff + 1) - (b_start + emit_pos)
+            else:
+                # Completely silent grand-staff bar: anchor at slot 0 with offset (explicitly valid)
+                emit_pos = 0
+                eff_t = max(lo_local, min(hi_local, target))
+                offset = max(0, eff_t)
+                if b_start + emit_pos + offset <= last_eff:
+                    offset = (last_eff + 1) - b_start
 
-            out.append((b, emit_pos, ptype, offset, target_staff))
+            if b_start + emit_pos + offset <= last_eff:
+                offset = (last_eff + 1) - (b_start + emit_pos)
+
+            out.append((b, emit_pos, eff_ptype, offset, target_staff))
             last_eff = b_start + emit_pos + offset
             last_emit[b] = max(last_emit.get(b, -1), emit_pos)
+
+        # Invariant guard: a valid emitted chain must start with "start", end with "stop", and have >= 2 events.
+        if len(out) < 2 or out[0][2] != "start" or out[-1][2] != "stop":
+            return [], 0, init_last_eff, dict(init_last_emit)
 
         return out, anchored_cnt, last_eff, last_emit
 
     aligned: dict[int, list[tuple[int, str, int, int]]] = {}
     last_eff_global = -10**9
     last_emit_in_bar: dict[int, int] = {}
+    bars_with_staff2: set[int] = set()
 
     for chain in chains:
+        chain_bars = {flat[i][0] for i in chain}
+        # PR #45: Staff 1 always serializes before Staff 2 in MusicXML; if any bar in this chain
+        # already emitted an earlier pedal event on Staff 2, forbid Staff 1 so XML document order
+        # never inverts (preventing nested-start / staff-mismatch sequence errors).
+        forbid_staff1 = bool(chain_bars & bars_with_staff2)
+
         out2, cnt2, eff2, emit2 = _align_chain_on_staff(chain, 2, last_eff_global, last_emit_in_bar)
-        if cnt2 == len(chain):
+        if forbid_staff1 or (out2 and cnt2 == len(chain)):
             chosen_out, last_eff_global, last_emit_in_bar = out2, eff2, emit2
         else:
             out1, cnt1, eff1, emit1 = _align_chain_on_staff(chain, 1, last_eff_global, last_emit_in_bar)
-            if cnt1 == len(chain) or cnt1 > cnt2:
+            if out1 and (not out2 or cnt1 == len(chain) or cnt1 > cnt2):
                 chosen_out, last_eff_global, last_emit_in_bar = out1, eff1, emit1
             else:
                 chosen_out, last_eff_global, last_emit_in_bar = out2, eff2, emit2
 
         for b, emit_pos, ptype, offset, anchor_staff in chosen_out:
             aligned.setdefault(b, []).append((emit_pos, ptype, offset, anchor_staff))
+            if anchor_staff == 2:
+                bars_with_staff2.add(b)
 
     return aligned
 
+
+
+def should_condense_trill_runs(profile: dict | None) -> bool:
+    """PR #45: Profile-controlled gate for `<trill-mark/>` condensation.
+
+    Defaults to True (preserving classical/romantic/baroque/jazz ornament notation);
+    `pop_ballad` sets `engraving.enable_trill_condensation = false` so 16th-note
+    repeated pop/OST motifs (e.g. Eb5-D5-Eb5-D5) remain written out explicitly.
+    """
+    eng = (profile or {}).get("engraving") or {}
+    return bool(eng.get("enable_trill_condensation", True))
 
 
 def condense_trill_runs_to_ornaments(
@@ -2798,9 +2876,10 @@ def main() -> None:
         pedal_spans_json=Path(args.pedal_spans) if args.pedal_spans else None,
         stage1_cal=cal_obj,
     )
-    n_trill_runs = condense_trill_runs_to_ornaments(notes, divisions=divisions)
-    if n_trill_runs:
-        print(f"Stage 3 trill notation: condensed {n_trill_runs} rapid trill run(s) into `tr` ornaments")
+    if should_condense_trill_runs(profile):
+        n_trill_runs = condense_trill_runs_to_ornaments(notes, divisions=divisions)
+        if n_trill_runs:
+            print(f"Stage 3 trill notation: condensed {n_trill_runs} rapid trill run(s) into `tr` ornaments")
     n_ext = compute_notated_sustain_durations(
         notes,
         pedal_spans_slots=pedal_spans_slots,
